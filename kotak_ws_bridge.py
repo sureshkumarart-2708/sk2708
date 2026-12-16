@@ -279,8 +279,15 @@ class KotakLiveSessionBridge:
 
             totp_code = pyotp.TOTP(sec).now()
             client = NeoAPI(consumer_key=ck, environment="prod")
-            client.totp_login(mobile_number=mob, ucc=ucc, totp=totp_code)
-            client.totp_validate(mpin=mpin)
+            r1 = client.totp_login(mobile_number=mob, ucc=ucc, totp=totp_code) or {}
+            if isinstance(r1, dict) and r1.get("error"):
+                raise ValueError(f"totp_login failed: {r1.get('error')}")
+            r2 = client.totp_validate(mpin=mpin) or {}
+            if isinstance(r2, dict) and r2.get("error"):
+                raise ValueError(f"totp_validate failed: {r2.get('error')}")
+            cfg = getattr(client, "configuration", None)
+            if not (getattr(cfg, "edit_token", None) and getattr(cfg, "edit_sid", None)):
+                raise ValueError(f"2FA token missing after validate (login={r1}, val={r2})")
             with self.lock:
                 self.client = client
                 self.authenticated = True
