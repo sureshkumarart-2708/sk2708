@@ -1,0 +1,3085 @@
+"""Auto Paper-Trade Engine (Buying T1/T2 + Hedged Credit Spreads + Telegram Alerts).
+
+Supports switchable NIFTY (nse_fo, lot 65) and SENSEX (bse_fo, lot 20) under
+Rs.75,000 virtual capital with Rs.3,750 Daily Profit Goal & -Rs.2,250 Risk Lock.
+Strictly 100% Paper-Trading & Read-Only market data.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import math
+import os
+import random
+import threading
+import time
+from collections import deque
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Deque, Dict, List, Optional, Tuple
+
+from dotenv import load_dotenv
+
+from telegram_notifier import TelegramNotifier
+from kotak_ws_bridge import KotakLiveSessionBridge, save_totp_secret
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+_VOL_PATH = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "").strip() or os.getenv("PERSISTENT_DIR", "").strip()
+STORAGE_DIR = Path(_VOL_PATH) if (_VOL_PATH and Path(_VOL_PATH).exists()) else BASE_DIR
+STATE_FILE = STORAGE_DIR / "paper_state.json"
+TRADES_CSV = STORAGE_DIR / "paper_trades.csv"
+CHAIN_HISTORY_FILE = STORAGE_DIR / "live_chain_history.jsonl"
+
+if (BASE_DIR / ".env").exists():
+    load_dotenv(BASE_DIR / ".env")
+if (STORAGE_DIR / ".env").exists() and STORAGE_DIR != BASE_DIR:
+    load_dotenv(STORAGE_DIR / ".env", override=True)
+
+PAPER_TRADING_ONLY = os.getenv("PAPER_TRADING_ONLY", "true").strip().lower() == "true"
+ENABLE_LIVE_ORDERS = os.getenv("ENABLE_LIVE_ORDERS", "false").strip().lower() == "true"
+if not PAPER_TRADING_ONLY or ENABLE_LIVE_ORDERS:
+    raise RuntimeError("Safety Lock: Only PAPER_TRADING_ONLY=true and ENABLE_LIVE_ORDERS=false are allowed.")
+
+
+SYMBOL_SPECS: Dict[str, Dict[str, Any]] = {
+    "NIFTY": {
+        "csv_file": "nse_fo.csv",
+        "strike_step": 50,
+        "min_move_pts": 8.0,
+        "min_room_pts": 35.0,
+        "default_lot_size": 65,
+        "demo_base_spot": 25950.0,
+        "demo_tick_sigma": 6.5,
+        "demo_iv": 115.0,
+    },
+    "SENSEX": {
+        "csv_file": "bse_fo.csv",
+        "strike_step": 100,
+        "min_move_pts": 25.0,
+        "min_room_pts": 100.0,
+        "default_lot_size": 20,
+        "demo_base_spot": 84000.0,
+        "demo_tick_sigma": 20.0,
+        "demo_iv": 320.0,
+    },
+}
+
+
+def resolve_lot_sizes() -> Dict[str, int]:
+    """Read nearest active expiry lot sizes for NIFTY & SENSEX from Scrip Master CSVs."""
+    sizes: Dict[str, int] = {sym: spec["default_lot_size"] for sym, spec in SYMBOL_SPECS.items()}
+    for sym, spec in SYMBOL_SPECS.items():
+        fp = DATA_DIR / spec["csv_file"]
+        if not fp.exists():
+            continue
+        try:
+            candidates: List[Tuple[str, int]] = []
+            with fp.open("r", encoding="utf-8", errors="ignore") as f:
+                for row in csv.DictReader(f):
+                    if row.get("pSymbolName") == sym and row.get("pOptionType") in ("CE", "PE"):
+                        trd = (row.get("pTrdSymbol") or "").strip()
+                        lot_raw = (row.get("lLotSize") or row.get("iLotSize") or "").strip()
+                        if trd and lot_raw.isdigit():
+                            candidates.append((trd, int(lot_raw)))
+                            if len(candidates) >= 200:
+                                break
+            if candidates:
+                cur_year = [c for c in candidates if f"{sym}26" in c[0]]
+                chosen = cur_year[0] if cur_year else sorted(candidates, key=lambda x: x[0])[0]
+                if chosen[1] > 0:
+                    sizes[sym] = chosen[1]
+        except Exception:
+            pass
+    return sizes
+
+
+class DemoOptionChainSimulator:
+    """Smooth realistic Option Chain simulator for NIFTY & SENSEX when market is closed."""
+
+    def __init__(self) -> None:
+        self._spots: Dict[str, float] = {k: float(v["demo_base_spot"]) for k, v in SYMBOL_SPECS.items()}
+        self._drifts: Dict[str, float] = {"NIFTY": 2.1, "SENSEX": 6.5}
+        self._steps: Dict[str, int] = {"NIFTY": 0, "SENSEX": 0}
+
+    def next_snapshot(self, symbol: str) -> dict:
+        sym = "SENSEX" if "SENSEX" in symbol.upper() else "NIFTY"
+        spec = SYMBOL_SPECS[sym]
+        step = spec["strike_step"]
+
+        self._steps[sym] += 1
+        if self._steps[sym] % 22 == 0:
+            self._drifts[sym] = -self._drifts[sym]
+
+        noise = random.gauss(0.0, spec["demo_tick_sigma"] * 0.4)
+        self._spots[sym] = round(self._spots[sym] + self._drifts[sym] + noise, 2)
+        spot = self._spots[sym]
+
+        atm = int(round(spot / step) * step)
+        drift_bull = self._drifts[sym] > 0
+        pcr_bias = 1.20 if drift_bull else 0.72
+        strikes: List[dict] = []
+        for offset in range(-7, 8):
+            k = atm + offset * step
+            intrinsic_ce = max(0.0, spot - k)
+            intrinsic_pe = max(0.0, k - spot)
+            dist = abs(spot - k) / step
+            time_val = round(max(4.0, (spec["demo_iv"] * 0.35) * math.exp(-0.28 * dist)), 2)
+
+            ce_ltp = round(max(1.5, intrinsic_ce + time_val), 2)
+            pe_ltp = round(max(1.5, intrinsic_pe + time_val), 2)
+
+            base_oi = 4_500_000 if sym == "NIFTY" else 5_500_000
+            ce_wall_boost = 2.1 if offset in (2, 3) else (1.5 if offset > 0 else 0.45)
+            pe_wall_boost = 2.1 if offset in (-2, -3) else (1.5 if offset < 0 else 0.45)
+            call_oi = int(base_oi * ce_wall_boost * (1.0 if drift_bull else 1.35))
+            put_oi = int(base_oi * pe_wall_boost * (1.35 if drift_bull else 0.92))
+
+            strikes.append(
+                {
+                    "strike": k,
+                    "callOi": call_oi,
+                    "callOiChg": int(call_oi * (0.04 if not drift_bull else -0.02)),
+                    "callLtp": ce_ltp,
+                    "putOi": put_oi,
+                    "putOiChg": int(put_oi * (0.06 if drift_bull else -0.02)),
+                    "putLtp": pe_ltp,
+                }
+            )
+
+        total_ce = sum(s["callOi"] for s in strikes)
+        total_pe = sum(s["putOi"] for s in strikes)
+        max_ce_strike = max(strikes, key=lambda s: s["callOi"])["strike"]
+        max_pe_strike = max(strikes, key=lambda s: s["putOi"])["strike"]
+        best_pain = min(
+            strikes,
+            key=lambda cand: sum(
+                max(0, cand["strike"] - x["strike"]) * x["callOi"] + max(0, x["strike"] - cand["strike"]) * x["putOi"]
+                for x in strikes
+            ),
+        )["strike"]
+
+        return {
+            "expiry": "DEMO-EXP",
+            "totalCallOi": total_ce,
+            "totalPutOi": total_pe,
+            "pcr": round(pcr_bias, 2) if total_ce else 1.0,
+            "maxCallOiStrike": max_ce_strike,
+            "maxPutOiStrike": max_pe_strike,
+            "maxPain": best_pain,
+            "spotLtp": spot,
+            "futureToken": f"{sym}-FUT-DEMO",
+            "futureSymbol": f"{sym}FUT",
+            "futureLtp": round(spot + (35.0 if sym == "NIFTY" else 110.0), 2),
+            "updatedAt": datetime.now().strftime("%H:%M:%S"),
+            "strikes": strikes,
+            "source": "DEMO",
+        }
+
+
+class PaperTradeEngine:
+    """Stateful Option Buying, Hedged Spreads, Iron Condor/Fly, Debit, Calendar & AGY_QUANT Engine."""
+
+    VALID_STRATEGIES = (
+        "AGY_QUANT",
+        "SAFE_75K",
+        "IRON_FLY",
+        "DEBIT_SPREAD",
+        "CALENDAR",
+        "EVENT_STRADDLE",
+        "SMART_SPREAD",
+        "HYBRID",
+        "BUYING",
+        "SPREAD",
+    )
+
+    def __init__(self, demo_mode: bool = False, notifier: Optional[TelegramNotifier] = None) -> None:
+        self.lock = threading.Lock()
+        self.consumer_key = os.getenv("KOTAK_CONSUMER_KEY", "").strip()
+        self.lot_sizes = resolve_lot_sizes()
+        self.demo_sim = DemoOptionChainSimulator()
+        self.notifier = notifier or TelegramNotifier()
+        self.spot_histories: Dict[str, Deque[dict]] = {
+            "NIFTY": deque(maxlen=120),
+            "SENSEX": deque(maxlen=120),
+        }
+        self.vwap_acc: Dict[str, Dict[str, float]] = {
+            "NIFTY": {"num": 0.0, "den": 0.0, "last_spot": 0.0, "val": 0.0},
+            "SENSEX": {"num": 0.0, "den": 0.0, "last_spot": 0.0, "val": 0.0},
+        }
+        self.opening_ranges: Dict[str, Dict[str, Any]] = {
+            "NIFTY": {"date": "", "orh": 0.0, "orl": 0.0},
+            "SENSEX": {"date": "", "orh": 0.0, "orl": 0.0},
+        }
+        self.latest_chains: Dict[str, Optional[dict]] = {"NIFTY": None, "SENSEX": None}
+        self.secondary_chain_ts: float = 0.0
+        self._secondary_chain_fetching: bool = False
+        self.next_expiry_chains: Dict[str, Optional[dict]] = {"NIFTY": None, "SENSEX": None}
+        self.next_exp_ts: Dict[str, float] = {"NIFTY": 0.0, "SENSEX": 0.0}
+        self.morning_briefings: Dict[str, Optional[dict]] = {"NIFTY": None, "SENSEX": None}
+        self.morning_briefing_ts: Dict[str, float] = {"NIFTY": 0.0, "SENSEX": 0.0}
+        self.market_ticker: Dict[str, Any] = {
+            "NIFTY": None,
+            "SENSEX": None,
+            "VIX": None,
+            "vix_mood": "--",
+            "updated_at": "--",
+        }
+        self.market_ticker_ts: float = 0.0
+        self.mtf_trends: Dict[str, Optional[dict]] = {"NIFTY": None, "SENSEX": None}
+        self.mtf_ts: Dict[str, float] = {"NIFTY": 0.0, "SENSEX": 0.0}
+        self.latest_backtest: Dict[str, Optional[dict]] = {"NIFTY": None, "SENSEX": None}
+        self._ticker_fetching: bool = False
+        self._mtf_fetching: bool = False
+        self._next_exp_fetching: bool = False
+        self._briefing_fetching: bool = False
+        self.last_exit_ts: float = 0.0
+        self.started_ts: float = time.time()
+        self.last_scan_at: str = "--"
+        self.agent_phase: str = "Initializing"
+        self.last_decision: str = "Initializing feed..."
+        self.feed_status: str = "Starting..."
+
+        self.state = self._load_or_init_state(demo_mode=demo_mode)
+        self._ensure_csv_header()
+        self.kotak_bridge = KotakLiveSessionBridge()
+        if not self.state.get("demo_mode", False) and self.kotak_bridge.get_totp_mode() == "BASE32_READY":
+            self.kotak_bridge.connect_async()
+
+    def _default_state(self, demo_mode: bool = False) -> Dict[str, Any]:
+        return {
+            "starting_capital": 75000.0,
+            "cash": 75000.0,
+            "realized_pnl": 0.0,
+            "active_symbol": "NIFTY",
+            "strategy_mode": "SAFE_75K",
+            "auto_trade_enabled": False,
+            "demo_mode": demo_mode,
+            "daily_goal_notified_date": "",
+            "eod_summary_sent_date": "",
+            "morning_briefing_sent_date": "",
+            "metrics": {
+                "scans_total": 0,
+                "signals_detected": 0,
+                "entries_executed": 0,
+                "auto_entries": 0,
+                "manual_entries": 0,
+                "skipped_signals": 0,
+                "t1_hits": 0,
+                "t2_hits": 0,
+                "sl_hits": 0,
+                "last_skip_reason": "--",
+            },
+            "config": {
+                "stop_loss_pct": 18.0,
+                "target1_pct": 20.0,
+                "target2_pct": 45.0,
+                "spread_t1_decay_pct": 40.0,
+                "spread_t2_decay_pct": 70.0,
+                "spread_sl_pct": 80.0,
+                "smart_spread_t1_decay_pct": 35.0,
+                "smart_spread_t2_decay_pct": 70.0,
+                "smart_spread_sl_pct": 30.0,
+                "smart_min_credit": 20.0,
+                "daily_profit_goal": 3750.0,
+                "max_daily_loss": 2250.0,
+                "max_auto_trades_per_day": 6,
+                "live_cooldown_sec": 180,
+                "demo_cooldown_sec": 10,
+                "max_premium_per_trade": 18000.0,
+                "square_off_hhmm": "15:15",
+                "safe_75k_tp_inr": 1350.0,
+                "safe_75k_sl_inr": 1100.0,
+                "safe_75k_max_entries": 6,
+                "auto_compounding": True,
+                "compounding_goal_pct": 5.0,
+                "compounding_risk_pct": 3.0,
+                "compounding_lot_multiplier": 1,
+                "trailing_lock_enabled": True,
+                "trailing_lock_trigger_inr": 900.0,
+                "trailing_lock_min_floor_inr": 350.0,
+                "trailing_lock_keep_pct": 0.45,
+                "gap_shield_enabled": True,
+                "gap_shield_pct": 0.8,
+                "realistic_execution_match": True,
+                "condor_auto_adjust_enabled": True,
+                "chain_recorder_enabled": True,
+            },
+            "open_position": None,
+            "closed_trades": [],
+            "signal_logs": [],
+            "last_trade_date": datetime.now().strftime("%Y-%m-%d"),
+        }
+
+    def _normalize_state(self, data: Dict[str, Any], demo_mode: bool) -> Dict[str, Any]:
+        base = self._default_state(demo_mode=demo_mode)
+        for k, v in base.items():
+            if k not in data:
+                data[k] = v
+        for ck, cv in base["config"].items():
+            data["config"].setdefault(ck, cv)
+        metrics = data.setdefault("metrics", {})
+        for mk, mv in base["metrics"].items():
+            metrics.setdefault(mk, mv)
+        if demo_mode:
+            data["demo_mode"] = True
+        return data
+
+    def _load_or_init_state(self, demo_mode: bool) -> Dict[str, Any]:
+        if STATE_FILE.exists():
+            try:
+                data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and "cash" in data and "config" in data:
+                    norm = self._normalize_state(data, demo_mode=demo_mode)
+                    STATE_FILE.write_text(json.dumps(norm, indent=2), encoding="utf-8")
+                    return norm
+            except Exception:
+                pass
+        fresh = self._default_state(demo_mode=demo_mode)
+        STATE_FILE.write_text(json.dumps(fresh, indent=2), encoding="utf-8")
+        return fresh
+
+    def _save_state_locked(self) -> None:
+        STATE_FILE.write_text(json.dumps(self.state, indent=2), encoding="utf-8")
+
+    def _ensure_csv_header(self) -> None:
+        if not TRADES_CSV.exists():
+            with TRADES_CSV.open("w", newline="", encoding="utf-8") as f:
+                csv.writer(f).writerow(
+                    ["trade_id", "date", "symbol", "contract", "opt_type", "qty", "entry_time", "entry_ltp", "exit_time", "exit_ltp", "pnl", "exit_reason", "mode"]
+                )
+
+    def _append_trade_csv(self, tr: Dict[str, Any]) -> None:
+        self._ensure_csv_header()
+        with TRADES_CSV.open("a", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerow(
+                [
+                    tr["id"],
+                    tr["date"],
+                    tr["symbol"],
+                    tr.get("contract", tr["strike"]),
+                    tr["opt_type"],
+                    tr["qty"],
+                    tr["entry_time"],
+                    tr["entry_ltp"],
+                    tr["exit_time"],
+                    tr["exit_ltp"],
+                    tr["pnl"],
+                    tr["exit_reason"],
+                    tr["mode"],
+                ]
+            )
+
+    def _notify(self, text: str) -> None:
+        self.notifier.send_async(text)
+
+    def _log_signal_locked(self, msg: str) -> None:
+        self.last_decision = msg
+        entry = f"{datetime.now().strftime('%H:%M:%S')} | {msg}"
+        logs = self.state.setdefault("signal_logs", [])
+        if not logs or logs[0].split(" | ", 1)[-1] != msg:
+            logs.insert(0, entry)
+            del logs[30:]
+
+    def _calc_execution_slippage_locked(self, pos: dict, exit_px: float, qty: int) -> float:
+        """Estimate live Bid/Ask execution slippage (round-trip) for 100-to-100 paper-vs-live parity."""
+        if not self.state.get("config", {}).get("realistic_execution_match", True):
+            return 0.0
+        kind = str(pos.get("kind", "BUY_OPTION"))
+        per_unit = max(0.25, float(exit_px) * 0.004) if kind in ("IRON_CONDOR", "IRON_FLY", "CREDIT_SPREAD", "DEBIT_SPREAD") else max(0.15, float(exit_px) * 0.0025)
+        return round(min(2.5, per_unit) * max(1, int(qty)), 2)
+
+    def _record_live_chain_locked(self, symbol: str, chain: dict, force: bool = False) -> None:
+        """Persist 1-minute live Option Chain ATM window to JSONL for true recorded replay."""
+        cfg = self.state.get("config", {})
+        if not cfg.get("chain_recorder_enabled", True):
+            return
+        if not force and chain.get("source") != "LIVE":
+            return
+        now_ts = time.time()
+        last_ts = float(getattr(self, "_last_chain_rec_ts", 0.0))
+        if not force and (now_ts - last_ts) < 58.0:
+            return
+        self._last_chain_rec_ts = now_ts
+        spot = float(chain.get("spotLtp") or 0.0)
+        strikes = sorted(chain.get("strikes") or [], key=lambda s: abs(float(s.get("strike", 0)) - spot))[:13]
+        rec = {
+            "ts": int(now_ts),
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "time": datetime.now().strftime("%H:%M:%S"),
+            "symbol": symbol,
+            "spotLtp": spot,
+            "futureLtp": float(chain.get("futureLtp") or 0.0),
+            "pcr": float(chain.get("pcr") or 0.0),
+            "vix": float((self.market_ticker.get("VIX") or {}).get("ltp") or 0.0),
+            "strikes": sorted(strikes, key=lambda s: int(s.get("strike", 0))),
+        }
+        try:
+            with CHAIN_HISTORY_FILE.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+            self.recorded_frames_today = int(getattr(self, "recorded_frames_today", 0)) + 1
+        except Exception:
+            pass
+
+    def _try_adjust_iron_condor_locked(
+        self, pos: dict, chain: dict, symbol: str, spot_now: float, brk_buf: float
+    ) -> bool:
+        """Delta-Neutral Pro Condor Adjustment: roll safe untested wing once before stopping out."""
+        if pos.get("kind") != "IRON_CONDOR" or pos.get("adjusted"):
+            return False
+        if not self.state.get("config", {}).get("condor_auto_adjust_enabled", True):
+            return False
+        step = SYMBOL_SPECS[symbol]["strike_step"]
+        atm = int(round(spot_now / step) * step)
+        break_up = spot_now > float(pos.get("orh", spot_now)) + brk_buf
+
+        if break_up:
+            new_s_pe = atm - step
+            new_b_pe = new_s_pe - 2 * step
+            if new_s_pe <= int(pos["sell_pe"]) or new_s_pe >= int(pos["sell_ce"]) - step:
+                return False
+            o_sp = self._find_strike_ltp(chain, pos["sell_pe"], "PE")
+            o_bp = self._find_strike_ltp(chain, pos["buy_pe"], "PE")
+            n_sp = self._find_strike_ltp(chain, new_s_pe, "PE")
+            n_bp = self._find_strike_ltp(chain, new_b_pe, "PE")
+            if None in (o_sp, o_bp, n_sp, n_bp):
+                return False
+            gain = round((float(n_sp) - float(n_bp)) - (float(o_sp) - float(o_bp)), 2)
+            if gain < 2.0:
+                return False
+            pos["sell_pe"], pos["buy_pe"] = new_s_pe, new_b_pe
+            pos["orh"] = round(spot_now + brk_buf, 2)
+            side_msg = f"PUT Wing Rolled Up -> {new_s_pe}/{new_b_pe}"
+        else:
+            new_s_ce = atm + step
+            new_b_ce = new_s_ce + 2 * step
+            if new_s_ce >= int(pos["sell_ce"]) or new_s_ce <= int(pos["sell_pe"]) + step:
+                return False
+            o_sc = self._find_strike_ltp(chain, pos["sell_ce"], "CE")
+            o_bc = self._find_strike_ltp(chain, pos["buy_ce"], "CE")
+            n_sc = self._find_strike_ltp(chain, new_s_ce, "CE")
+            n_bc = self._find_strike_ltp(chain, new_b_ce, "CE")
+            if None in (o_sc, o_bc, n_sc, n_bc):
+                return False
+            gain = round((float(n_sc) - float(n_bc)) - (float(o_sc) - float(o_bc)), 2)
+            if gain < 2.0:
+                return False
+            pos["sell_ce"], pos["buy_ce"] = new_s_ce, new_b_ce
+            pos["orl"] = round(spot_now - brk_buf, 2)
+            side_msg = f"CALL Wing Rolled Down -> {new_s_ce}/{new_b_ce}"
+
+        pos["entry_ltp"] = round(float(pos["entry_ltp"]) + gain, 2)
+        pos["adjusted"] = True
+        pos["contract"] = f"{symbol} {pos['sell_pe']}/{pos['sell_ce']} ADJ CONDOR"
+        self.agent_phase = f"Adjusted Condor ({side_msg} | +Rs.{gain:.1f} cr)"
+        self._log_signal_locked(f"DELTA-NEUTRAL CONDOR ADJUSTED ({pos['contract']}): {side_msg} (+{gain:.2f} cr)")
+        self._save_state_locked()
+        self._notify(
+            f"🔄 DELTA-NEUTRAL CONDOR ADJUSTED\n"
+            f"{pos['contract']}\n{side_msg} | Extra Credit: +Rs.{gain:.2f}"
+        )
+        return True
+
+    def _reset_daily_counters_if_new_day_locked(self) -> None:
+        today = datetime.now().strftime("%Y-%m-%d")
+        if self.state.get("last_trade_date") != today:
+            self.state["last_trade_date"] = today
+            self._reset_session_vwap_locked()
+            self.recalculate_compounding_locked()
+
+    def _current_equity_locked(self) -> float:
+        pos = self.state.get("open_position")
+        unrealized = float(pos.get("unrealized_pnl", 0.0)) if pos else 0.0
+        return round(float(self.state.get("cash", 0.0)) + (float(pos["cost"]) + unrealized if pos else 0.0), 2)
+
+    def _active_lot_multiplier_locked(self, needed_unit_margin: float = 0.0) -> int:
+        cfg = self.state.get("config", {})
+        if not cfg.get("auto_compounding", True):
+            return 1
+        eq = self._current_equity_locked()
+        mult = max(1, min(10, int(max(75000.0, eq) // 75000.0)))
+        if mult > 1 and needed_unit_margin > 0:
+            cash = float(self.state.get("cash", 0.0))
+            while mult > 1 and (needed_unit_margin * mult) > cash:
+                mult -= 1
+        return mult
+
+    def recalculate_compounding_locked(self) -> Dict[str, Any]:
+        """Recompute daily Target (5%/6.67%), Risk Lock (-3%), and Lot Step-Up from live Equity."""
+        cfg = self.state.setdefault("config", {})
+        eq = self._current_equity_locked()
+        step_base = max(75000.0, eq)
+        mult = max(1, min(10, int(step_base // 75000.0))) if cfg.get("auto_compounding", True) else 1
+        cfg["compounding_lot_multiplier"] = mult
+        if cfg.get("auto_compounding", True):
+            strat = self.state.get("strategy_mode", "SAFE_75K")
+            goal_pct = 6.67 if strat == "AGY_QUANT" else float(cfg.get("compounding_goal_pct", 5.0))
+            risk_pct = float(cfg.get("compounding_risk_pct", 3.0))
+            eff_eq = max(50000.0, eq)
+            cfg["daily_profit_goal"] = round(eff_eq * (goal_pct / 100.0), 2)
+            cfg["max_daily_loss"] = round(eff_eq * (risk_pct / 100.0), 2)
+        return self._compounding_status_locked()
+
+    def _compounding_status_locked(self) -> Dict[str, Any]:
+        cfg = self.state.get("config", {})
+        eq = self._current_equity_locked()
+        start_cap = max(1.0, float(self.state.get("starting_capital", 75000.0)))
+        mult = int(cfg.get("compounding_lot_multiplier", max(1, int(max(75000.0, eq) // 75000.0))))
+        next_ms = float((mult + 1) * 75000.0)
+        tier_floor = float(mult * 75000.0)
+        prog = round(min(100.0, max(0.0, ((eq - tier_floor) / 75000.0) * 100.0)), 1) if eq >= tier_floor else 0.0
+        daily_pnl = self._daily_realized_pnl_locked()
+        return {
+            "enabled": bool(cfg.get("auto_compounding", True)),
+            "equity": eq,
+            "starting_capital": start_cap,
+            "growth_pct": round(((eq - start_cap) / start_cap) * 100.0, 2),
+            "lot_multiplier": mult,
+            "next_milestone": next_ms,
+            "to_next_lot_inr": round(max(0.0, next_ms - eq), 2),
+            "milestone_progress_pct": prog,
+            "daily_goal": float(cfg.get("daily_profit_goal", 3750.0)),
+            "daily_risk_lock": float(cfg.get("max_daily_loss", 2250.0)),
+            "today_pnl": daily_pnl,
+            "today_roi_pct": round((daily_pnl / max(1.0, eq)) * 100.0, 2),
+        }
+
+    def configure_compounding(self, enabled: Optional[bool] = None) -> dict:
+        with self.lock:
+            cfg = self.state.setdefault("config", {})
+            if enabled is not None:
+                cfg["auto_compounding"] = bool(enabled)
+            self.recalculate_compounding_locked()
+            self._log_signal_locked(
+                f"AUTO-COMPOUNDING {'ON' if cfg.get('auto_compounding', True) else 'OFF'} | "
+                f"Lot Tier {cfg.get('compounding_lot_multiplier', 1)}x | Goal Rs.{cfg['daily_profit_goal']:,.0f}"
+            )
+            self._save_state_locked()
+            return self.get_snapshot_locked()
+
+    def _check_trailing_profit_lock_locked(self, pos: dict, unrealized_pnl: float) -> Optional[str]:
+        """Arm a rising profit floor once open MTM crosses trigger; exit if profits retrace to floor."""
+        cfg = self.state.get("config", {})
+        if not cfg.get("trailing_lock_enabled", True):
+            return None
+        lot_mult = max(1, int(pos.get("lots", 1)))
+        trig = float(cfg.get("trailing_lock_trigger_inr", 900.0)) * lot_mult
+        keep_pct = float(cfg.get("trailing_lock_keep_pct", 0.45))
+        min_floor = float(cfg.get("trailing_lock_min_floor_inr", 350.0)) * lot_mult
+        peak = max(float(pos.get("peak_pnl", 0.0)), float(unrealized_pnl))
+        pos["peak_pnl"] = round(peak, 2)
+        if peak >= trig:
+            new_floor = round(max(min_floor, peak * keep_pct), 2)
+            old_floor = float(pos.get("trailing_floor_inr", 0.0))
+            if new_floor > old_floor:
+                pos["trailing_floor_inr"] = new_floor
+                pos["trailing_lock_active"] = True
+                if old_floor == 0.0:
+                    self._log_signal_locked(
+                        f"TRAILING PROFIT LOCK ARMED ({pos['contract']}): Peak +Rs.{peak:,.0f} -> Floor +Rs.{new_floor:,.0f}"
+                    )
+                    self._save_state_locked()
+        if pos.get("trailing_lock_active") and float(unrealized_pnl) <= float(pos.get("trailing_floor_inr", 0.0)):
+            return "TRAILING_PROFIT_LOCK"
+        return None
+
+    def _evaluate_gap_expiry_shield_locked(
+        self, symbol: str, now_hhmm: Optional[str] = None, weekday_override: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Protect 09:15-09:30 open against >=0.8% Big Gap spikes & Expiry morning whipsaws."""
+        cfg = self.state.get("config", {})
+        enabled = bool(cfg.get("gap_shield_enabled", True))
+        thr_pct = float(cfg.get("gap_shield_pct", 0.8))
+        tk = (self.market_ticker or {}).get(symbol) or {}
+        gap_pct = round(abs(float(tk.get("pct") or 0.0)), 2)
+        now_dt = datetime.now()
+        hhmm = now_hhmm if now_hhmm is not None else now_dt.strftime("%H:%M")
+        wd = weekday_override if weekday_override is not None else now_dt.weekday()
+        is_expiry = (symbol == "NIFTY" and wd == 3) or (symbol == "SENSEX" and wd in (1, 4))
+        in_open_window = ("09:15" <= hhmm < "09:30")
+        live_mode = (not self.state.get("demo_mode", False)) or (now_hhmm is not None)
+        blocked = bool(enabled and live_mode and in_open_window and (gap_pct >= thr_pct or is_expiry))
+        reason = "CLEAR"
+        if blocked:
+            tag = f"Gap {gap_pct:.2f}%" if gap_pct >= thr_pct else "Expiry Open"
+            reason = f"GAP/EXPIRY SHIELD ({tag}): Waiting until 09:30 IST ORB settle"
+        elif gap_pct >= thr_pct:
+            reason = f"BIG GAP WATCH ({gap_pct:.2f}%)"
+        elif is_expiry:
+            reason = "EXPIRY DAY GUARD ACTIVE"
+        return {
+            "enabled": enabled,
+            "gap_pct": gap_pct,
+            "is_expiry": is_expiry,
+            "blocked": blocked,
+            "reason": reason,
+        }
+
+    @staticmethod
+    def calc_kotak_charges(sell_turnover: float, buy_turnover: float, n_orders: int) -> float:
+        """Compute exact Kotak Neo brokerage (Rs.10/order) + April 2026 STT (0.15%) & taxes."""
+        brokerage = n_orders * 10.0
+        tot_to = max(0.0, sell_turnover) + max(0.0, buy_turnover)
+        stt = max(0.0, sell_turnover) * 0.0015
+        nse_txn = tot_to * 0.000355
+        sebi = tot_to * 0.000001
+        stamp = max(0.0, buy_turnover) * 0.00003
+        gst = (brokerage + nse_txn + sebi) * 0.18
+        return round(brokerage + stt + nse_txn + sebi + stamp + gst, 2)
+
+    def _update_opening_range_locked(self, symbol: str, spot_ltp: float, track: bool) -> None:
+        if spot_ltp <= 0 or not track:
+            return
+        today = datetime.now().strftime("%Y-%m-%d")
+        orb = self.opening_ranges[symbol]
+        if orb["date"] != today:
+            orb["date"] = today
+            orb["orh"] = spot_ltp
+            orb["orl"] = spot_ltp
+            return
+        hhmm = datetime.now().strftime("%H:%M")
+        # In live market capture 09:15-09:30 ORH/ORL; in demo capture initial 6 ticks
+        if self.state.get("demo_mode"):
+            if len(self.spot_histories[symbol]) < 6:
+                orb["orh"] = max(float(orb["orh"] or spot_ltp), spot_ltp)
+                orb["orl"] = min(float(orb["orl"] or spot_ltp), spot_ltp)
+        elif "09:15" <= hhmm <= "09:30":
+            orb["orh"] = max(float(orb["orh"] or spot_ltp), spot_ltp)
+            orb["orl"] = min(float(orb["orl"] or spot_ltp), spot_ltp)
+
+    def _reset_session_vwap_locked(self) -> None:
+        for sym in ("NIFTY", "SENSEX"):
+            self.vwap_acc[sym] = {"num": 0.0, "den": 0.0, "last_spot": 0.0, "val": 0.0}
+            self.spot_histories[sym].clear()
+            self.opening_ranges[sym] = {"date": "", "orh": 0.0, "orl": 0.0}
+
+    def _update_session_vwap_locked(self, symbol: str, spot_ltp: float, track_vwap: bool) -> float:
+        acc = self.vwap_acc[symbol]
+        if spot_ltp <= 0:
+            return acc["val"]
+        if not track_vwap:
+            return acc["val"] or spot_ltp
+        acc["num"] += spot_ltp
+        acc["den"] += 1.0
+        acc["last_spot"] = spot_ltp
+        acc["val"] = round(acc["num"] / acc["den"], 2)
+        return acc["val"]
+
+    def _trades_today_locked(self) -> List[dict]:
+        today = datetime.now().strftime("%Y-%m-%d")
+        return [t for t in self.state.get("closed_trades", []) if t.get("date") == today]
+
+    def _daily_realized_pnl_locked(self) -> float:
+        return round(sum(float(t.get("pnl", 0.0)) for t in self._trades_today_locked()), 2)
+
+    @staticmethod
+    def _find_strike_ltp(chain: dict, strike: int, opt_type: str) -> Optional[float]:
+        key = "callLtp" if opt_type == "CE" else "putLtp"
+        for row in chain.get("strikes", []):
+            if int(row.get("strike", 0)) == int(strike):
+                val = float(row.get(key, 0.0) or 0.0)
+                return val if val > 0 else None
+        return None
+
+    def _pick_buy_strike_and_lots(
+        self, symbol: str, chain: dict, opt_type: str, avail_cash: float, max_cost: float
+    ) -> Optional[Tuple[int, float, int, int]]:
+        spot = float(chain.get("spotLtp") or 0.0)
+        if spot <= 0:
+            return None
+        step = SYMBOL_SPECS[symbol]["strike_step"]
+        lot_size = self.lot_sizes[symbol]
+        atm = int(round(spot / step) * step)
+        offsets = (0, step, 2 * step) if opt_type == "CE" else (0, -step, -2 * step)
+        cap_limit = min(avail_cash, max_cost)
+
+        for off in offsets:
+            cand_strike = atm + off
+            ltp = self._find_strike_ltp(chain, cand_strike, opt_type)
+            if not ltp or ltp < 5.0:
+                continue
+            one_lot_cost = ltp * lot_size
+            if one_lot_cost <= cap_limit:
+                # Use 2 lots when affordable so Target 1 can book 1 lot & Target 2 trails 2nd lot
+                lots = 2 if (one_lot_cost * 2) <= cap_limit else 1
+                return cand_strike, ltp, lot_size * lots, lots
+        return None
+
+    def _pick_credit_spread(
+        self, symbol: str, chain: dict, direction: str, avail_cash: float, min_credit: float = 2.0
+    ) -> Optional[Dict[str, Any]]:
+        """Build a 1-lot 200pt/100pt Hedged Credit Spread fitting inside Rs.30k virtual capital."""
+        spot = float(chain.get("spotLtp") or 0.0)
+        if spot <= 0:
+            return None
+        step = SYMBOL_SPECS[symbol]["strike_step"]
+        lot_size = self.lot_sizes[symbol]
+        atm = int(round(spot / step) * step)
+        width_steps = 2
+
+        if direction == "BULL_PUT":
+            sell_k = atm - step
+            buy_k = sell_k - (width_steps * step)
+            opt_type = "PE"
+        else:
+            sell_k = atm + step
+            buy_k = sell_k + (width_steps * step)
+            opt_type = "CE"
+
+        sell_ltp = self._find_strike_ltp(chain, sell_k, opt_type)
+        buy_ltp = self._find_strike_ltp(chain, buy_k, opt_type)
+        if not sell_ltp or not buy_ltp or (sell_ltp - buy_ltp) < min_credit:
+            return None
+
+        net_credit = round(sell_ltp - buy_ltp, 2)
+        max_loss_margin = (abs(sell_k - buy_k) - net_credit) * lot_size
+        # Hedged 1-lot margin estimate capped sensibly inside Rs.26,000 buffer
+        margin_blocked = round(max(15000.0, min(26000.0, max_loss_margin * 1.4)), 2)
+        if margin_blocked > avail_cash:
+            return None
+
+        return {
+            "direction": direction,
+            "opt_type": opt_type,
+            "sell_strike": sell_k,
+            "buy_strike": buy_k,
+            "sell_ltp": sell_ltp,
+            "buy_ltp": buy_ltp,
+            "net_credit": net_credit,
+            "qty": lot_size,
+            "margin_blocked": margin_blocked,
+        }
+
+    def _pick_iron_condor(
+        self, symbol: str, chain: dict, orh: float, orl: float, avail_cash: float, min_credit: float = 18.0
+    ) -> Optional[Dict[str, Any]]:
+        """Build 1-Lot 4-Leg Hedged Iron Condor fitting safely inside Rs.75k (leaves Rs.30k+ buffer)."""
+        spot = float(chain.get("spotLtp") or 0.0)
+        if spot <= 0:
+            return None
+        step = SYMBOL_SPECS[symbol]["strike_step"]
+        lot_size = self.lot_sizes[symbol]
+        atm = int(round(spot / step) * step)
+        ce_anchor = max(atm + 3 * step, int(((orh or spot) // step + 2) * step))
+        pe_anchor = min(atm - 3 * step, int(((orl or spot) // step - 1) * step))
+        candidates = [
+            (ce_anchor, ce_anchor + 2 * step, pe_anchor, pe_anchor - 2 * step),
+            (atm + 2 * step, atm + 4 * step, atm - 2 * step, atm - 4 * step),
+            (max(atm + step, int(((orh or spot) // step + 1) * step)), max(atm + step, int(((orh or spot) // step + 1) * step)) + 2 * step,
+             min(atm - step, int(((orl or spot) // step) * step)), min(atm - step, int(((orl or spot) // step) * step)) - 2 * step),
+            (atm + step, atm + 3 * step, atm - step, atm - 3 * step),
+        ]
+        chosen = None
+        for sc, bc, sp, bp in candidates:
+            s_ce = self._find_strike_ltp(chain, sc, "CE")
+            b_ce = self._find_strike_ltp(chain, bc, "CE")
+            s_pe = self._find_strike_ltp(chain, sp, "PE")
+            b_pe = self._find_strike_ltp(chain, bp, "PE")
+            if None not in (s_ce, b_ce, s_pe, b_pe):
+                chosen = (sc, bc, sp, bp, s_ce, b_ce, s_pe, b_pe)
+                break
+        if not chosen:
+            return None
+        sell_ce, buy_ce, sell_pe, buy_pe, s_ce, b_ce, s_pe, b_pe = chosen
+
+        ce_cred = round(float(s_ce) - float(b_ce), 2)
+        pe_cred = round(float(s_pe) - float(b_pe), 2)
+        net_credit = round(ce_cred + pe_cred, 2)
+        if ce_cred <= 1.0 or pe_cred <= 1.0 or net_credit < min_credit:
+            return None
+
+        max_wing_loss = (abs(buy_ce - sell_ce) - net_credit * 0.5) * lot_size
+        margin_blocked = round(max(32000.0, min(44000.0, max_wing_loss * 1.4)), 2)
+        if margin_blocked > avail_cash:
+            return None
+
+        return {
+            "sell_ce": sell_ce,
+            "buy_ce": buy_ce,
+            "sell_pe": sell_pe,
+            "buy_pe": buy_pe,
+            "s_ce_ltp": float(s_ce),
+            "b_ce_ltp": float(b_ce),
+            "s_pe_ltp": float(s_pe),
+            "b_pe_ltp": float(b_pe),
+            "net_credit": net_credit,
+            "qty": lot_size,
+            "margin_blocked": margin_blocked,
+            "orh": orh or (spot + step),
+            "orl": orl or (spot - step),
+        }
+
+    def _compute_spot_zscore_locked(self, symbol: str, spot_now: float, vwap: float) -> float:
+        hist = list(self.spot_histories.get(symbol, []))
+        if len(hist) < 4 or vwap <= 0:
+            return 0.0
+        diffs = [float(x.get("spot", vwap)) - float(x.get("vwap", vwap)) for x in hist[-60:]]
+        mean = sum(diffs) / len(diffs)
+        var = sum((d - mean) ** 2 for d in diffs) / max(1, len(diffs))
+        floor_sd = 5.0 if symbol == "NIFTY" else 15.0
+        std = max(floor_sd, var ** 0.5)
+        return round((spot_now - vwap) / std, 2)
+
+    @staticmethod
+    def _norm_cdf(x: float) -> float:
+        return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+    def _compute_pop_pct(self, symbol: str, chain: Optional[dict], pos: Optional[dict], atm_iv_pct: float = 1.1) -> float:
+        """Compute statistical Probability of Profit (POP %) using expected intraday move & distance to breakeven."""
+        spot = float((chain or {}).get("spotLtp") or 0.0)
+        if spot <= 0 or not pos:
+            return 0.0
+        step = SYMBOL_SPECS[symbol]["strike_step"]
+        em = max(spot * (max(0.55, atm_iv_pct) / 100.0) * 0.65, step * 1.6)
+        kind = str(pos.get("kind", "BUY_OPTION"))
+        credit = float(pos.get("entry_ltp") or 0.0)
+        if kind in ("IRON_CONDOR", "IRON_FLY"):
+            hi_be = float(pos.get("sell_ce", spot + step)) + credit * 0.5
+            lo_be = float(pos.get("sell_pe", spot - step)) - credit * 0.5
+            p = max(0.05, min(0.95, self._norm_cdf((hi_be - spot) / em) - self._norm_cdf((lo_be - spot) / em)))
+            return round(p * 100.0, 1)
+        if kind == "CREDIT_SPREAD":
+            ot = pos.get("opt_type", "PE")
+            be = (float(pos.get("sell_strike", spot)) - credit) if ot == "PE" else (float(pos.get("sell_strike", spot)) + credit)
+            z = (spot - be) / em if ot == "PE" else (be - spot) / em
+            return round(max(0.05, min(0.95, self._norm_cdf(z))) * 100.0, 1)
+        if kind in ("BUY_OPTION", "DEBIT_SPREAD"):
+            ot = pos.get("opt_type", "CE")
+            k = float(pos.get("buy_strike", pos.get("strike", spot)))
+            be = (k + credit * 0.5) if ot == "CE" else (k - credit * 0.5)
+            z = (spot - be) / em if ot == "CE" else (be - spot) / em
+            return round(max(0.15, min(0.85, self._norm_cdf(z))) * 100.0, 1)
+        return 55.0
+
+    def _pick_iron_fly(
+        self, symbol: str, chain: dict, avail_cash: float, min_credit: float = 28.0
+    ) -> Optional[Dict[str, Any]]:
+        """Build 1-Lot 4-Leg Hedged Iron Butterfly (Sell ATM CE+PE, Buy OTM Wings)."""
+        spot = float(chain.get("spotLtp") or 0.0)
+        if spot <= 0:
+            return None
+        step = SYMBOL_SPECS[symbol]["strike_step"]
+        lot_size = self.lot_sizes[symbol]
+        atm = int(round(spot / step) * step)
+        for w in (2, 3):
+            buy_ce, buy_pe = atm + w * step, atm - w * step
+            s_ce = self._find_strike_ltp(chain, atm, "CE")
+            s_pe = self._find_strike_ltp(chain, atm, "PE")
+            b_ce = self._find_strike_ltp(chain, buy_ce, "CE")
+            b_pe = self._find_strike_ltp(chain, buy_pe, "PE")
+            if None in (s_ce, b_ce, s_pe, b_pe):
+                continue
+            net_credit = round((float(s_ce) - float(b_ce)) + (float(s_pe) - float(b_pe)), 2)
+            if net_credit < min_credit:
+                continue
+            wing_w = abs(buy_ce - atm)
+            max_loss = max(50.0, wing_w - net_credit) * lot_size
+            margin_blocked = round(max(30000.0, min(42000.0, max_loss * 1.15)), 2)
+            if margin_blocked > avail_cash:
+                continue
+            return {
+                "atm": atm,
+                "sell_ce": atm,
+                "sell_pe": atm,
+                "buy_ce": buy_ce,
+                "buy_pe": buy_pe,
+                "s_ce_ltp": float(s_ce),
+                "b_ce_ltp": float(b_ce),
+                "s_pe_ltp": float(s_pe),
+                "b_pe_ltp": float(b_pe),
+                "net_credit": net_credit,
+                "qty": lot_size,
+                "margin_blocked": margin_blocked,
+            }
+        return None
+
+    def _pick_debit_spread(
+        self, symbol: str, chain: dict, direction: str, avail_cash: float
+    ) -> Optional[Dict[str, Any]]:
+        """Build 1-Lot Defined-Risk Debit Spread (BULL_CALL or BEAR_PUT)."""
+        spot = float(chain.get("spotLtp") or 0.0)
+        if spot <= 0:
+            return None
+        step = SYMBOL_SPECS[symbol]["strike_step"]
+        lot_size = self.lot_sizes[symbol]
+        atm = int(round(spot / step) * step)
+        if direction == "BULL_CALL":
+            buy_k, sell_k, opt_type = atm, atm + 2 * step, "CE"
+        else:
+            buy_k, sell_k, opt_type = atm, atm - 2 * step, "PE"
+        buy_ltp = self._find_strike_ltp(chain, buy_k, opt_type)
+        sell_ltp = self._find_strike_ltp(chain, sell_k, opt_type)
+        if not buy_ltp or not sell_ltp or buy_ltp <= sell_ltp + 4.0:
+            return None
+        net_debit = round(float(buy_ltp) - float(sell_ltp), 2)
+        cost = round(net_debit * lot_size, 2)
+        if cost > avail_cash or cost < 400.0:
+            return None
+        return {
+            "direction": direction,
+            "opt_type": opt_type,
+            "buy_strike": buy_k,
+            "sell_strike": sell_k,
+            "buy_ltp": float(buy_ltp),
+            "sell_ltp": float(sell_ltp),
+            "net_debit": net_debit,
+            "qty": lot_size,
+            "cost": cost,
+        }
+
+    def _pick_calendar_spread(
+        self, symbol: str, near_chain: dict, far_chain: Optional[dict], opt_type: str, avail_cash: float
+    ) -> Optional[Dict[str, Any]]:
+        """Build 1-Lot ATM Calendar Spread (Sell Current Expiry, Buy Next Expiry)."""
+        if not far_chain:
+            return None
+        spot = float(near_chain.get("spotLtp") or 0.0)
+        if spot <= 0:
+            return None
+        step = SYMBOL_SPECS[symbol]["strike_step"]
+        lot_size = self.lot_sizes[symbol]
+        atm = int(round(spot / step) * step)
+        near_ltp = self._find_strike_ltp(near_chain, atm, opt_type)
+        far_ltp = self._find_strike_ltp(far_chain, atm, opt_type)
+        if not near_ltp or not far_ltp or far_ltp <= near_ltp + 2.0:
+            return None
+        net_debit = round(float(far_ltp) - float(near_ltp), 2)
+        margin_blocked = round(max(14000.0, min(32000.0, net_debit * lot_size * 2.2)), 2)
+        if margin_blocked > avail_cash:
+            return None
+        return {
+            "strike": atm,
+            "opt_type": opt_type,
+            "near_ltp": float(near_ltp),
+            "far_ltp": float(far_ltp),
+            "far_expiry": far_chain.get("expiry", "NEXT-EXP"),
+            "net_debit": net_debit,
+            "qty": lot_size,
+            "margin_blocked": margin_blocked,
+        }
+
+    def _pick_long_straddle(
+        self, symbol: str, chain: dict, avail_cash: float
+    ) -> Optional[Dict[str, Any]]:
+        """Build 1-Lot ATM Long Straddle (Buy ATM CE + Buy ATM PE) for Breakout / Event Days."""
+        spot = float(chain.get("spotLtp") or 0.0)
+        if spot <= 0:
+            return None
+        step = SYMBOL_SPECS[symbol]["strike_step"]
+        lot_size = self.lot_sizes[symbol]
+        atm = int(round(spot / step) * step)
+        ce_ltp = self._find_strike_ltp(chain, atm, "CE")
+        pe_ltp = self._find_strike_ltp(chain, atm, "PE")
+        if not ce_ltp or not pe_ltp:
+            return None
+        comb = round(float(ce_ltp) + float(pe_ltp), 2)
+        cost = round(comb * lot_size, 2)
+        if cost > avail_cash or comb < 10.0:
+            return None
+        return {
+            "strike": atm,
+            "ce_ltp": float(ce_ltp),
+            "pe_ltp": float(pe_ltp),
+            "combined_ltp": comb,
+            "qty": lot_size,
+            "cost": cost,
+        }
+
+    def _check_daily_goal_locked(self) -> None:
+        today = datetime.now().strftime("%Y-%m-%d")
+        goal = float(self.state["config"].get("daily_profit_goal", 6000.0))
+        daily_pnl = self._daily_realized_pnl_locked()
+        if daily_pnl >= goal and self.state.get("daily_goal_notified_date") != today:
+            self.state["daily_goal_notified_date"] = today
+            self._log_signal_locked(f"GOAL REACHED: Daily Profit Rs.{daily_pnl:+,.2f} >= Rs.{goal:,.0f}. Session closed!")
+            self._notify(
+                f"🏆 DAILY PROFIT GOAL REACHED!\n"
+                f"Today's Profit: +Rs.{daily_pnl:,.2f} (Goal: Rs.{goal:,.0f})\n"
+                f"போதும் மச்சி! இன்றைய டார்கெட் முடிந்துவிட்டதால் செஷன் பாதுகாப்பாக க்ளோஸ் செய்யப்பட்டது."
+            )
+
+    def _open_buy_position_locked(
+        self, symbol: str, strike: int, opt_type: str, ltp: float, qty: int, lots: int, reason: str, mode: str
+    ) -> Tuple[bool, str]:
+        if self.state.get("open_position") is not None:
+            return False, "An open paper position already exists"
+        cost = round(ltp * qty, 2)
+        cash = float(self.state["cash"])
+        if cost > cash:
+            return False, f"Insufficient virtual cash (need Rs.{cost:,.2f}, have Rs.{cash:,.2f})"
+
+        cfg = self.state["config"]
+        sl_ltp = round(max(0.5, ltp * (1.0 - float(cfg["stop_loss_pct"]) / 100.0)), 2)
+        t1_ltp = round(ltp * (1.0 + float(cfg["target1_pct"]) / 100.0), 2)
+        t2_ltp = round(ltp * (1.0 + float(cfg["target2_pct"]) / 100.0), 2)
+        now_t = datetime.now().strftime("%H:%M:%S")
+        contract = f"{symbol} {strike} {opt_type}"
+
+        self.state["cash"] = round(cash - cost, 2)
+        m = self.state.setdefault("metrics", {})
+        m["entries_executed"] = int(m.get("entries_executed", 0)) + 1
+        key = "auto_entries" if mode == "AUTO" else "manual_entries"
+        m[key] = int(m.get(key, 0)) + 1
+        self.agent_phase = f"Managing {contract} (Watching T1/T2 & SL)"
+        self.state["open_position"] = {
+            "id": f"PT-{int(time.time())}",
+            "kind": "BUY_OPTION",
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "symbol": symbol,
+            "contract": contract,
+            "strike": int(strike),
+            "opt_type": opt_type,
+            "qty": int(qty),
+            "initial_qty": int(qty),
+            "lot_size": self.lot_sizes[symbol],
+            "lots": int(lots),
+            "entry_time": now_t,
+            "entry_ltp": ltp,
+            "current_ltp": ltp,
+            "peak_ltp": ltp,
+            "sl_ltp": sl_ltp,
+            "target1_ltp": t1_ltp,
+            "target2_ltp": t2_ltp,
+            "target_ltp": t2_ltp,
+            "t1_hit": False,
+            "trail_active": False,
+            "cost": cost,
+            "unrealized_pnl": 0.0,
+            "pnl_pct": 0.0,
+            "reason": reason,
+            "mode": mode,
+        }
+        self._log_signal_locked(f"BUY {contract} x{qty} @ Rs.{ltp:.2f} | T1 {t1_ltp} | T2 {t2_ltp} | SL {sl_ltp}")
+        self._save_state_locked()
+        self._notify(
+            f"🟢 PAPER ENTRY ({mode})\n"
+            f"Time: {now_t}\n"
+            f"Call/Put: {contract} ({lots} Lot / Qty {qty})\n"
+            f"Buy @ Rs.{ltp:.2f} (Cost: Rs.{cost:,.0f})\n"
+            f"🎯 T1: Rs.{t1_ltp:.2f} | 🏆 T2: Rs.{t2_ltp:.2f} | 🛑 SL: Rs.{sl_ltp:.2f}\n"
+            f"Reason: {reason}"
+        )
+        return True, "Paper Buy order placed"
+
+    def _open_spread_position_locked(
+        self, symbol: str, sp: Dict[str, Any], reason: str, mode: str, smart: bool = False
+    ) -> Tuple[bool, str]:
+        if self.state.get("open_position") is not None:
+            return False, "An open paper position already exists"
+        unit_margin = float(sp["margin_blocked"])
+        lot_mult = self._active_lot_multiplier_locked(unit_margin) if mode == "AUTO" else 1
+        margin = round(unit_margin * lot_mult, 2)
+        cash = float(self.state["cash"])
+        if margin > cash:
+            return False, f"Insufficient cash for hedged margin (need Rs.{margin:,.0f})"
+
+        cfg = self.state["config"]
+        qty = int(sp["qty"]) * lot_mult
+        net_credit = float(sp["net_credit"])
+        t1_pct = float(cfg["smart_spread_t1_decay_pct"] if smart else cfg["spread_t1_decay_pct"])
+        t2_pct = float(cfg["smart_spread_t2_decay_pct"] if smart else cfg["spread_t2_decay_pct"])
+        sl_pct = float(cfg["smart_spread_sl_pct"] if smart else cfg["spread_sl_pct"])
+        t1_val = round(max(0.5, net_credit * (1.0 - t1_pct / 100.0)), 2)
+        t2_val = round(max(0.3, net_credit * (1.0 - t2_pct / 100.0)), 2)
+        sl_val = round(net_credit * (1.0 + sl_pct / 100.0), 2)
+        now_t = datetime.now().strftime("%H:%M:%S")
+        tag = "SMART SPREAD" if smart else "SPREAD"
+        contract = f"{symbol} {sp['sell_strike']}/{sp['buy_strike']} {sp['opt_type']} {tag}"
+
+        self.state["cash"] = round(cash - margin, 2)
+        m = self.state.setdefault("metrics", {})
+        m["entries_executed"] = int(m.get("entries_executed", 0)) + 1
+        key = "auto_entries" if mode == "AUTO" else "manual_entries"
+        m[key] = int(m.get(key, 0)) + 1
+        self.agent_phase = f"Managing {contract} (Watching Decay T1/T2 & SL)"
+        self.state["open_position"] = {
+            "id": f"SP-{int(time.time())}",
+            "kind": "CREDIT_SPREAD",
+            "smart_spread": smart,
+            "direction": sp.get("direction", "BULL_PUT" if sp["opt_type"] == "PE" else "BEAR_CALL"),
+            "vwap_flip_count": 0,
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "symbol": symbol,
+            "contract": contract,
+            "strike": int(sp["sell_strike"]),
+            "sell_strike": int(sp["sell_strike"]),
+            "buy_strike": int(sp["buy_strike"]),
+            "opt_type": sp["opt_type"],
+            "qty": qty,
+            "lots": lot_mult,
+            "entry_time": now_t,
+            "entry_ltp": net_credit,
+            "current_ltp": net_credit,
+            "sl_ltp": sl_val,
+            "target1_ltp": t1_val,
+            "target2_ltp": t2_val,
+            "target_ltp": t2_val,
+            "t1_hit": False,
+            "trail_active": False,
+            "cost": margin,
+            "unrealized_pnl": 0.0,
+            "pnl_pct": 0.0,
+            "reason": reason,
+            "mode": mode,
+        }
+        self._log_signal_locked(
+            f"SELL {tag} {contract} x{sp['qty']} | Hedge Buy {sp['buy_strike']} @ {sp['buy_ltp']}, Sell {sp['sell_strike']} @ {sp['sell_ltp']} | Credit {net_credit}"
+        )
+        self._save_state_locked()
+        self._notify(
+            f"🟣 PAPER {'SMART ' if smart else ''}HEDGED SPREAD ({mode})\n"
+            f"Time: {now_t}\n"
+            f"Legs: BUY {sp['buy_strike']} {sp['opt_type']} (Hedge) -> SELL {sp['sell_strike']} {sp['opt_type']}\n"
+            f"Qty: {sp['qty']} | Margin Used: Rs.{margin:,.0f} | Credit: Rs.{net_credit:.2f}\n"
+            f"🎯 T1 Spread: Rs.{t1_val:.2f} | 🏆 T2 Spread: Rs.{t2_val:.2f} | 🛑 SL: Rs.{sl_val:.2f}\n"
+            f"Reason: {reason}"
+        )
+        return True, f"{tag} placed"
+
+    def _open_iron_condor_position_locked(
+        self, symbol: str, ic: Dict[str, Any], reason: str, mode: str
+    ) -> Tuple[bool, str]:
+        if self.state.get("open_position") is not None:
+            return False, "An open paper position already exists"
+        unit_margin = float(ic["margin_blocked"])
+        lot_mult = self._active_lot_multiplier_locked(unit_margin) if mode == "AUTO" else 1
+        margin = round(unit_margin * lot_mult, 2)
+        cash = float(self.state["cash"])
+        if margin > cash:
+            return False, f"Insufficient cash for Iron Condor (need Rs.{margin:,.0f})"
+
+        cfg = self.state["config"]
+        net_credit = float(ic["net_credit"])
+        qty = int(ic["qty"]) * lot_mult
+        tp_inr = float(cfg.get("safe_75k_tp_inr", 1350.0)) * lot_mult
+        sl_inr = float(cfg.get("safe_75k_sl_inr", 1100.0)) * lot_mult
+        t2_val = round(max(0.5, net_credit - (tp_inr / max(1, qty))), 2)
+        t1_val = round(max(0.5, (net_credit + t2_val) / 2.0), 2)
+        sl_val = round(net_credit + (sl_inr / max(1, qty)), 2)
+        now_t = datetime.now().strftime("%H:%M:%S")
+        contract = f"{symbol} {ic['sell_pe']}/{ic['sell_ce']} SAFE CONDOR"
+
+        self.state["cash"] = round(cash - margin, 2)
+        m = self.state.setdefault("metrics", {})
+        m["entries_executed"] = int(m.get("entries_executed", 0)) + 1
+        key = "auto_entries" if mode == "AUTO" else "manual_entries"
+        m[key] = int(m.get(key, 0)) + 1
+        self.agent_phase = f"Managing {contract} (TP +Rs.{tp_inr:.0f} / SL -Rs.{sl_inr:.0f})"
+        self.state["open_position"] = {
+            "id": f"IC-{int(time.time())}",
+            "kind": "IRON_CONDOR",
+            "deduct_charges": True,
+            "safe_75k": True,
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "symbol": symbol,
+            "contract": contract,
+            "strike": int(ic["sell_ce"]),
+            "sell_ce": int(ic["sell_ce"]),
+            "buy_ce": int(ic["buy_ce"]),
+            "sell_pe": int(ic["sell_pe"]),
+            "buy_pe": int(ic["buy_pe"]),
+            "orh": float(ic["orh"]),
+            "orl": float(ic["orl"]),
+            "opt_type": "IC",
+            "qty": qty,
+            "lots": lot_mult,
+            "entry_time": now_t,
+            "entry_ltp": net_credit,
+            "entry_sell_sum": round(ic["s_ce_ltp"] + ic["s_pe_ltp"], 2),
+            "entry_buy_sum": round(ic["b_ce_ltp"] + ic["b_pe_ltp"], 2),
+            "current_ltp": net_credit,
+            "sl_ltp": sl_val,
+            "target1_ltp": t1_val,
+            "target2_ltp": t2_val,
+            "target_ltp": t2_val,
+            "t1_hit": False,
+            "trail_active": False,
+            "cost": margin,
+            "unrealized_pnl": 0.0,
+            "pnl_pct": 0.0,
+            "reason": reason,
+            "mode": mode,
+        }
+        self._log_signal_locked(
+            f"SELL IRON CONDOR {contract} x{qty} | CE {ic['sell_ce']}/{ic['buy_ce']} & PE {ic['sell_pe']}/{ic['buy_pe']} | Credit {net_credit}"
+        )
+        self._save_state_locked()
+        self._notify(
+            f"🛡️ SAFE 75K IRON CONDOR ({mode})\n"
+            f"Time: {now_t} | Qty: {qty} (1 Lot)\n"
+            f"CE Wing: Buy {ic['buy_ce']} -> Sell {ic['sell_ce']}\n"
+            f"PE Wing: Buy {ic['buy_pe']} -> Sell {ic['sell_pe']}\n"
+            f"Margin: Rs.{margin:,.0f} (Buffer Cash: Rs.{self.state['cash']:,.0f})\n"
+            f"Credit: Rs.{net_credit:.2f} | 🎯 TP: +Rs.{tp_inr:,.0f} | 🛑 SL: -Rs.{sl_inr:,.0f}"
+        )
+        return True, "Safe Iron Condor placed"
+
+    def _open_iron_fly_position_locked(
+        self, symbol: str, fly: Dict[str, Any], reason: str, mode: str
+    ) -> Tuple[bool, str]:
+        if self.state.get("open_position") is not None:
+            return False, "An open paper position already exists"
+        margin = float(fly["margin_blocked"])
+        cash = float(self.state["cash"])
+        if margin > cash:
+            return False, f"Insufficient cash for Iron Fly (need Rs.{margin:,.0f})"
+        cfg = self.state["config"]
+        net_credit = float(fly["net_credit"])
+        qty = int(fly["qty"])
+        tp_inr = float(cfg.get("safe_75k_tp_inr", 1450.0))
+        sl_inr = float(cfg.get("safe_75k_sl_inr", 1100.0))
+        t2_val = round(max(0.5, net_credit - (tp_inr / max(1, qty))), 2)
+        t1_val = round(max(0.5, (net_credit + t2_val) / 2.0), 2)
+        sl_val = round(net_credit + (sl_inr / max(1, qty)), 2)
+        now_t = datetime.now().strftime("%H:%M:%S")
+        contract = f"{symbol} {fly['atm']} IRON FLY"
+        self.state["cash"] = round(cash - margin, 2)
+        m = self.state.setdefault("metrics", {})
+        m["entries_executed"] = int(m.get("entries_executed", 0)) + 1
+        key = "auto_entries" if mode == "AUTO" else "manual_entries"
+        m[key] = int(m.get(key, 0)) + 1
+        self.agent_phase = f"Managing {contract} (TP +Rs.{tp_inr:.0f} / SL -Rs.{sl_inr:.0f})"
+        self.state["open_position"] = {
+            "id": f"IF-{int(time.time())}",
+            "kind": "IRON_FLY",
+            "deduct_charges": True,
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "symbol": symbol,
+            "contract": contract,
+            "strike": int(fly["atm"]),
+            "sell_ce": int(fly["sell_ce"]),
+            "buy_ce": int(fly["buy_ce"]),
+            "sell_pe": int(fly["sell_pe"]),
+            "buy_pe": int(fly["buy_pe"]),
+            "opt_type": "IF",
+            "qty": qty,
+            "lots": 1,
+            "entry_time": now_t,
+            "entry_ltp": net_credit,
+            "entry_sell_sum": round(fly["s_ce_ltp"] + fly["s_pe_ltp"], 2),
+            "entry_buy_sum": round(fly["b_ce_ltp"] + fly["b_pe_ltp"], 2),
+            "current_ltp": net_credit,
+            "sl_ltp": sl_val,
+            "target1_ltp": t1_val,
+            "target2_ltp": t2_val,
+            "target_ltp": t2_val,
+            "t1_hit": False,
+            "trail_active": False,
+            "cost": margin,
+            "unrealized_pnl": 0.0,
+            "pnl_pct": 0.0,
+            "reason": reason,
+            "mode": mode,
+        }
+        self._log_signal_locked(f"SELL {contract} x{qty} | Wings {fly['buy_pe']}/{fly['buy_ce']} | Credit {net_credit}")
+        self._save_state_locked()
+        self._notify(f"🦋 IRON FLY ({mode})\n{contract} x{qty} | Credit Rs.{net_credit:.2f}\nWings: {fly['buy_pe']} PE & {fly['buy_ce']} CE | SL -Rs.{sl_inr:,.0f}")
+        return True, "Iron Butterfly placed"
+
+    def _open_debit_spread_position_locked(
+        self, symbol: str, ds: Dict[str, Any], reason: str, mode: str
+    ) -> Tuple[bool, str]:
+        if self.state.get("open_position") is not None:
+            return False, "An open paper position already exists"
+        cost = float(ds["cost"])
+        cash = float(self.state["cash"])
+        if cost > cash:
+            return False, f"Insufficient cash for Debit Spread (need Rs.{cost:,.0f})"
+        net_debit = float(ds["net_debit"])
+        qty = int(ds["qty"])
+        t1_val = round(net_debit * 1.30, 2)
+        t2_val = round(net_debit * 1.65, 2)
+        sl_val = round(max(1.0, net_debit * 0.65), 2)
+        now_t = datetime.now().strftime("%H:%M:%S")
+        contract = f"{symbol} {ds['buy_strike']}/{ds['sell_strike']} {ds['opt_type']} DEBIT"
+        self.state["cash"] = round(cash - cost, 2)
+        m = self.state.setdefault("metrics", {})
+        m["entries_executed"] = int(m.get("entries_executed", 0)) + 1
+        key = "auto_entries" if mode == "AUTO" else "manual_entries"
+        m[key] = int(m.get(key, 0)) + 1
+        self.agent_phase = f"Managing {contract} (T1 {t1_val} / T2 {t2_val})"
+        self.state["open_position"] = {
+            "id": f"DS-{int(time.time())}",
+            "kind": "DEBIT_SPREAD",
+            "deduct_charges": True,
+            "direction": ds["direction"],
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "symbol": symbol,
+            "contract": contract,
+            "strike": int(ds["buy_strike"]),
+            "buy_strike": int(ds["buy_strike"]),
+            "sell_strike": int(ds["sell_strike"]),
+            "opt_type": ds["opt_type"],
+            "qty": qty,
+            "lots": 1,
+            "entry_time": now_t,
+            "entry_ltp": net_debit,
+            "buy_ltp": float(ds["buy_ltp"]),
+            "sell_ltp": float(ds["sell_ltp"]),
+            "current_ltp": net_debit,
+            "sl_ltp": sl_val,
+            "target1_ltp": t1_val,
+            "target2_ltp": t2_val,
+            "target_ltp": t2_val,
+            "t1_hit": False,
+            "trail_active": False,
+            "cost": cost,
+            "unrealized_pnl": 0.0,
+            "pnl_pct": 0.0,
+            "reason": reason,
+            "mode": mode,
+        }
+        self._log_signal_locked(f"BUY {contract} x{qty} @ Net Rs.{net_debit:.2f} | Cost Rs.{cost:,.0f} | T2 {t2_val} | SL {sl_val}")
+        self._save_state_locked()
+        self._notify(f"📐 DEBIT SPREAD ({mode})\n{contract} x{qty} | Debit Rs.{net_debit:.2f} (Max Risk Rs.{cost:,.0f})\n🎯 T1 {t1_val} | 🏆 T2 {t2_val} | 🛑 SL {sl_val}")
+        return True, "Debit Spread placed"
+
+    def _open_calendar_position_locked(
+        self, symbol: str, cal: Dict[str, Any], reason: str, mode: str
+    ) -> Tuple[bool, str]:
+        if self.state.get("open_position") is not None:
+            return False, "An open paper position already exists"
+        margin = float(cal["margin_blocked"])
+        cash = float(self.state["cash"])
+        if margin > cash:
+            return False, f"Insufficient cash for Calendar Spread (need Rs.{margin:,.0f})"
+        net_debit = float(cal["net_debit"])
+        qty = int(cal["qty"])
+        t1_val = round(net_debit * 1.18, 2)
+        t2_val = round(net_debit * 1.35, 2)
+        sl_val = round(max(1.0, net_debit * 0.72), 2)
+        now_t = datetime.now().strftime("%H:%M:%S")
+        contract = f"{symbol} {cal['strike']} {cal['opt_type']} CALENDAR"
+        self.state["cash"] = round(cash - margin, 2)
+        m = self.state.setdefault("metrics", {})
+        m["entries_executed"] = int(m.get("entries_executed", 0)) + 1
+        key = "auto_entries" if mode == "AUTO" else "manual_entries"
+        m[key] = int(m.get(key, 0)) + 1
+        self.agent_phase = f"Managing {contract} (Far Exp {cal['far_expiry']})"
+        self.state["open_position"] = {
+            "id": f"CAL-{int(time.time())}",
+            "kind": "CALENDAR",
+            "deduct_charges": True,
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "symbol": symbol,
+            "contract": contract,
+            "strike": int(cal["strike"]),
+            "opt_type": cal["opt_type"],
+            "far_expiry": cal["far_expiry"],
+            "qty": qty,
+            "lots": 1,
+            "entry_time": now_t,
+            "entry_ltp": net_debit,
+            "near_ltp": float(cal["near_ltp"]),
+            "far_ltp": float(cal["far_ltp"]),
+            "current_ltp": net_debit,
+            "sl_ltp": sl_val,
+            "target1_ltp": t1_val,
+            "target2_ltp": t2_val,
+            "target_ltp": t2_val,
+            "t1_hit": False,
+            "trail_active": False,
+            "cost": margin,
+            "unrealized_pnl": 0.0,
+            "pnl_pct": 0.0,
+            "reason": reason,
+            "mode": mode,
+        }
+        self._log_signal_locked(f"CALENDAR {contract} x{qty} | Sell Near {cal['near_ltp']} / Buy {cal['far_expiry']} {cal['far_ltp']} | Spread {net_debit}")
+        self._save_state_locked()
+        self._notify(f"📅 CALENDAR SPREAD ({mode})\n{contract} x{qty} | Spread Debit Rs.{net_debit:.2f}\nFar Exp: {cal['far_expiry']} | 🎯 T2 {t2_val} | 🛑 SL {sl_val}")
+        return True, "Calendar Spread placed"
+
+    def _open_long_straddle_position_locked(
+        self, symbol: str, st: Dict[str, Any], reason: str, mode: str
+    ) -> Tuple[bool, str]:
+        if self.state.get("open_position") is not None:
+            return False, "An open paper position already exists"
+        cost = float(st["cost"])
+        cash = float(self.state["cash"])
+        if cost > cash:
+            return False, f"Insufficient cash for Long Straddle (need Rs.{cost:,.0f})"
+        comb = float(st["combined_ltp"])
+        qty = int(st["qty"])
+        t1_val = round(comb * 1.25, 2)
+        t2_val = round(comb * 1.50, 2)
+        sl_val = round(max(2.0, comb * 0.72), 2)
+        now_t = datetime.now().strftime("%H:%M:%S")
+        contract = f"{symbol} {st['strike']} STRADDLE"
+        self.state["cash"] = round(cash - cost, 2)
+        m = self.state.setdefault("metrics", {})
+        m["entries_executed"] = int(m.get("entries_executed", 0)) + 1
+        key = "auto_entries" if mode == "AUTO" else "manual_entries"
+        m[key] = int(m.get(key, 0)) + 1
+        self.agent_phase = f"Managing {contract} (Event Breakout T1/T2)"
+        self.state["open_position"] = {
+            "id": f"ST-{int(time.time())}",
+            "kind": "LONG_STRADDLE",
+            "deduct_charges": True,
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "symbol": symbol,
+            "contract": contract,
+            "strike": int(st["strike"]),
+            "opt_type": "CE+PE",
+            "qty": qty,
+            "lots": 1,
+            "entry_time": now_t,
+            "entry_ltp": comb,
+            "ce_ltp": float(st["ce_ltp"]),
+            "pe_ltp": float(st["pe_ltp"]),
+            "current_ltp": comb,
+            "sl_ltp": sl_val,
+            "target1_ltp": t1_val,
+            "target2_ltp": t2_val,
+            "target_ltp": t2_val,
+            "t1_hit": False,
+            "trail_active": False,
+            "cost": cost,
+            "unrealized_pnl": 0.0,
+            "pnl_pct": 0.0,
+            "reason": reason,
+            "mode": mode,
+        }
+        self._log_signal_locked(f"BUY {contract} x{qty} @ Combined Rs.{comb:.2f} | Cost Rs.{cost:,.0f}")
+        self._save_state_locked()
+        self._notify(f"💥 EVENT LONG STRADDLE ({mode})\n{contract} x{qty} | Comb Rs.{comb:.2f}\n🎯 T1 {t1_val} | 🏆 T2 {t2_val} | 🛑 SL {sl_val}")
+        return True, "Long Straddle placed"
+
+    def _update_open_position_locked(self, chain: dict, symbol: str) -> None:
+        pos = self.state.get("open_position")
+        if not pos or pos["symbol"] != symbol:
+            return
+
+        if pos.get("kind") in ("IRON_CONDOR", "IRON_FLY"):
+            s_ce = self._find_strike_ltp(chain, pos["sell_ce"], "CE")
+            b_ce = self._find_strike_ltp(chain, pos["buy_ce"], "CE")
+            s_pe = self._find_strike_ltp(chain, pos["sell_pe"], "PE")
+            b_pe = self._find_strike_ltp(chain, pos["buy_pe"], "PE")
+            if None in (s_ce, b_ce, s_pe, b_pe):
+                return
+            cur_val = round(max(0.10, (float(s_ce) - float(b_ce)) + (float(s_pe) - float(b_pe))), 2)
+            pos["current_ltp"] = cur_val
+            pos["exit_buy_sum"] = round(float(s_ce) + float(s_pe), 2)
+            pos["exit_sell_sum"] = round(float(b_ce) + float(b_pe), 2)
+            entry_c = float(pos["entry_ltp"])
+            pnl = round((entry_c - cur_val) * int(pos["qty"]), 2)
+            pnl_pct = round(((entry_c - cur_val) / entry_c) * 100.0, 2) if entry_c > 0 else 0.0
+            pos["unrealized_pnl"] = pnl
+            pos["pnl_pct"] = pnl_pct
+
+            spot_now = float(chain.get("spotLtp") or 0.0)
+            brk_buf = 22.0 if symbol == "NIFTY" else 65.0
+            lot_mult = max(1, int(pos.get("lots", 1)))
+            exit_reason: Optional[str] = None
+            if cur_val <= float(pos["target2_ltp"]) or pnl >= float(self.state["config"].get("safe_75k_tp_inr", 1350.0)) * lot_mult:
+                exit_reason = "SAFE_TARGET_HIT"
+            elif cur_val >= float(pos["sl_ltp"]) or pnl <= -float(self.state["config"].get("safe_75k_sl_inr", 1100.0)) * lot_mult:
+                exit_reason = "STOP_LOSS"
+            elif (trail_exit := self._check_trailing_profit_lock_locked(pos, pnl)):
+                exit_reason = trail_exit
+            elif pos.get("kind") == "IRON_CONDOR" and spot_now > 0 and (spot_now > float(pos.get("orh", spot_now)) + brk_buf or spot_now < float(pos.get("orl", spot_now)) - brk_buf):
+                if self._try_adjust_iron_condor_locked(pos, chain, symbol, spot_now, brk_buf):
+                    return
+                exit_reason = "ORB_BREAKOUT_GUARD"
+            elif not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") >= str(self.state["config"].get("square_off_hhmm", "15:15")):
+                exit_reason = f"TIME_EXIT_{self.state['config']['square_off_hhmm']}"
+
+            if exit_reason:
+                self._close_position_locked(exit_ltp=cur_val, reason=exit_reason)
+            return
+
+        if pos.get("kind") == "DEBIT_SPREAD":
+            buy_ltp = self._find_strike_ltp(chain, pos["buy_strike"], pos["opt_type"])
+            sell_ltp = self._find_strike_ltp(chain, pos["sell_strike"], pos["opt_type"])
+            if buy_ltp is None or sell_ltp is None:
+                return
+            cur_val = round(max(0.20, float(buy_ltp) - float(sell_ltp)), 2)
+            pos["current_ltp"] = cur_val
+            entry_c = float(pos["entry_ltp"])
+            pnl = round((cur_val - entry_c) * int(pos["qty"]), 2)
+            pnl_pct = round(((cur_val - entry_c) / entry_c) * 100.0, 2) if entry_c > 0 else 0.0
+            pos["unrealized_pnl"] = pnl
+            pos["pnl_pct"] = pnl_pct
+            if not pos.get("t1_hit") and cur_val >= float(pos["target1_ltp"]):
+                pos["t1_hit"] = True
+                pos["trail_active"] = True
+                pos["sl_ltp"] = round(entry_c * 1.05, 2)
+                self.state["metrics"]["t1_hits"] = int(self.state["metrics"].get("t1_hits", 0)) + 1
+                self._log_signal_locked(f"TARGET 1 HIT ({pos['contract']}): Spread Rs.{cur_val:.2f} | SL trailed to {pos['sl_ltp']}")
+                self._save_state_locked()
+            exit_reason = None
+            if cur_val >= float(pos["target2_ltp"]):
+                exit_reason = "TARGET_2_HIT"
+            elif cur_val <= float(pos["sl_ltp"]):
+                exit_reason = "TRAILING_SL" if pos.get("trail_active") else "STOP_LOSS"
+            elif (trail_exit := self._check_trailing_profit_lock_locked(pos, pnl)):
+                exit_reason = trail_exit
+            elif not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") >= str(self.state["config"].get("square_off_hhmm", "15:15")):
+                exit_reason = f"TIME_EXIT_{self.state['config']['square_off_hhmm']}"
+            if exit_reason:
+                self._close_position_locked(exit_ltp=cur_val, reason=exit_reason)
+            return
+
+        if pos.get("kind") == "CALENDAR":
+            near_ltp = self._find_strike_ltp(chain, pos["strike"], pos["opt_type"])
+            far_chain = self.next_expiry_chains.get(symbol)
+            far_ltp = self._find_strike_ltp(far_chain, pos["strike"], pos["opt_type"]) if far_chain else None
+            if near_ltp is None or far_ltp is None:
+                return
+            cur_val = round(max(0.50, float(far_ltp) - float(near_ltp)), 2)
+            pos["current_ltp"] = cur_val
+            entry_c = float(pos["entry_ltp"])
+            pnl = round((cur_val - entry_c) * int(pos["qty"]), 2)
+            pnl_pct = round(((cur_val - entry_c) / entry_c) * 100.0, 2) if entry_c > 0 else 0.0
+            pos["unrealized_pnl"] = pnl
+            pos["pnl_pct"] = pnl_pct
+            exit_reason = None
+            if cur_val >= float(pos["target2_ltp"]):
+                exit_reason = "TARGET_2_HIT"
+            elif cur_val <= float(pos["sl_ltp"]):
+                exit_reason = "STOP_LOSS"
+            elif (trail_exit := self._check_trailing_profit_lock_locked(pos, pnl)):
+                exit_reason = trail_exit
+            elif not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") >= str(self.state["config"].get("square_off_hhmm", "15:15")):
+                exit_reason = f"TIME_EXIT_{self.state['config']['square_off_hhmm']}"
+            if exit_reason:
+                self._close_position_locked(exit_ltp=cur_val, reason=exit_reason)
+            return
+
+        if pos.get("kind") == "LONG_STRADDLE":
+            ce_ltp = self._find_strike_ltp(chain, pos["strike"], "CE")
+            pe_ltp = self._find_strike_ltp(chain, pos["strike"], "PE")
+            if ce_ltp is None or pe_ltp is None:
+                return
+            cur_val = round(max(0.50, float(ce_ltp) + float(pe_ltp)), 2)
+            pos["current_ltp"] = cur_val
+            entry_c = float(pos["entry_ltp"])
+            pnl = round((cur_val - entry_c) * int(pos["qty"]), 2)
+            pnl_pct = round(((cur_val - entry_c) / entry_c) * 100.0, 2) if entry_c > 0 else 0.0
+            pos["unrealized_pnl"] = pnl
+            pos["pnl_pct"] = pnl_pct
+            if not pos.get("t1_hit") and cur_val >= float(pos["target1_ltp"]):
+                pos["t1_hit"] = True
+                pos["trail_active"] = True
+                pos["sl_ltp"] = round(entry_c * 1.02, 2)
+                self.state["metrics"]["t1_hits"] = int(self.state["metrics"].get("t1_hits", 0)) + 1
+            exit_reason = None
+            if cur_val >= float(pos["target2_ltp"]):
+                exit_reason = "TARGET_2_HIT"
+            elif cur_val <= float(pos["sl_ltp"]):
+                exit_reason = "TRAILING_SL" if pos.get("trail_active") else "STOP_LOSS"
+            elif (trail_exit := self._check_trailing_profit_lock_locked(pos, pnl)):
+                exit_reason = trail_exit
+            elif not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") >= str(self.state["config"].get("square_off_hhmm", "15:15")):
+                exit_reason = f"TIME_EXIT_{self.state['config']['square_off_hhmm']}"
+            if exit_reason:
+                self._close_position_locked(exit_ltp=cur_val, reason=exit_reason)
+            return
+
+        if pos.get("kind") == "CREDIT_SPREAD":
+            sell_ltp = self._find_strike_ltp(chain, pos["sell_strike"], pos["opt_type"])
+            buy_ltp = self._find_strike_ltp(chain, pos["buy_strike"], pos["opt_type"])
+            if sell_ltp is None or buy_ltp is None:
+                return
+            cur_val = round(max(0.05, sell_ltp - buy_ltp), 2)
+            pos["current_ltp"] = cur_val
+            entry_c = float(pos["entry_ltp"])
+            pnl = round((entry_c - cur_val) * int(pos["qty"]), 2)
+            pnl_pct = round(((entry_c - cur_val) / entry_c) * 100.0, 2) if entry_c > 0 else 0.0
+            pos["unrealized_pnl"] = pnl
+            pos["pnl_pct"] = pnl_pct
+
+            if not pos.get("t1_hit") and cur_val <= float(pos["target1_ltp"]):
+                pos["t1_hit"] = True
+                pos["trail_active"] = True
+                pos["sl_ltp"] = round(entry_c * (0.95 if pos.get("smart_spread") else 0.98), 2)
+                m = self.state.setdefault("metrics", {})
+                m["t1_hits"] = int(m.get("t1_hits", 0)) + 1
+                self._log_signal_locked(f"TARGET 1 HIT ({pos['contract']}): Spread Rs.{cur_val:.2f} | SL trailed to {pos['sl_ltp']}")
+                self._save_state_locked()
+                self._notify(
+                    f"🎯 TARGET 1 HIT (SPREAD)!\n"
+                    f"{pos['contract']} | Live P&L: +Rs.{pnl:,.2f}\n"
+                    f"SL moved to Cost (Rs.{pos['sl_ltp']:.2f}) -> Chasing T2 (Rs.{pos['target2_ltp']:.2f})"
+                )
+
+            vwap_flip_exit = False
+            if pos.get("smart_spread"):
+                spot_now = float(chain.get("spotLtp") or 0.0)
+                vwap_now = float(self.vwap_acc[symbol]["val"] or spot_now)
+                flip_buf = 15.0 if symbol == "NIFTY" else 45.0
+                direction = pos.get("direction", "")
+                flipped = (direction == "BEAR_CALL" and spot_now >= vwap_now + flip_buf) or (
+                    direction == "BULL_PUT" and spot_now <= vwap_now - flip_buf
+                )
+                pos["vwap_flip_count"] = int(pos.get("vwap_flip_count", 0)) + 1 if flipped else 0
+                if pos["vwap_flip_count"] >= 3:
+                    vwap_flip_exit = True
+
+            exit_reason: Optional[str] = None
+            if cur_val <= float(pos["target2_ltp"]):
+                exit_reason = "TARGET_2_HIT"
+            elif cur_val >= float(pos["sl_ltp"]):
+                exit_reason = "TRAILING_SL" if pos.get("trail_active") else "STOP_LOSS"
+            elif (trail_exit := self._check_trailing_profit_lock_locked(pos, pnl)):
+                exit_reason = trail_exit
+            elif vwap_flip_exit:
+                exit_reason = "VWAP_FLIP_EXIT"
+            elif not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") >= str(self.state["config"].get("square_off_hhmm", "15:15")):
+                exit_reason = f"TIME_EXIT_{self.state['config']['square_off_hhmm']}"
+
+            if exit_reason:
+                self._close_position_locked(exit_ltp=cur_val, reason=exit_reason)
+            return
+
+        # Standard Option Buying (with T1 partial/trail -> T2 full exit)
+        live_ltp = self._find_strike_ltp(chain, pos["strike"], pos["opt_type"])
+        if live_ltp is None:
+            return
+
+        pos["current_ltp"] = live_ltp
+        qty = int(pos["qty"])
+        entry_ltp = float(pos["entry_ltp"])
+        pnl = round((live_ltp - entry_ltp) * qty, 2)
+        pnl_pct = round(((live_ltp - entry_ltp) / entry_ltp) * 100.0, 2) if entry_ltp > 0 else 0.0
+        pos["unrealized_pnl"] = pnl
+        pos["pnl_pct"] = pnl_pct
+        pos["peak_ltp"] = max(float(pos.get("peak_ltp", entry_ltp)), live_ltp)
+
+        if not pos.get("t1_hit") and live_ltp >= float(pos["target1_ltp"]):
+            pos["t1_hit"] = True
+            pos["trail_active"] = True
+            m = self.state.setdefault("metrics", {})
+            m["t1_hits"] = int(m.get("t1_hits", 0)) + 1
+            if int(pos.get("lots", 1)) >= 2 and qty >= int(pos.get("lot_size", qty)) * 2:
+                half_qty = int(pos["lot_size"])
+                half_proceeds = round(live_ltp * half_qty, 2)
+                half_cost = round(entry_ltp * half_qty, 2)
+                half_pnl = round(half_proceeds - half_cost, 2)
+                pos["qty"] = qty - half_qty
+                pos["lots"] = max(1, int(pos["lots"]) - 1)
+                pos["cost"] = round(float(pos["cost"]) - half_cost, 2)
+                pos["sl_ltp"] = round(entry_ltp * 1.02, 2)
+                self.state["cash"] = round(float(self.state["cash"]) + half_proceeds, 2)
+                self.state["realized_pnl"] = round(float(self.state["realized_pnl"]) + half_pnl, 2)
+
+                part_trade = {
+                    "id": f"{pos['id']}-T1",
+                    "date": pos["date"],
+                    "symbol": pos["symbol"],
+                    "contract": pos["contract"],
+                    "strike": pos["strike"],
+                    "opt_type": pos["opt_type"],
+                    "qty": half_qty,
+                    "entry_time": pos["entry_time"],
+                    "entry_ltp": entry_ltp,
+                    "exit_time": datetime.now().strftime("%H:%M:%S"),
+                    "exit_ltp": live_ltp,
+                    "pnl": half_pnl,
+                    "exit_reason": "TARGET_1_HALF",
+                    "mode": pos["mode"],
+                }
+                self.state.setdefault("closed_trades", []).insert(0, part_trade)
+                self._append_trade_csv(part_trade)
+                daily_tot = self._daily_realized_pnl_locked()
+                self._log_signal_locked(f"TARGET 1 HIT: Booked {half_qty} qty @ Rs.{live_ltp:.2f} (+Rs.{half_pnl:.2f}), SL moved to {pos['sl_ltp']}")
+                self._save_state_locked()
+                self._notify(
+                    f"🎯 TARGET 1 HIT (Half Booked)!\n"
+                    f"{pos['contract']} | Exit {half_qty} qty @ Rs.{live_ltp:.2f}\n"
+                    f"Booked Profit: +Rs.{half_pnl:,.2f} | Today Total: Rs.{daily_tot:+,.2f}\n"
+                    f"SL moved to Cost (Rs.{pos['sl_ltp']:.2f}) -> Chasing T2: Rs.{pos['target2_ltp']:.2f}"
+                )
+                self._check_daily_goal_locked()
+            else:
+                pos["sl_ltp"] = round(entry_ltp * 1.10, 2)
+                self._log_signal_locked(f"TARGET 1 HIT: {pos['contract']} @ Rs.{live_ltp:.2f} | Trailing SL moved to {pos['sl_ltp']}")
+                self._save_state_locked()
+                self._notify(
+                    f"🎯 TARGET 1 HIT!\n"
+                    f"{pos['contract']} @ Rs.{live_ltp:.2f} (+Rs.{pnl:,.2f})\n"
+                    f"Trailing SL locked at Rs.{pos['sl_ltp']:.2f} -> Chasing T2: Rs.{pos['target2_ltp']:.2f}"
+                )
+
+        exit_reason = None
+        if live_ltp >= float(pos["target2_ltp"]):
+            exit_reason = "TARGET_2_HIT"
+        elif live_ltp <= float(pos["sl_ltp"]):
+            exit_reason = "TRAILING_SL" if pos.get("trail_active") else "STOP_LOSS"
+        elif (trail_exit := self._check_trailing_profit_lock_locked(pos, pnl)):
+            exit_reason = trail_exit
+        elif not self.state.get("demo_mode"):
+            now_hhmm = datetime.now().strftime("%H:%M")
+            sq_hhmm = str(self.state["config"].get("square_off_hhmm", "15:15"))
+            if now_hhmm >= sq_hhmm:
+                exit_reason = f"TIME_EXIT_{sq_hhmm}"
+
+        if exit_reason:
+            self._close_position_locked(exit_ltp=live_ltp, reason=exit_reason)
+
+    def _close_position_locked(self, exit_ltp: Optional[float], reason: str) -> Tuple[bool, str]:
+        pos = self.state.get("open_position")
+        if not pos:
+            return False, "No open paper position"
+
+        px = float(exit_ltp if exit_ltp and exit_ltp > 0 else pos["current_ltp"])
+        qty = int(pos["qty"])
+        if pos.get("kind") in ("IRON_CONDOR", "IRON_FLY"):
+            gross_pnl = round((float(pos["entry_ltp"]) - px) * qty, 2)
+            sell_to = (float(pos.get("entry_sell_sum", 180.0)) + float(pos.get("exit_sell_sum", 120.0))) * qty
+            buy_to = (float(pos.get("entry_buy_sum", 120.0)) + float(pos.get("exit_buy_sum", 160.0))) * qty
+            charges = self.calc_kotak_charges(sell_to, buy_to, n_orders=8)
+        elif pos.get("kind") == "CALENDAR":
+            gross_pnl = round((px - float(pos["entry_ltp"])) * qty, 2)
+            sell_to = (float(pos.get("near_ltp", 120.0)) + float(pos.get("far_ltp", 160.0)) + px) * qty
+            buy_to = (float(pos.get("far_ltp", 160.0)) + float(pos.get("near_ltp", 120.0))) * qty
+            charges = self.calc_kotak_charges(sell_to, buy_to, n_orders=4)
+        elif pos.get("kind") == "DEBIT_SPREAD":
+            proceeds = round(px * qty, 2)
+            gross_pnl = round(proceeds - float(pos["cost"]), 2)
+            sell_to = (float(pos.get("sell_ltp", 60.0)) + float(pos.get("buy_ltp", 120.0)) + px) * qty
+            buy_to = (float(pos.get("buy_ltp", 120.0)) + float(pos.get("sell_ltp", 60.0))) * qty
+            charges = self.calc_kotak_charges(sell_to, buy_to, n_orders=4)
+        elif pos.get("kind") == "LONG_STRADDLE":
+            proceeds = round(px * qty, 2)
+            gross_pnl = round(proceeds - float(pos["cost"]), 2)
+            charges = self.calc_kotak_charges(proceeds, float(pos["cost"]), n_orders=4)
+        elif pos.get("kind") == "CREDIT_SPREAD":
+            gross_pnl = round((float(pos["entry_ltp"]) - px) * qty, 2)
+            sell_to = (float(pos["entry_ltp"]) + 80.0) * qty
+            buy_to = (px + 80.0) * qty
+            charges = self.calc_kotak_charges(sell_to, buy_to, n_orders=4)
+        else:
+            proceeds = round(px * qty, 2)
+            gross_pnl = round(proceeds - float(pos["cost"]), 2)
+            charges = self.calc_kotak_charges(proceeds, float(pos["cost"]), n_orders=2)
+
+        slippage_inr = self._calc_execution_slippage_locked(pos, px, qty)
+        deducted = bool(
+            self.state.get("config", {}).get("realistic_execution_match", True)
+            or pos.get("deduct_charges")
+            or pos.get("safe_75k")
+            or self.state.get("strategy_mode") in ("SAFE_75K", "AGY_QUANT")
+        )
+        pnl = round(gross_pnl - charges - slippage_inr, 2) if deducted else gross_pnl
+        if pos.get("kind") in ("CREDIT_SPREAD", "IRON_CONDOR", "IRON_FLY", "CALENDAR"):
+            self.state["cash"] = round(float(self.state["cash"]) + float(pos["cost"]) + pnl, 2)
+        else:
+            self.state["cash"] = round(float(self.state["cash"]) + (px * qty) - ((charges + slippage_inr) if deducted else 0.0), 2)
+
+        self.state["realized_pnl"] = round(float(self.state["realized_pnl"]) + pnl, 2)
+
+        closed = {
+            "id": pos["id"],
+            "date": pos["date"],
+            "symbol": pos["symbol"],
+            "contract": pos.get("contract", f"{pos['symbol']} {pos['strike']} {pos['opt_type']}"),
+            "strike": pos["strike"],
+            "opt_type": pos["opt_type"],
+            "qty": qty,
+            "entry_time": pos["entry_time"],
+            "entry_ltp": pos["entry_ltp"],
+            "exit_time": datetime.now().strftime("%H:%M:%S"),
+            "exit_ltp": px,
+            "gross_pnl": gross_pnl,
+            "charges": charges,
+            "slippage_inr": slippage_inr,
+            "pnl": pnl,
+            "exit_reason": reason,
+            "mode": pos["mode"],
+        }
+        self.state.setdefault("closed_trades", []).insert(0, closed)
+        del self.state["closed_trades"][100:]
+        self.state["open_position"] = None
+        self.last_exit_ts = time.time()
+        m = self.state.setdefault("metrics", {})
+        if "TARGET_2" in reason:
+            m["t2_hits"] = int(m.get("t2_hits", 0)) + 1
+        elif "STOP_LOSS" in reason or "TRAILING_SL" in reason:
+            m["sl_hits"] = int(m.get("sl_hits", 0)) + 1
+        self.agent_phase = f"Exited {closed['contract']} ({reason}) - Cooling down"
+
+        self._append_trade_csv(closed)
+        daily_tot = self._daily_realized_pnl_locked()
+        self._log_signal_locked(f"EXIT {closed['contract']} @ Rs.{px:.2f} | P&L Rs.{pnl:+.2f} | Day Rs.{daily_tot:+.2f} ({reason})")
+        self._save_state_locked()
+
+        icon = "🏆" if "TARGET" in reason else ("🛑" if "STOP" in reason else "✅")
+        self._notify(
+            f"{icon} PAPER EXIT ({reason})\n"
+            f"Contract: {closed['contract']} (Qty {qty})\n"
+            f"Exit @ Rs.{px:.2f} (Entry: Rs.{closed['entry_ltp']:.2f})\n"
+            f"Trade P&L: Rs.{pnl:+,.2f}\n"
+            f"📊 Today's Total Profit: Rs.{daily_tot:+,.2f} | Equity: Rs.{self.state['cash']:,.0f}"
+        )
+        self._check_daily_goal_locked()
+        return True, f"Exited @ Rs.{px:.2f} (P&L Rs.{pnl:+.2f})"
+
+    def build_daily_leaderboard_text_locked(self) -> str:
+        """Build 3:20 PM IST / /summary report with Today P&L, Charges & Strategy Leaderboard."""
+        today = datetime.now().strftime("%Y-%m-%d")
+        trades = self._trades_today_locked()
+        wins = sum(1 for t in trades if float(t.get("pnl", 0.0)) > 0)
+        tot = self._daily_realized_pnl_locked()
+        gross = round(sum(float(t.get("gross_pnl", t.get("pnl", 0.0))) for t in trades), 2)
+        charges = round(sum(float(t.get("charges", 0.0)) for t in trades), 2)
+        wr = (wins / len(trades) * 100.0) if trades else 0.0
+        comp = self._compounding_status_locked()
+        sc = self.get_scorecard_locked()
+        by_s = sc.get("by_strategy") or {}
+        ranked = sorted(by_s.items(), key=lambda kv: float(kv[1].get("net_pnl", 0.0)), reverse=True)
+        lb_lines = [
+            f"• {k}: {v['trades']} tr | Win {v['win_rate']}% | Net Rs.{v['net_pnl']:+,.0f}"
+            for k, v in ranked[:4]
+        ] or ["• No closed trades yet in 30d window"]
+        return (
+            f"📒 STRATEGY LEADERBOARD & DAILY SUMMARY ({today})\n"
+            f"Today: {len(trades)} Trades | Win Rate: {wr:.0f}%\n"
+            f"Gross: Rs.{gross:+,.2f} | Kotak Cost: Rs.{charges:,.2f} | Net: Rs.{tot:+,.2f}\n"
+            f"📈 Auto-Compounding: Equity Rs.{comp['equity']:,.2f} ({comp['growth_pct']:+.1f}%) | "
+            f"{comp['lot_multiplier']} Lot(s) | Next Tier: Rs.{comp['next_milestone']:,.0f}\n"
+            f"🏆 30D Strategy Ranking:\n" + "\n".join(lb_lines)
+        )
+
+    def _maybe_send_eod_summary_locked(self) -> None:
+        if self.state.get("demo_mode"):
+            return
+        today = datetime.now().strftime("%Y-%m-%d")
+        if self.state.get("eod_summary_sent_date") == today:
+            return
+        if datetime.now().strftime("%H:%M") < "15:20":
+            return
+        self.state["eod_summary_sent_date"] = today
+        self._save_state_locked()
+        if not self._trades_today_locked():
+            return
+        self._notify(self.build_daily_leaderboard_text_locked())
+
+    def _refresh_morning_briefing_async(self, symbol: str) -> None:
+        if self._briefing_fetching:
+            return
+        self._briefing_fetching = True
+
+        def _worker() -> None:
+            try:
+                from morning_briefing import generate_live_briefing
+
+                with self.lock:
+                    chain = self.latest_chains.get(symbol)
+                brief = generate_live_briefing(symbol, chain=chain, consumer_key=self.consumer_key)
+                with self.lock:
+                    self.morning_briefings[symbol] = brief
+                    self.morning_briefing_ts[symbol] = time.time()
+            except Exception:
+                pass
+            finally:
+                self._briefing_fetching = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_secondary_chain_async(self, symbol: str) -> None:
+        if self._secondary_chain_fetching or not self.consumer_key:
+            return
+        self._secondary_chain_fetching = True
+
+        def _worker() -> None:
+            try:
+                from kotak_footprint_live import fetch_option_chain_oi
+
+                ch = fetch_option_chain_oi(self.consumer_key, symbol)
+                if ch:
+                    ch["source"] = "LIVE"
+                    with self.lock:
+                        if float(ch.get("spotLtp") or 0.0) <= 0:
+                            cur_tk = float(((self.market_ticker or {}).get(symbol) or {}).get("ltp") or 0.0)
+                            if cur_tk > 0:
+                                ch["spotLtp"] = cur_tk
+                        self.latest_chains[symbol] = ch
+            except Exception:
+                pass
+            finally:
+                self._secondary_chain_fetching = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_market_ticker_async(self) -> None:
+        if self._ticker_fetching:
+            return
+        self._ticker_fetching = True
+
+        def _worker() -> None:
+            try:
+                from morning_briefing import fetch_live_market_ticker
+
+                t = fetch_live_market_ticker()
+                with self.lock:
+                    for k in ("NIFTY", "SENSEX", "VIX"):
+                        if t.get(k):
+                            self.market_ticker[k] = t[k]
+                    if t.get("vix_mood"):
+                        self.market_ticker["vix_mood"] = t["vix_mood"]
+                    self.market_ticker["updated_at"] = t.get("updated_at", "--")
+                    self.market_ticker_ts = time.time()
+            except Exception:
+                pass
+            finally:
+                self._ticker_fetching = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def get_morning_briefing(self, symbol: Optional[str] = None, force: bool = False) -> Optional[dict]:
+        """Return cached or freshly computed Morning S/R, EOD Max Range & Double Top/Bottom briefing."""
+        sym = "SENSEX" if symbol and "SENSEX" in symbol.upper() else (self.state.get("active_symbol", "NIFTY") if not symbol else "NIFTY")
+        with self.lock:
+            cached = self.morning_briefings.get(sym)
+            age = time.time() - self.morning_briefing_ts.get(sym, 0.0)
+            chain = self.latest_chains.get(sym)
+        if cached and not force and age < 600.0:
+            return cached
+        try:
+            from morning_briefing import generate_live_briefing
+
+            brief = generate_live_briefing(sym, chain=chain, consumer_key=self.consumer_key)
+            with self.lock:
+                self.morning_briefings[sym] = brief
+                self.morning_briefing_ts[sym] = time.time()
+            return brief
+        except Exception:
+            return cached
+
+    def send_morning_briefing(self, symbol: Optional[str] = None) -> Tuple[bool, str]:
+        """Compute and immediately push Morning Prep Alert to Telegram."""
+        sym = "SENSEX" if symbol and "SENSEX" in symbol.upper() else (self.state.get("active_symbol", "NIFTY") if not symbol else "NIFTY")
+        brief = self.get_morning_briefing(sym, force=True)
+        if not brief:
+            return False, f"Unable to build morning briefing for {sym}"
+        from morning_briefing import format_morning_telegram
+
+        msg = format_morning_telegram(brief)
+        ok, detail = self.notifier.send_sync(msg)
+        with self.lock:
+            self._log_signal_locked(f"MORNING BRIEF SENT ({sym}): S1 {brief['levels']['minor_support']} / R1 {brief['levels']['minor_resistance']}")
+            self._save_state_locked()
+        return ok, detail
+
+    def _maybe_send_morning_briefing_locked(self, now: Optional[datetime] = None) -> bool:
+        """Auto-send Daily Morning Prep (S/R, EOD Max Return Zones & Double Top/Bottom) at 09:05 IST on weekdays."""
+        if self.state.get("demo_mode"):
+            return False
+        from morning_briefing import format_morning_telegram, ist_now
+
+        cur = now or ist_now()
+        if cur.weekday() >= 5:
+            return False
+        today = cur.strftime("%Y-%m-%d")
+        if self.state.get("morning_briefing_sent_date") == today:
+            return False
+        hhmm = cur.strftime("%H:%M")
+        if hhmm < "09:05" or hhmm > "09:20":
+            return False
+
+        self.state["morning_briefing_sent_date"] = today
+        self._save_state_locked()
+
+        def _dispatch() -> None:
+            for s in ("NIFTY", "SENSEX"):
+                brief = self.get_morning_briefing(s, force=True)
+                if brief:
+                    self.notifier.send_sync(format_morning_telegram(brief))
+
+        threading.Thread(target=_dispatch, daemon=True).start()
+        return True
+
+    def _record_skip_locked(self, reason: str) -> None:
+        m = self.state.setdefault("metrics", {})
+        m["skipped_signals"] = int(m.get("skipped_signals", 0)) + 1
+        m["last_skip_reason"] = reason
+        self.agent_phase = reason
+        self._log_signal_locked(reason)
+
+    @staticmethod
+    def is_live_market_open(now: Optional[datetime] = None) -> bool:
+        """Return True only during NSE/BSE auto-entry window (Mon-Fri 09:16-15:10 IST)."""
+        cur = now or datetime.now()
+        if cur.weekday() >= 5:
+            return False
+        hhmm = cur.strftime("%H:%M")
+        return "09:16" <= hhmm < "15:10"
+
+    def _evaluate_institutional_secrets_locked(
+        self, symbol: str, chain: Optional[dict], now_hhmm: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Compute 4 Pro Institutional Filters: OI Trap, Time Window, Cross-Index Lead & ATM IV%."""
+        spot = float(chain.get("spotLtp") or 0.0) if chain else 0.0
+        orb = self.opening_ranges.get(symbol, {})
+        orh = float(orb.get("orh") or (spot + 35.0))
+        orl = float(orb.get("orl") or (spot - 35.0))
+
+        # 1. OI Change Trap & Short-Covering Detector
+        strikes = (chain or {}).get("strikes", [])
+        ce_chg = sum(int(s.get("callOiChg") or 0) for s in strikes)
+        pe_chg = sum(int(s.get("putOiChg") or 0) for s in strikes)
+        bull_trap = spot > orh and ce_chg > max(10000, int(abs(pe_chg) * 1.35))
+        bear_trap = spot > 0 and spot < orl and pe_chg > max(10000, int(abs(ce_chg) * 1.35))
+        if bull_trap:
+            oi_verdict = "BULL_TRAP_CALL_WRITING"
+        elif bear_trap:
+            oi_verdict = "BEAR_TRAP_PUT_WRITING"
+        elif ce_chg < -5000 and pe_chg >= 0:
+            oi_verdict = "CALL_SHORT_COVERING"
+        elif pe_chg < -5000 and ce_chg >= 0:
+            oi_verdict = "PUT_LONG_UNWINDING"
+        else:
+            oi_verdict = "BALANCED_OI"
+
+        # 2. Institutional Time-Window Shield (bypassed in Demo unless explicit now_hhmm)
+        hhmm = now_hhmm or datetime.now().strftime("%H:%M")
+        demo = bool(self.state.get("demo_mode", False)) and now_hhmm is None
+        if demo:
+            time_window = "INSTITUTIONAL_FLOW"
+            midday_chop = False
+        elif "09:15" <= hhmm < "09:35":
+            time_window = "OPEN_STOP_HUNT_SHIELD"
+            midday_chop = False
+        elif "11:45" <= hhmm <= "13:15":
+            time_window = "MIDDAY_CHOP_SHIELD"
+            midday_chop = True
+        elif "09:35" <= hhmm <= "15:05":
+            time_window = "INSTITUTIONAL_FLOW"
+            midday_chop = False
+        else:
+            time_window = "OFF_HOURS"
+            midday_chop = False
+
+        # 3. Cross-Index Lead Confirmation (BANKNIFTY + RELIANCE)
+        bn = self.market_ticker.get("BANKNIFTY") or {}
+        rel = self.market_ticker.get("RELIANCE") or {}
+        bn_pct = float(bn.get("pct") or 0.0) if bn else 0.0
+        rel_pct = float(rel.get("pct") or 0.0) if rel else 0.0
+        div_bull = bool(bn and rel and bn_pct <= -0.15 and rel_pct <= -0.15)
+        div_bear = bool(bn and rel and bn_pct >= 0.15 and rel_pct >= 0.15)
+        if div_bull:
+            cross_verdict = "DIVERGENCE_BEAR_HEAVYWEIGHTS"
+        elif div_bear:
+            cross_verdict = "DIVERGENCE_BULL_HEAVYWEIGHTS"
+        elif bn and rel and bn_pct >= 0.10 and rel_pct >= 0.10:
+            cross_verdict = "CONFIRMED_BULL"
+        elif bn and rel and bn_pct <= -0.10 and rel_pct <= -0.10:
+            cross_verdict = "CONFIRMED_BEAR"
+        else:
+            cross_verdict = "NEUTRAL_ALIGNED"
+
+        # 4. ATM Combined Premium / IV Expansion Filter
+        step = SYMBOL_SPECS[symbol]["strike_step"]
+        atm = int(round(spot / step) * step) if spot > 0 else 0
+        atm_ce = self._find_strike_ltp(chain, atm, "CE") if (chain and atm) else None
+        atm_pe = self._find_strike_ltp(chain, atm, "PE") if (chain and atm) else None
+        atm_iv_pct = round(((float(atm_ce) + float(atm_pe)) / spot) * 100.0, 2) if (spot > 0 and atm_ce and atm_pe) else 0.0
+        high_iv = atm_iv_pct >= 2.20
+        iv_verdict = "HIGH_IV_SELL_EDGE" if high_iv else ("LOW_IV_BUY_EDGE" if 0 < atm_iv_pct < 1.35 else "NORMAL_IV")
+
+        return {
+            "ce_oi_chg": ce_chg,
+            "pe_oi_chg": pe_chg,
+            "bull_trap": bull_trap,
+            "bear_trap": bear_trap,
+            "oi_verdict": oi_verdict,
+            "time_window": time_window,
+            "midday_chop": midday_chop,
+            "bn_pct": bn_pct,
+            "rel_pct": rel_pct,
+            "div_bull": div_bull,
+            "div_bear": div_bear,
+            "cross_verdict": cross_verdict,
+            "atm_iv_pct": atm_iv_pct,
+            "high_iv": high_iv,
+            "iv_verdict": iv_verdict,
+        }
+
+    def _evaluate_auto_signal_locked(self, symbol: str, chain: dict) -> None:
+        if not self.state.get("auto_trade_enabled"):
+            self.agent_phase = "Paused (Auto Engine OFF - Monitoring Feed Only)"
+            return
+        if not self.state.get("demo_mode") and not self.is_live_market_open():
+            self.agent_phase = "Market Closed / Pre-Market Wait (Auto-entries start 09:16 IST)"
+            return
+        if self.state.get("open_position") is not None:
+            pos = self.state["open_position"]
+            self.agent_phase = f"Managing {pos.get('contract')} | P&L Rs.{pos.get('unrealized_pnl', 0):+.2f}"
+            return
+
+        cfg = self.state["config"]
+        m = self.state.setdefault("metrics", {})
+        daily_pnl = self._daily_realized_pnl_locked()
+        goal = float(cfg.get("daily_profit_goal", 6000.0))
+        if daily_pnl >= goal:
+            self._record_skip_locked(f"GOAL COMPLETE: Today's profit Rs.{daily_pnl:+,.2f} >= Rs.{goal:,.0f}")
+            return
+
+        if daily_pnl <= -float(cfg.get("max_daily_loss", 1500.0)):
+            self._record_skip_locked(f"RISK LOCK: Daily loss limit hit (Rs.{daily_pnl:.2f})")
+            return
+
+        trades_today = self._trades_today_locked()
+        auto_entries = {t["id"].split("-T1")[0] for t in trades_today if t.get("mode") == "AUTO"}
+        if len(auto_entries) >= int(cfg.get("max_auto_trades_per_day", 20)):
+            self._record_skip_locked(f"PAUSED: Max auto entries reached ({len(auto_entries)}/{cfg['max_auto_trades_per_day']})")
+            return
+
+        cooldown = float(cfg.get("demo_cooldown_sec", 10) if self.state.get("demo_mode") else cfg.get("live_cooldown_sec", 180))
+        if self.last_exit_ts and (time.time() - self.last_exit_ts) < cooldown:
+            rem = int(cooldown - (time.time() - self.last_exit_ts))
+            self.agent_phase = f"Cooldown ({rem}s remaining before next scan)"
+            return
+
+        gap_shield = self._evaluate_gap_expiry_shield_locked(symbol)
+        if gap_shield["blocked"]:
+            self._record_skip_locked(gap_shield["reason"])
+            return
+
+        hist = list(self.spot_histories[symbol])
+        if len(hist) < 4:
+            self.agent_phase = f"Warmup: Collecting {symbol} ticks ({len(hist)}/4)"
+            self._log_signal_locked(f"WARMUP: Collecting spot ticks ({len(hist)}/4)")
+            return
+
+        spot_now = float(chain.get("spotLtp") or 0.0)
+        spot_prev = float(hist[-4]["spot"])
+        spot_chg = round(spot_now - spot_prev, 2)
+        vwap = float(self.vwap_acc[symbol]["val"] or spot_now)
+        above_vwap = spot_now > vwap
+        below_vwap = spot_now < vwap
+        pcr = float(chain.get("pcr") or 0.0)
+        oi_sup = float(chain.get("maxPutOiStrike") or 0.0)
+        oi_res = float(chain.get("maxCallOiStrike") or 0.0)
+        strat = self.state.get("strategy_mode", "HYBRID")
+
+        spec = SYMBOL_SPECS[symbol]
+        min_move = spec["min_move_pts"]
+        min_room = spec["min_room_pts"]
+        pcr_prev = float(hist[-4].get("pcr", pcr))
+        pcr_chg = round(pcr - pcr_prev, 2)
+
+        # -2. AGY_QUANT: Mathematical Regime-Adaptive Engine + 4 Pro Institutional Secrets (25-Entry Ready)
+        if strat == "AGY_QUANT":
+            max_e = int(cfg.get("quant_max_entries", cfg.get("max_auto_trades_per_day", 25)))
+            if len(auto_entries) >= max_e:
+                self._record_skip_locked(f"AGY_QUANT COMPLETE: Max {max_e} entries reached today")
+                return
+            auto_closed = [t for t in trades_today if t.get("mode") == "AUTO"]
+            consec_lim = 5 if max_e >= 10 else 2
+            if len(auto_closed) >= consec_lim and all(float(t.get("pnl", 0)) < 0 for t in auto_closed[:consec_lim]):
+                self._record_skip_locked(f"AGY_QUANT GUARD: Paused after {consec_lim} consecutive losses to protect capital")
+                return
+            if not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") < "09:30":
+                self.agent_phase = "AGY_QUANT Shield: Calibrating 09:15-09:30 ORH/ORL & Z-Score"
+                return
+
+            z_sc = self._compute_spot_zscore_locked(symbol, spot_now, vwap)
+            vix_val = float((self.market_ticker.get("VIX") or {}).get("ltp") or 14.85)
+            orb = self.opening_ranges[symbol]
+            orh = float(orb.get("orh") or spot_now + (35.0 if symbol == "NIFTY" else 100.0))
+            orl = float(orb.get("orl") or spot_now - (35.0 if symbol == "NIFTY" else 100.0))
+            brk_pts = 18.0 if symbol == "NIFTY" else 55.0
+            mtf = self.mtf_trends.get(symbol)
+            al = mtf.get("alignment", "MIXED_SIDEWAYS") if mtf else "MIXED_SIDEWAYS"
+            inst = self._evaluate_institutional_secrets_locked(symbol, chain)
+
+            # Directional Breakouts (Blocked cleanly by 4 Institutional Secrets if Trap / Midday Chop / Divergence / IV Crush)
+            vwap_buf = 12.0 if symbol == "NIFTY" else 35.0
+            want_bull = spot_now > (orh + brk_pts) and spot_now >= (vwap + vwap_buf)
+            want_bear = spot_now < (orl - brk_pts) and spot_now <= (vwap - vwap_buf)
+
+            if (want_bull or want_bear) and inst["midday_chop"]:
+                self._record_skip_locked("SKIP MIDDAY CHOP SHIELD (11:45-13:15): Breakout blocked; Sideways Condor/Fly preferred")
+                return
+            if want_bull and inst["bull_trap"]:
+                self._record_skip_locked(f"SKIP OI BULL TRAP: Call Writers adding ({inst['ce_oi_chg']:+,}) on spike")
+                return
+            if want_bear and inst["bear_trap"]:
+                self._record_skip_locked(f"SKIP OI BEAR TRAP: Put Writers adding ({inst['pe_oi_chg']:+,}) on dip")
+                return
+            if want_bull and inst["div_bull"]:
+                self._record_skip_locked(f"SKIP CROSS-INDEX DIVERGENCE: BANKNIFTY {inst['bn_pct']:+.2f}% / RELIANCE {inst['rel_pct']:+.2f}%")
+                return
+            if want_bear and inst["div_bear"]:
+                self._record_skip_locked(f"SKIP CROSS-INDEX DIVERGENCE: BANKNIFTY {inst['bn_pct']:+.2f}% / RELIANCE {inst['rel_pct']:+.2f}%")
+                return
+
+            # Extreme Convex Trend Ignition (|Z| >= 1.90) -> Defined-Risk DEBIT SPREAD (only when IV not inflated)
+            if want_bull and z_sc >= 1.90 and al != "STRONG_BEAR":
+                if inst["high_iv"]:
+                    self._record_skip_locked(f"SKIP DEBIT BUY (HIGH IV {inst['atm_iv_pct']}%): Switching to BULL_PUT Credit Sell")
+                else:
+                    m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                    ds = self._pick_debit_spread(symbol, chain, "BULL_CALL", float(self.state["cash"]))
+                    if ds:
+                        self._open_debit_spread_position_locked(symbol, ds, f"AGY_QUANT BULL_CALL (Z={z_sc:+.2f}, OI={inst['oi_verdict']})", "AUTO")
+                        return
+            if want_bear and z_sc <= -1.90 and al != "STRONG_BULL":
+                if inst["high_iv"]:
+                    self._record_skip_locked(f"SKIP DEBIT BUY (HIGH IV {inst['atm_iv_pct']}%): Switching to BEAR_CALL Credit Sell")
+                else:
+                    m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                    ds = self._pick_debit_spread(symbol, chain, "BEAR_PUT", float(self.state["cash"]))
+                    if ds:
+                        self._open_debit_spread_position_locked(symbol, ds, f"AGY_QUANT BEAR_PUT (Z={z_sc:+.2f}, OI={inst['oi_verdict']})", "AUTO")
+                        return
+
+            # Controlled Trend Breakout / Momentum -> Balance Option BUYING (1-Lot) + SMART CREDIT SPREAD
+            last_auto_buy = any("CE" in str(t.get("contract", "")) or "PE" in str(t.get("contract", "")) for t in auto_closed[:1] if "SPREAD" not in str(t.get("contract", "")))
+            if want_bull and al != "STRONG_BEAR":
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                if not inst["high_iv"] and not last_auto_buy:
+                    pick = self._pick_buy_strike_and_lots(symbol, chain, "CE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
+                    if pick:
+                        strike, ltp, qty, _ = pick
+                        self._open_buy_position_locked(symbol, strike, "CE", ltp, self.lot_sizes[symbol], 1, f"AGY_QUANT Momentum BUY CE (Z={z_sc:+.2f}, IV={inst['atm_iv_pct']}%)", "AUTO")
+                        return
+                sp = self._pick_credit_spread(symbol, chain, "BULL_PUT", float(self.state["cash"]), min_credit=18.0)
+                if sp:
+                    self._open_spread_position_locked(symbol, sp, f"AGY_QUANT BULL_PUT (Z={z_sc:+.2f}, {inst['cross_verdict']})", "AUTO", smart=True)
+                    return
+            if want_bear and al != "STRONG_BULL":
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                if not inst["high_iv"] and not last_auto_buy:
+                    pick = self._pick_buy_strike_and_lots(symbol, chain, "PE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
+                    if pick:
+                        strike, ltp, qty, _ = pick
+                        self._open_buy_position_locked(symbol, strike, "PE", ltp, self.lot_sizes[symbol], 1, f"AGY_QUANT Momentum BUY PE (Z={z_sc:+.2f}, IV={inst['atm_iv_pct']}%)", "AUTO")
+                        return
+                sp = self._pick_credit_spread(symbol, chain, "BEAR_CALL", float(self.state["cash"]), min_credit=18.0)
+                if sp:
+                    self._open_spread_position_locked(symbol, sp, f"AGY_QUANT BEAR_CALL (Z={z_sc:+.2f}, {inst['cross_verdict']})", "AUTO", smart=True)
+                    return
+
+            # Moderate VWAP Trend Impulse (|Z| >= 0.65 or |spot_chg| >= min_move) -> BUY_OPTION or SMART CREDIT SPREAD
+            if not want_bull and not want_bear:
+                if (z_sc >= 0.65 or spot_chg >= min_move) and above_vwap and al != "STRONG_BEAR" and not inst["bull_trap"]:
+                    m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                    if not inst["high_iv"] and not last_auto_buy:
+                        pick = self._pick_buy_strike_and_lots(symbol, chain, "CE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
+                        if pick:
+                            strike, ltp, qty, _ = pick
+                            self._open_buy_position_locked(symbol, strike, "CE", ltp, self.lot_sizes[symbol], 1, f"AGY_QUANT VWAP BUY CE (Z={z_sc:+.2f}, d={spot_chg:+.1f})", "AUTO")
+                            return
+                    sp = self._pick_credit_spread(symbol, chain, "BULL_PUT", float(self.state["cash"]), min_credit=18.0)
+                    if sp:
+                        self._open_spread_position_locked(symbol, sp, f"AGY_QUANT Trend BULL_PUT (Z={z_sc:+.2f}, d={spot_chg:+.1f})", "AUTO", smart=True)
+                        return
+                if (z_sc <= -0.65 or spot_chg <= -min_move) and below_vwap and al != "STRONG_BULL" and not inst["bear_trap"]:
+                    m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                    if not inst["high_iv"] and not last_auto_buy:
+                        pick = self._pick_buy_strike_and_lots(symbol, chain, "PE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
+                        if pick:
+                            strike, ltp, qty, _ = pick
+                            self._open_buy_position_locked(symbol, strike, "PE", ltp, self.lot_sizes[symbol], 1, f"AGY_QUANT VWAP BUY PE (Z={z_sc:+.2f}, d={spot_chg:+.1f})", "AUTO")
+                            return
+                    sp = self._pick_credit_spread(symbol, chain, "BEAR_CALL", float(self.state["cash"]), min_credit=18.0)
+                    if sp:
+                        self._open_spread_position_locked(symbol, sp, f"AGY_QUANT Trend BEAR_CALL (Z={z_sc:+.2f}, d={spot_chg:+.1f})", "AUTO", smart=True)
+                        return
+
+            # True Sideways Equilibrium ONLY (max 2 Condors/day) -> IRON_FLY on Ultra-Low VIX, else Wide OTM IRON_CONDOR
+            condors_today = sum(1 for t in trades_today if "CONDOR" in str(t.get("contract", "")))
+            if condors_today < 2 and abs(z_sc) < 0.65 and abs(spot_chg) < min_move and vix_val <= 18.0 and (orl - brk_pts * 0.5) <= spot_now <= (orh + brk_pts * 0.5):
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                if vix_val < 13.5 and abs(z_sc) <= 0.45:
+                    fly = self._pick_iron_fly(symbol, chain, float(self.state["cash"]))
+                    if fly:
+                        self._open_iron_fly_position_locked(symbol, fly, f"AGY_QUANT IRON_FLY (Calm VIX {vix_val:.1f}, Z={z_sc:+.2f})", "AUTO")
+                        return
+                ic = self._pick_iron_condor(symbol, chain, orh, orl, float(self.state["cash"]), min_credit=18.0)
+                if ic:
+                    self._open_iron_condor_position_locked(symbol, ic, f"AGY_QUANT Wide IRON_CONDOR ({inst['iv_verdict']}, Z={z_sc:+.2f})", "AUTO")
+                    return
+
+            self.agent_phase = f"AGY_QUANT ({symbol}) | Z={z_sc:+.2f} | {inst['oi_verdict']} | {inst['time_window']}"
+            self._log_signal_locked(f"QUANT SCAN {symbol}: Z={z_sc:+.2f}, {inst['oi_verdict']}, {inst['cross_verdict']}, IV={inst['atm_iv_pct']}%")
+            return
+
+        # -1B. Dedicated Option-A Strategy Modes (IRON_FLY / DEBIT_SPREAD / CALENDAR / EVENT_STRADDLE)
+        if strat == "IRON_FLY":
+            if abs(spot_chg) <= min_move:
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                fly = self._pick_iron_fly(symbol, chain, float(self.state["cash"]))
+                if fly:
+                    self._open_iron_fly_position_locked(symbol, fly, f"Iron Fly Equilibrium (Spot {spot_now}, d={spot_chg:+.1f})", "AUTO")
+                    return
+                self._record_skip_locked("SKIP IRON_FLY: Wing credit or margin guard")
+                return
+            self.agent_phase = f"Scanning {symbol} [IRON_FLY] | Waiting for calm Spot (d={spot_chg:+.1f})"
+            return
+
+        if strat == "DEBIT_SPREAD":
+            mtf = self.mtf_trends.get(symbol)
+            al = mtf.get("alignment", "MIXED_SIDEWAYS") if mtf else "MIXED_SIDEWAYS"
+            if above_vwap and spot_chg >= min_move and al != "STRONG_BEAR":
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                ds = self._pick_debit_spread(symbol, chain, "BULL_CALL", float(self.state["cash"]))
+                if ds:
+                    self._open_debit_spread_position_locked(symbol, ds, f"Bull Call Debit (Spot>{vwap:.0f}, MTF={al})", "AUTO")
+                    return
+            if below_vwap and spot_chg <= -min_move and al != "STRONG_BULL":
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                ds = self._pick_debit_spread(symbol, chain, "BEAR_PUT", float(self.state["cash"]))
+                if ds:
+                    self._open_debit_spread_position_locked(symbol, ds, f"Bear Put Debit (Spot<{vwap:.0f}, MTF={al})", "AUTO")
+                    return
+            self.agent_phase = f"Scanning {symbol} [DEBIT_SPREAD] | Spot {spot_now} vs VWAP {vwap:.0f} | MTF={al}"
+            return
+
+        if strat == "CALENDAR":
+            far_chain = self.next_expiry_chains.get(symbol)
+            if abs(spot_chg) < min_move and far_chain:
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                opt_t = "PE" if spot_now >= vwap else "CE"
+                cal = self._pick_calendar_spread(symbol, chain, far_chain, opt_t, float(self.state["cash"]))
+                if cal:
+                    self._open_calendar_position_locked(symbol, cal, f"Calendar Carry {opt_t} (Next Exp {cal['far_expiry']})", "AUTO")
+                    return
+            self.agent_phase = f"Scanning {symbol} [CALENDAR] | Far Exp Loaded: {bool(far_chain)}"
+            return
+
+        if strat == "EVENT_STRADDLE":
+            if abs(spot_chg) >= (min_move * 1.4):
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                st = self._pick_long_straddle(symbol, chain, float(self.state["cash"]))
+                if st:
+                    self._open_long_straddle_position_locked(symbol, st, f"Event Volatility Expansion (d={spot_chg:+.1f})", "AUTO")
+                    return
+            self.agent_phase = f"Scanning {symbol} [EVENT_STRADDLE] | Waiting for Breakout (|d|={abs(spot_chg):.1f})"
+            return
+
+        # -1. SAFE_75K: Balanced Hybrid (Momentum Buying + Hedged Spreads + Max 2 Wide Condors, 6 entries/day, 3% daily lock)
+        if strat == "SAFE_75K":
+            max_e = int(cfg.get("safe_75k_max_entries", 6))
+            if len(auto_entries) >= max_e:
+                self._record_skip_locked(f"SAFE 75K COMPLETE: Max {max_e} high-quality entries reached today")
+                return
+            auto_closed = [t for t in trades_today if t.get("mode") == "AUTO"]
+            if len(auto_closed) >= 3 and all(float(t.get("pnl", 0)) < 0 for t in auto_closed[:3]):
+                self._record_skip_locked("SAFE 75K GUARD: Paused after 3 consecutive losses to protect Rs.75k capital")
+                return
+            if not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") < "09:30":
+                self.agent_phase = "SAFE 75K Shield: Capturing 09:15-09:30 Opening Range (ORH/ORL)"
+                return
+
+            orb = self.opening_ranges[symbol]
+            orh = float(orb.get("orh") or spot_now + (35.0 if symbol == "NIFTY" else 100.0))
+            orl = float(orb.get("orl") or spot_now - (35.0 if symbol == "NIFTY" else 100.0))
+            brk_pts = 18.0 if symbol == "NIFTY" else 55.0
+            vwap_buf = 10.0 if symbol == "NIFTY" else 30.0
+            z_sc = self._compute_spot_zscore_locked(symbol, spot_now, vwap)
+            inst = self._evaluate_institutional_secrets_locked(symbol, chain)
+            last_auto_buy = any("CE" in str(t.get("contract", "")) or "PE" in str(t.get("contract", "")) for t in auto_closed[:1] if "SPREAD" not in str(t.get("contract", "")))
+            condors_today = sum(1 for t in trades_today if "CONDOR" in str(t.get("contract", "")))
+
+            if spot_now > (orh + brk_pts) and spot_now >= (vwap + vwap_buf):
+                mtf = self.mtf_trends.get(symbol)
+                if mtf and mtf.get("alignment") == "STRONG_BEAR":
+                    self._record_skip_locked(f"SKIP SAFE_75K BULL: 5m+15m MTF Trend Filter BEARISH ({mtf['tf5m']['bias']}/{mtf['tf15m']['bias']})")
+                    return
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                if not inst["high_iv"] and not last_auto_buy:
+                    pick = self._pick_buy_strike_and_lots(symbol, chain, "CE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
+                    if pick:
+                        strike, ltp, qty, _ = pick
+                        self._open_buy_position_locked(symbol, strike, "CE", ltp, self.lot_sizes[symbol], 1, f"SAFE 75K Momentum BUY CE (Spot>{orh:.0f}, VWAP {vwap:.0f})", "AUTO")
+                        return
+                sp = self._pick_credit_spread(symbol, chain, "BULL_PUT", float(self.state["cash"]), min_credit=18.0)
+                if sp:
+                    self._open_spread_position_locked(
+                        symbol, sp, f"SAFE 75K Bull Put (Breakout > ORH {orh:.0f}, VWAP {vwap:.0f})", "AUTO", smart=True
+                    )
+                    return
+                self._record_skip_locked("SKIP SAFE_75K BULL_PUT: Credit < 18 or cash buffer preserved")
+                return
+
+            if spot_now < (orl - brk_pts) and spot_now <= (vwap - vwap_buf):
+                mtf = self.mtf_trends.get(symbol)
+                if mtf and mtf.get("alignment") == "STRONG_BULL":
+                    self._record_skip_locked(f"SKIP SAFE_75K BEAR: 5m+15m MTF Trend Filter BULLISH ({mtf['tf5m']['bias']}/{mtf['tf15m']['bias']})")
+                    return
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                if not inst["high_iv"] and not last_auto_buy:
+                    pick = self._pick_buy_strike_and_lots(symbol, chain, "PE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
+                    if pick:
+                        strike, ltp, qty, _ = pick
+                        self._open_buy_position_locked(symbol, strike, "PE", ltp, self.lot_sizes[symbol], 1, f"SAFE 75K Momentum BUY PE (Spot<{orl:.0f}, VWAP {vwap:.0f})", "AUTO")
+                        return
+                sp = self._pick_credit_spread(symbol, chain, "BEAR_CALL", float(self.state["cash"]), min_credit=18.0)
+                if sp:
+                    self._open_spread_position_locked(
+                        symbol, sp, f"SAFE 75K Bear Call (Breakdown < ORL {orl:.0f}, VWAP {vwap:.0f})", "AUTO", smart=True
+                    )
+                    return
+                self._record_skip_locked("SKIP SAFE_75K BEAR_CALL: Credit < 18 or cash buffer preserved")
+                return
+
+            # Intraday VWAP Impulse -> Buy Option or Smart Credit Spread (even before ORH/ORL break!)
+            if (z_sc >= 0.65 or spot_chg >= min_move) and above_vwap and not inst["bull_trap"]:
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                if not inst["high_iv"]:
+                    pick = self._pick_buy_strike_and_lots(symbol, chain, "CE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
+                    if pick:
+                        strike, ltp, qty, _ = pick
+                        self._open_buy_position_locked(symbol, strike, "CE", ltp, self.lot_sizes[symbol], 1, f"SAFE 75K Trend BUY CE (Spot>VWAP {vwap:.0f}, d={spot_chg:+.1f})", "AUTO")
+                        return
+                sp = self._pick_credit_spread(symbol, chain, "BULL_PUT", float(self.state["cash"]), min_credit=18.0)
+                if sp:
+                    self._open_spread_position_locked(symbol, sp, f"SAFE 75K Trend Bull Put (Z={z_sc:+.2f})", "AUTO", smart=True)
+                    return
+            if (z_sc <= -0.65 or spot_chg <= -min_move) and below_vwap and not inst["bear_trap"]:
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                if not inst["high_iv"]:
+                    pick = self._pick_buy_strike_and_lots(symbol, chain, "PE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
+                    if pick:
+                        strike, ltp, qty, _ = pick
+                        self._open_buy_position_locked(symbol, strike, "PE", ltp, self.lot_sizes[symbol], 1, f"SAFE 75K Trend BUY PE (Spot<VWAP {vwap:.0f}, d={spot_chg:+.1f})", "AUTO")
+                        return
+                sp = self._pick_credit_spread(symbol, chain, "BEAR_CALL", float(self.state["cash"]), min_credit=18.0)
+                if sp:
+                    self._open_spread_position_locked(symbol, sp, f"SAFE 75K Trend Bear Call (Z={z_sc:+.2f})", "AUTO", smart=True)
+                    return
+
+            if condors_today < 2 and abs(z_sc) < 0.65 and abs(spot_chg) < min_move and (orl - brk_pts * 0.5) <= spot_now <= (orh + brk_pts * 0.5):
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                ic = self._pick_iron_condor(symbol, chain, orh, orl, float(self.state["cash"]), min_credit=18.0)
+                if ic:
+                    self._open_iron_condor_position_locked(
+                        symbol, ic, f"SAFE 75K Sideways Condor (ORL {orl:.0f} - ORH {orh:.0f})", "AUTO"
+                    )
+                    return
+                self._record_skip_locked("SKIP SAFE_75K CONDOR: Wing credit/margin guard")
+                return
+
+            self.agent_phase = f"Scanning {symbol} [SAFE_75K] | Spot {spot_now} | ORL {orl:.0f}-ORH {orh:.0f} | VWAP {vwap:.0f}"
+            self._log_signal_locked(f"SCAN {symbol} [SAFE_75K]: Spot {spot_now}, ORH {orh:.0f}/ORL {orl:.0f}, PCR {pcr}")
+            return
+
+        # 0. SMART_SPREAD: Low-Risk High-Profit Asymmetric Option Selling (30% SL vs 70% T2 + Opening Shield + PCR Trend + VWAP)
+        if strat == "SMART_SPREAD":
+            if not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") < "09:22":
+                self.agent_phase = "Opening Shield: Waiting until 09:22 IST for clean VWAP & PCR"
+                return
+            vwap_buf = 3.0 if symbol == "NIFTY" else 10.0
+            min_cred = float(cfg.get("smart_min_credit", 20.0))
+            direction = ""
+            if spot_now >= (vwap + vwap_buf) and ((pcr >= 0.80 and pcr_chg >= 0.0) or pcr >= 1.05) and (oi_res - spot_now) >= min_room:
+                direction = "BULL_PUT"
+            elif spot_now <= (vwap - vwap_buf) and 0 < pcr <= 0.90 and pcr_chg <= 0.02 and (spot_now - oi_sup) >= min_room:
+                direction = "BEAR_CALL"
+
+            if direction:
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                sp = self._pick_credit_spread(symbol, chain, direction, float(self.state["cash"]), min_credit=min_cred)
+                if sp:
+                    self._open_spread_position_locked(
+                        symbol,
+                        sp,
+                        f"Smart {direction} (VWAP {vwap}, PCR {pcr} chg {pcr_chg:+.2f})",
+                        "AUTO",
+                        smart=True,
+                    )
+                    return
+                self._record_skip_locked(f"SKIP {direction}: Spread credit < Rs.{min_cred:.0f} or margin insufficient")
+                return
+
+            vwap_pos = "ABOVE" if spot_now >= vwap else "BELOW"
+            self.agent_phase = f"Scanning {symbol} [SMART_SPREAD] | Spot {spot_now} ({vwap_pos} VWAP {vwap}) | PCR {pcr} ({pcr_chg:+.2f})"
+            self._log_signal_locked(f"SCAN {symbol} [SMART_SPREAD]: Spot {spot_now} ({vwap_pos} VWAP {vwap}), PCR {pcr} ({pcr_chg:+.2f})")
+            return
+
+        # 1. Option Buying on clean OI + Trend + VWAP confirmation
+        if strat in ("HYBRID", "BUYING"):
+            if above_vwap and spot_chg >= min_move and pcr >= 1.02 and (oi_res - spot_now) >= min_room:
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                pick = self._pick_buy_strike_and_lots(symbol, chain, "CE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
+                if pick:
+                    strike, ltp, qty, lots = pick
+                    self._open_buy_position_locked(symbol, strike, "CE", ltp, qty, lots, f"OI+Trend+VWAP Bull (Spot +{spot_chg} > VWAP {vwap}, PCR {pcr})", "AUTO")
+                else:
+                    self._record_skip_locked("SKIP CE: No strike fits within available cash/premium cap")
+                return
+
+            if below_vwap and spot_chg <= -min_move and 0 < pcr <= 0.88 and (spot_now - oi_sup) >= min_room:
+                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                pick = self._pick_buy_strike_and_lots(symbol, chain, "PE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
+                if pick:
+                    strike, ltp, qty, lots = pick
+                    self._open_buy_position_locked(symbol, strike, "PE", ltp, qty, lots, f"OI+Trend+VWAP Bear (Spot {spot_chg} < VWAP {vwap}, PCR {pcr})", "AUTO")
+                else:
+                    self._record_skip_locked("SKIP PE: No strike fits within available cash/premium cap")
+                return
+
+        # 2. Hedged Credit Spread inside Rs.30k when range-bound / sideways (confirmed with VWAP)
+        if strat in ("SPREAD", "HYBRID") and len(hist) >= 6:
+            is_sideways = abs(spot_chg) < min_move
+            if is_sideways or strat == "SPREAD":
+                direction = "BULL_PUT" if (spot_now >= vwap and pcr >= 1.05) else ("BEAR_CALL" if (spot_now <= vwap and 0 < pcr <= 0.85) else "")
+                if direction:
+                    m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                    sp = self._pick_credit_spread(symbol, chain, direction, float(self.state["cash"]))
+                    if sp:
+                        self._open_spread_position_locked(symbol, sp, f"{direction} VWAP Spread (VWAP {vwap}, PCR {pcr})", "AUTO")
+                        return
+                    self._record_skip_locked(f"SKIP {direction}: Spread margin/credit filter did not pass")
+                    return
+
+        vwap_pos = "ABOVE" if spot_now >= vwap else "BELOW"
+        self.agent_phase = f"Scanning {symbol} [{strat}] | Spot {spot_now} ({vwap_pos} VWAP {vwap}) | d={spot_chg:+.1f} | PCR {pcr}"
+        self._log_signal_locked(f"SCAN {symbol} [{strat}]: Spot {spot_now} ({vwap_pos} VWAP {vwap}, d={spot_chg:+.1f}), PCR {pcr}")
+
+    def poll_once(self) -> Optional[dict]:
+        """Fetch latest Option Chain (Live or Demo), update open MTM/T1/T2/SL, and run signal logic."""
+        with self.lock:
+            symbol = self.state.get("active_symbol", "NIFTY")
+            demo = bool(self.state.get("demo_mode", False))
+
+        chain: Optional[dict] = None
+        status_msg = "DEMO SIM"
+        if not demo and self.consumer_key:
+            try:
+                from kotak_footprint_live import fetch_option_chain_oi
+
+                chain = fetch_option_chain_oi(self.consumer_key, symbol)
+                if chain and chain.get("spotLtp", 0) > 0:
+                    chain["source"] = "LIVE"
+                    status_msg = f"LIVE KOTAK NEO ({symbol})"
+                else:
+                    status_msg = "LIVE API EMPTY (Enable Demo Mode to test)"
+            except Exception as exc:
+                status_msg = f"OFFLINE ({type(exc).__name__}) - Switch to Demo Mode"
+        elif demo:
+            chain = self.demo_sim.next_snapshot(symbol)
+
+        with self.lock:
+            self._reset_daily_counters_if_new_day_locked()
+            self.feed_status = status_msg
+            self.last_scan_at = datetime.now().strftime("%H:%M:%S")
+            m = self.state.setdefault("metrics", {})
+            m["scans_total"] = int(m.get("scans_total", 0)) + 1
+            ws_tick = self.kotak_bridge.live_ticks.get(symbol, {}) if hasattr(self, "kotak_bridge") else {}
+            ws_live_ready = bool(
+                hasattr(self, "kotak_bridge")
+                and self.kotak_bridge.authenticated
+                and self.kotak_bridge.ws_state == "CONNECTED"
+            )
+            if not demo and chain and float(chain.get("spotLtp") or 0.0) <= 0:
+                cur_tk = float(((self.market_ticker or {}).get(symbol) or {}).get("ltp") or 0.0)
+                if cur_tk > 0:
+                    chain["spotLtp"] = cur_tk
+            if not demo and ws_live_ready and chain and float(ws_tick.get("spot_ltp") or 0) > 0:
+                chain["spotLtp"] = float(ws_tick["spot_ltp"])
+            if not demo and ws_live_ready and chain and float(ws_tick.get("fut_ltp") or 0) > 0:
+                chain["futureLtp"] = float(ws_tick["fut_ltp"])
+            if chain:
+                self.latest_chains[symbol] = chain
+                self._record_live_chain_locked(symbol, chain)
+                spot_val = float(chain["spotLtp"])
+                track_vwap = bool(demo or self.is_live_market_open())
+                self._update_opening_range_locked(symbol, spot_val, track=track_vwap)
+                vwap_val = self._update_session_vwap_locked(symbol, spot_val, track_vwap=track_vwap)
+                if track_vwap:
+                    self.spot_histories[symbol].append(
+                        {
+                            "ts": int(time.time()),
+                            "time": chain["updatedAt"],
+                            "spot": spot_val,
+                            "vwap": vwap_val,
+                            "pcr": float(chain.get("pcr") or 0.0),
+                        }
+                    )
+                self._update_open_position_locked(chain, symbol)
+                self._evaluate_auto_signal_locked(symbol, chain)
+            else:
+                self.agent_phase = f"Waiting for {symbol} feed ({status_msg})"
+            if chain and float(chain.get("spotLtp") or 0) > 0:
+                cur_t = self.market_ticker.get(symbol) or {"ltp": 0.0, "prev_close": float(chain["spotLtp"]), "chg": 0.0, "pct": 0.0}
+                prev_c = float(cur_t.get("prev_close") or chain["spotLtp"])
+                ltp_val = round(float(chain["spotLtp"]), 2)
+                chg_val = round(ltp_val - prev_c, 2)
+                pct_val = round((chg_val / prev_c) * 100.0, 2) if prev_c > 0 else 0.0
+                self.market_ticker[symbol] = {"ltp": ltp_val, "prev_close": prev_c, "chg": chg_val, "pct": pct_val}
+                self.market_ticker["updated_at"] = datetime.now().strftime("%H:%M:%S")
+            if demo and not self.market_ticker.get("VIX"):
+                self.market_ticker["VIX"] = {"ltp": 14.85, "prev_close": 14.52, "chg": 0.33, "pct": 2.27}
+                self.market_ticker["vix_mood"] = "NORMAL (14-18)"
+            if not demo and (time.time() - self.market_ticker_ts) > 15.0:
+                self._refresh_market_ticker_async()
+            if not demo and (time.time() - self.mtf_ts.get(symbol, 0.0)) > 180.0:
+                self._refresh_mtf_async(symbol)
+            if not demo and (time.time() - self.next_exp_ts.get(symbol, 0.0)) > 180.0:
+                self._refresh_next_expiry_async(symbol)
+            if not demo and (time.time() - self.secondary_chain_ts) > 12.0:
+                self.secondary_chain_ts = time.time()
+                other_sym = "SENSEX" if symbol == "NIFTY" else "NIFTY"
+                self._refresh_secondary_chain_async(other_sym)
+            if demo and chain:
+                if hasattr(self, "kotak_bridge"):
+                    with self.kotak_bridge.lock:
+                        self.kotak_bridge.live_ticks[symbol]["spot_ltp"] = round(float(chain["spotLtp"]), 2)
+                        self.kotak_bridge.live_ticks[symbol]["fut_ltp"] = round(float(chain.get("futureLtp") or 0), 2)
+                        self.kotak_bridge.live_ticks[symbol]["updated_at"] = chain.get("updatedAt", "--")
+                        self.kotak_bridge.ticks_received += 1
+                self.next_expiry_chains[symbol] = {
+                    "expiry": "DEMO-NEXT-EXP",
+                    "spotLtp": chain["spotLtp"],
+                    "strikes": [
+                        {
+                            "strike": r["strike"],
+                            "callLtp": round(float(r["callLtp"]) * 1.42 + 6.0, 2),
+                            "putLtp": round(float(r["putLtp"]) * 1.42 + 6.0, 2),
+                        }
+                        for r in chain.get("strikes", [])
+                    ],
+                }
+            if demo and not self.mtf_trends.get(symbol):
+                self.mtf_trends[symbol] = {
+                    "symbol": symbol,
+                    "alignment": "SIDEWAYS_RANGE",
+                    "tf5m": {"bias": "SIDEWAYS", "ema9": spot_val if chain else 0.0, "ema21": spot_val if chain else 0.0, "rsi": 50.0},
+                    "tf15m": {"bias": "SIDEWAYS", "ema9": spot_val if chain else 0.0, "ema21": spot_val if chain else 0.0, "rsi": 50.0},
+                    "updated_at": datetime.now().strftime("%H:%M:%S"),
+                }
+            if (time.time() - self.morning_briefing_ts.get(symbol, 0.0)) > 600.0:
+                self._refresh_morning_briefing_async(symbol)
+            self._maybe_send_morning_briefing_locked()
+            self._maybe_send_eod_summary_locked()
+            return chain
+
+    def place_manual_order(self, opt_type: str, strike: Optional[int] = None, kind: str = "BUY_OPTION") -> Tuple[bool, str]:
+        """Place a manual paper Buy CE/PE or Credit Spread for instant testing."""
+        with self.lock:
+            symbol = self.state.get("active_symbol", "NIFTY")
+            chain = self.latest_chains.get(symbol)
+            if not chain:
+                return False, "No live/demo option chain loaded yet"
+
+            if kind == "CREDIT_SPREAD":
+                direction = "BULL_PUT" if opt_type.upper() == "PE" else "BEAR_CALL"
+                sp = self._pick_credit_spread(symbol, chain, direction, float(self.state["cash"]))
+                if not sp:
+                    return False, "Cannot build credit spread with current cash/chain"
+                return self._open_spread_position_locked(symbol, sp, f"Manual {direction} Spread", "MANUAL")
+
+            if kind == "IRON_FLY":
+                fly = self._pick_iron_fly(symbol, chain, float(self.state["cash"]))
+                if not fly:
+                    return False, "Cannot build Iron Fly with current cash/chain"
+                return self._open_iron_fly_position_locked(symbol, fly, "Manual Iron Butterfly", "MANUAL")
+
+            if kind == "DEBIT_SPREAD":
+                direction = "BULL_CALL" if opt_type.upper() == "CE" else "BEAR_PUT"
+                ds = self._pick_debit_spread(symbol, chain, direction, float(self.state["cash"]))
+                if not ds:
+                    return False, "Cannot build Debit Spread with current cash/chain"
+                return self._open_debit_spread_position_locked(symbol, ds, f"Manual {direction} Debit", "MANUAL")
+
+            if kind == "CALENDAR":
+                opt = "CE" if opt_type.upper() == "CE" else "PE"
+                cal = self._pick_calendar_spread(symbol, chain, self.next_expiry_chains.get(symbol), opt, float(self.state["cash"]))
+                if not cal:
+                    return False, "Cannot build Calendar Spread (need next-expiry chain + margin)"
+                return self._open_calendar_position_locked(symbol, cal, f"Manual Calendar Spread ({opt})", "MANUAL")
+
+            if kind == "LONG_STRADDLE":
+                st = self._pick_long_straddle(symbol, chain, float(self.state["cash"]))
+                if not st:
+                    return False, "Cannot build Long Straddle with current cash/chain"
+                return self._open_long_straddle_position_locked(symbol, st, "Manual Event Straddle", "MANUAL")
+
+            opt = opt_type.upper().strip()
+            if opt not in ("CE", "PE"):
+                return False, "opt_type must be CE or PE"
+            if strike is not None:
+                ltp = self._find_strike_ltp(chain, int(strike), opt)
+                if not ltp:
+                    return False, f"Strike {strike} {opt} price not available"
+                lot_sz = self.lot_sizes[symbol]
+                lots = 2 if (ltp * lot_sz * 2) <= min(float(self.state["cash"]), float(self.state["config"]["max_premium_per_trade"])) else 1
+                return self._open_buy_position_locked(symbol, int(strike), opt, ltp, lot_sz * lots, lots, "Manual Test Buy", "MANUAL")
+
+            pick = self._pick_buy_strike_and_lots(symbol, chain, opt, float(self.state["cash"]), float(self.state["cash"]))
+            if not pick:
+                return False, "No strike fits available virtual cash"
+            chosen_strike, ltp, qty, lots = pick
+            return self._open_buy_position_locked(symbol, chosen_strike, opt, ltp, qty, lots, "Manual Test Buy", "MANUAL")
+
+    def exit_manual(self) -> Tuple[bool, str]:
+        with self.lock:
+            return self._close_position_locked(exit_ltp=None, reason="MANUAL_EXIT")
+
+    def set_controls(
+        self,
+        active_symbol: Optional[str] = None,
+        auto_trade: Optional[bool] = None,
+        demo_mode: Optional[bool] = None,
+        strategy_mode: Optional[str] = None,
+    ) -> dict:
+        with self.lock:
+            if active_symbol in SYMBOL_SPECS:
+                self.state["active_symbol"] = active_symbol
+            if strategy_mode in self.VALID_STRATEGIES:
+                self.state["strategy_mode"] = strategy_mode
+                self._log_signal_locked(f"STRATEGY MODE -> {strategy_mode}")
+            if auto_trade is not None:
+                self.state["auto_trade_enabled"] = bool(auto_trade)
+                self._log_signal_locked(f"AUTO ENGINE {'ENABLED' if auto_trade else 'PAUSED'}")
+            if demo_mode is not None and bool(demo_mode) != bool(self.state.get("demo_mode", False)):
+                self.state["demo_mode"] = bool(demo_mode)
+                self._reset_session_vwap_locked()
+                if hasattr(self, "kotak_bridge"):
+                    self.kotak_bridge.clear_live_ticks()
+                self._log_signal_locked(f"FEED MODE -> {'DEMO SIM' if demo_mode else 'LIVE KOTAK'}")
+                if not demo_mode and hasattr(self, "kotak_bridge"):
+                    self.kotak_bridge.connect_async()
+            self._save_state_locked()
+            return self.get_snapshot_locked()
+
+    def configure_safe_75k(self, reset_trades: bool = False) -> dict:
+        """Apply strict Rs.75,000 Safe Selling profile (3% risk lock, 5% goal, 3 entries/day)."""
+        with self.lock:
+            if reset_trades:
+                keep_sym = self.state.get("active_symbol", "NIFTY")
+                keep_demo = self.state.get("demo_mode", False)
+                self.state = self._default_state(demo_mode=keep_demo)
+                self.state["active_symbol"] = keep_sym
+                self.state["cash"] = 75000.0
+            else:
+                realized = float(self.state.get("realized_pnl", 0.0))
+                open_pos = self.state.get("open_position")
+                locked_cost = float(open_pos["cost"]) if open_pos else 0.0
+                self.state["cash"] = round(75000.0 + realized - locked_cost, 2)
+            self.state["starting_capital"] = 75000.0
+            self.state["strategy_mode"] = "SAFE_75K"
+            cfg = self.state["config"]
+            cfg["max_daily_loss"] = 2250.0
+            cfg["daily_profit_goal"] = 3750.0
+            cfg["max_auto_trades_per_day"] = 6
+            cfg["safe_75k_tp_inr"] = 1350.0
+            cfg["safe_75k_sl_inr"] = 1100.0
+            cfg["safe_75k_max_entries"] = 6
+            self._log_signal_locked("PROFILE APPLIED -> SAFE 75K (Capital Rs.75,000 | Max Loss -Rs.2,250 | Goal Rs.3,750 | Max 6 Entries | Buying+Selling)")
+            self._save_state_locked()
+            return self.get_snapshot_locked()
+
+    def reset_wallet(self, starting_capital: Optional[float] = None) -> dict:
+        with self.lock:
+            keep_sym = self.state.get("active_symbol", "NIFTY")
+            keep_demo = self.state.get("demo_mode", False)
+            keep_strat = self.state.get("strategy_mode", "HYBRID")
+            self.state = self._default_state(demo_mode=keep_demo)
+            self.state["active_symbol"] = keep_sym
+            self.state["strategy_mode"] = keep_strat
+            if starting_capital is not None and float(starting_capital) >= 10000.0:
+                cap = round(float(starting_capital), 2)
+                self.state["starting_capital"] = cap
+                self.state["cash"] = cap
+                if cap >= 70000.0 or keep_strat == "SAFE_75K":
+                    self.state["strategy_mode"] = "SAFE_75K"
+                    self.state["config"]["max_daily_loss"] = 2250.0
+                    self.state["config"]["daily_profit_goal"] = 3750.0
+                    self.state["config"]["max_auto_trades_per_day"] = 6
+            self._save_state_locked()
+            return self.get_snapshot_locked()
+
+    def configure_kotak_totp(
+        self,
+        secret: Optional[str] = None,
+        mpin: Optional[str] = None,
+        ucc: Optional[str] = None,
+        mobile_number: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """Validate & persist Base32 TOTP secret (and optional MPIN/UCC/Mobile), then start Live WebSocket."""
+        ok, msg = save_totp_secret(secret=secret, mpin=mpin, ucc=ucc, mobile_number=mobile_number)
+        if not ok:
+            return False, msg
+        with self.lock:
+            self._log_signal_locked("KOTAK BASE32 TOTP SAVED -> Initiating 2FA + WebSocket tick stream")
+            demo = bool(self.state.get("demo_mode", False))
+        if not demo:
+            ws_ok, ws_msg = self.kotak_bridge.connect_async(force=True)
+            return ok, f"{msg} {ws_msg}" if ws_ok else ws_msg
+        return True, f"{msg} (Switch Feed to LIVE KOTAK to stream ticks)"
+
+    def query_broker_margin(
+        self, symbol: Optional[str] = None, strike: Optional[int] = None, opt_type: str = "PE"
+    ) -> Dict[str, Any]:
+        """Query Kotak Broker Margin API (with safe local fallback when unauthenticated)."""
+        with self.lock:
+            sym = "SENSEX" if symbol and "SENSEX" in symbol.upper() else self.state.get("active_symbol", "NIFTY")
+            chain = self.latest_chains.get(sym)
+            qty = self.lot_sizes[sym]
+        spot = float(chain.get("spotLtp") or (25900.0 if sym == "NIFTY" else 84600.0)) if chain else 25900.0
+        step = SYMBOL_SPECS[sym]["strike_step"]
+        st_k = int(strike) if strike else int(round(spot / step) * step)
+        ot = "CE" if opt_type.upper() == "CE" else "PE"
+        ltp = (self._find_strike_ltp(chain, st_k, ot) if chain else None) or 90.0
+        return self.kotak_bridge.query_margin_required(sym, st_k, ot, qty, ltp, transaction_type="S")
+
+    def configure_agy_quant(
+        self, reset_trades: bool = False, max_entries: int = 25, daily_goal: float = 5000.0
+    ) -> dict:
+        """Activate AGY_QUANT 25-Entry Institutional Test Lab under Rs.75,000 strict 3% Daily Risk Lock."""
+        entries = max(3, min(30, int(max_entries)))
+        self.configure_safe_75k(reset_trades=reset_trades)
+        with self.lock:
+            self.state["strategy_mode"] = "AGY_QUANT"
+            cfg = self.state["config"]
+            cfg["max_auto_trades_per_day"] = entries
+            cfg["quant_max_entries"] = entries
+            cfg["daily_profit_goal"] = round(float(daily_goal), 2)
+            cfg["max_daily_loss"] = 2250.0
+            cfg["live_cooldown_sec"] = 45 if entries >= 10 else 180
+            cfg["safe_75k_tp_inr"] = 750.0 if entries >= 10 else 1350.0
+            cfg["safe_75k_sl_inr"] = 550.0 if entries >= 10 else 1100.0
+            self._log_signal_locked(
+                f"PROFILE APPLIED -> AGY_QUANT ({entries} Entries/Day | Target Rs.{daily_goal:,.0f} | Loss Lock -Rs.2,250 | 4 Institutional Secrets ON)"
+            )
+            self._save_state_locked()
+            return self.get_snapshot_locked()
+
+    def _refresh_next_expiry_async(self, symbol: str) -> None:
+        if self._next_exp_fetching or not self.consumer_key:
+            return
+        self._next_exp_fetching = True
+
+        def _worker() -> None:
+            try:
+                from kotak_footprint_live import fetch_next_expiry_option_chain
+
+                res = fetch_next_expiry_option_chain(self.consumer_key, symbol)
+                with self.lock:
+                    if res:
+                        self.next_expiry_chains[symbol] = res
+                    self.next_exp_ts[symbol] = time.time()
+            except Exception:
+                pass
+            finally:
+                self._next_exp_fetching = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_mtf_async(self, symbol: str) -> None:
+        if self._mtf_fetching:
+            return
+        self._mtf_fetching = True
+
+        def _worker() -> None:
+            try:
+                from morning_briefing import fetch_mtf_trend
+
+                res = fetch_mtf_trend(symbol)
+                with self.lock:
+                    self.mtf_trends[symbol] = res
+                    self.mtf_ts[symbol] = time.time()
+            except Exception:
+                pass
+            finally:
+                self._mtf_fetching = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def run_backtest(
+        self, symbol: Optional[str] = None, strategy: Optional[str] = None, max_entries: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Execute 1-month (~20+ session) replay backtest for SAFE_75K or AGY_QUANT with real Kotak charges."""
+        sym = "SENSEX" if symbol and "SENSEX" in symbol.upper() else self.state.get("active_symbol", "NIFTY")
+        cur_strat = str(strategy or self.state.get("strategy_mode", "SAFE_75K")).upper()
+        strat = "AGY_QUANT" if cur_strat in ("AGY_QUANT", "QUANT") else "SAFE_75K"
+        from backtest_engine import run_safe75k_backtest
+
+        res = run_safe75k_backtest(sym, strategy=strat, max_entries_override=max_entries)
+        with self.lock:
+            self.latest_backtest[sym] = res
+            self._log_signal_locked(f"30D {strat} BACKTEST ({sym}): Net Rs.{res['net_profit']:+,.0f} | Win {res['win_rate']}% ({res['green_days']}/{res['days_tested']}d)")
+            self._save_state_locked()
+        return res
+
+    @staticmethod
+    def _summarize_trade_bucket(bucket: List[dict]) -> Dict[str, Any]:
+        n = len(bucket)
+        wins = sum(1 for t in bucket if float(t.get("pnl", 0.0)) > 0)
+        net_pnl = round(sum(float(t.get("pnl", 0.0)) for t in bucket), 2)
+        charges = round(sum(float(t.get("charges", 0.0)) for t in bucket), 2)
+        gross = round(sum(float(t.get("gross_pnl", t.get("pnl", 0.0))) for t in bucket), 2)
+        return {
+            "trades": n,
+            "wins": wins,
+            "win_rate": round((wins / n) * 100.0, 1) if n else 0.0,
+            "gross_pnl": gross,
+            "charges": charges,
+            "net_pnl": net_pnl,
+        }
+
+    def get_scorecard_locked(self) -> Dict[str, Any]:
+        """Compute Weekly (7d), Monthly (30d), and Strategy-wise Accuracy Scorecard."""
+        closed = list(self.state.get("closed_trades", []))
+        now_dt = datetime.now()
+        cut_7 = (now_dt - timedelta(days=7)).strftime("%Y-%m-%d")
+        cut_30 = (now_dt - timedelta(days=30)).strftime("%Y-%m-%d")
+
+        weekly_trades = [t for t in closed if str(t.get("date", "")) >= cut_7]
+        monthly_trades = [t for t in closed if str(t.get("date", "")) >= cut_30]
+
+        by_type: Dict[str, List[dict]] = {}
+        for t in monthly_trades:
+            c = str(t.get("contract", ""))
+            tag = (
+                "IRON_FLY" if "IRON FLY" in c else
+                "DEBIT_SPREAD" if "DEBIT" in c else
+                "CALENDAR" if "CALENDAR" in c else
+                "STRADDLE" if "STRADDLE" in c else
+                "CONDOR" if "CONDOR" in c else
+                "SMART_SPREAD" if "SMART SPREAD" in c else
+                "SPREAD" if "SPREAD" in c else "BUY_OPTION"
+            )
+            by_type.setdefault(tag, []).append(t)
+
+        return {
+            "weekly": self._summarize_trade_bucket(weekly_trades),
+            "monthly": self._summarize_trade_bucket(monthly_trades),
+            "by_strategy": {k: self._summarize_trade_bucket(v) for k, v in by_type.items()},
+        }
+
+    def export_scorecard_csv(self) -> str:
+        """Export trade-level Accuracy Scorecard & Kotak Charges as downloadable CSV string."""
+        with self.lock:
+            closed = list(self.state.get("closed_trades", []))
+            sc = self.get_scorecard_locked()
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["SECTION", "PERIOD_OR_ID", "DATE", "SYMBOL", "CONTRACT", "QTY", "ENTRY", "EXIT", "GROSS_PNL", "KOTAK_CHARGES", "NET_PNL", "EXIT_REASON", "MODE"])
+        w.writerow(["SUMMARY", "WEEKLY_7D", "-", "-", f"WinRate {sc['weekly']['win_rate']}% ({sc['weekly']['wins']}/{sc['weekly']['trades']})", "-", "-", "-", sc["weekly"]["gross_pnl"], sc["weekly"]["charges"], sc["weekly"]["net_pnl"], "-", "-"])
+        w.writerow(["SUMMARY", "MONTHLY_30D", "-", "-", f"WinRate {sc['monthly']['win_rate']}% ({sc['monthly']['wins']}/{sc['monthly']['trades']})", "-", "-", "-", sc["monthly"]["gross_pnl"], sc["monthly"]["charges"], sc["monthly"]["net_pnl"], "-", "-"])
+        for t in closed:
+            w.writerow([
+                "TRADE",
+                t.get("id", ""),
+                t.get("date", ""),
+                t.get("symbol", ""),
+                t.get("contract", ""),
+                t.get("qty", ""),
+                t.get("entry_ltp", ""),
+                t.get("exit_ltp", ""),
+                t.get("gross_pnl", t.get("pnl", 0.0)),
+                t.get("charges", 0.0),
+                t.get("pnl", 0.0),
+                t.get("exit_reason", ""),
+                t.get("mode", ""),
+            ])
+        return buf.getvalue()
+
+    def get_snapshot(self) -> dict:
+        with self.lock:
+            return self.get_snapshot_locked()
+
+    def get_snapshot_locked(self) -> dict:
+        sym = self.state.get("active_symbol", "NIFTY")
+        closed = self.state.get("closed_trades", [])
+        wins = sum(1 for t in closed if float(t.get("pnl", 0.0)) > 0)
+        win_rate = round((wins / len(closed)) * 100.0, 1) if closed else 0.0
+        pos = self.state.get("open_position")
+        unrealized = float(pos.get("unrealized_pnl", 0.0)) if pos else 0.0
+        equity = round(float(self.state["cash"]) + (float(pos["cost"]) + unrealized if pos else 0.0), 2)
+        daily_pnl = self._daily_realized_pnl_locked()
+        goal = float(self.state["config"].get("daily_profit_goal", 6000.0))
+
+        m = self.state.get("metrics", {})
+        uptime_sec = int(max(0, time.time() - self.started_ts))
+        chain = self.latest_chains.get(sym)
+        spot_now = float(chain.get("spotLtp") or 0.0) if chain else 0.0
+        vwap_val = float(self.vwap_acc[sym]["val"] or spot_now)
+        vwap_bias = "ABOVE" if (vwap_val > 0 and spot_now >= vwap_val) else ("BELOW" if vwap_val > 0 else "--")
+
+        return {
+            "paper_only": True,
+            "active_symbol": sym,
+            "strategy_mode": self.state.get("strategy_mode", "HYBRID"),
+            "lot_size": self.lot_sizes[sym],
+            "lot_sizes": self.lot_sizes,
+            "auto_trade_enabled": bool(self.state.get("auto_trade_enabled", False)),
+            "demo_mode": bool(self.state.get("demo_mode", False)),
+            "feed_status": self.feed_status,
+            "last_decision": self.last_decision,
+            "vwap": vwap_val,
+            "vwap_bias": vwap_bias,
+            "agent": {
+                "running": bool(self.state.get("auto_trade_enabled", False)),
+                "phase": self.agent_phase,
+                "last_scan_at": self.last_scan_at,
+                "uptime_sec": uptime_sec,
+                "scans_total": int(m.get("scans_total", 0)),
+                "signals_detected": int(m.get("signals_detected", 0)),
+                "entries_executed": int(m.get("entries_executed", 0)),
+                "auto_entries": int(m.get("auto_entries", 0)),
+                "manual_entries": int(m.get("manual_entries", 0)),
+                "skipped_signals": int(m.get("skipped_signals", 0)),
+                "t1_hits": int(m.get("t1_hits", 0)),
+                "t2_hits": int(m.get("t2_hits", 0)),
+                "sl_hits": int(m.get("sl_hits", 0)),
+                "last_skip_reason": m.get("last_skip_reason", "--"),
+            },
+            "telegram": self.notifier.get_summary(),
+            "wallet": {
+                "starting_capital": self.state["starting_capital"],
+                "cash": self.state["cash"],
+                "equity": equity,
+                "realized_pnl": self.state["realized_pnl"],
+                "unrealized_pnl": round(unrealized, 2),
+                "daily_realized_pnl": daily_pnl,
+                "daily_gross_pnl": round(sum(float(t.get("gross_pnl", t.get("pnl", 0.0))) for t in self._trades_today_locked()), 2),
+                "daily_charges": round(sum(float(t.get("charges", 0.0)) for t in self._trades_today_locked()), 2),
+                "daily_profit_goal": goal,
+                "daily_goal_reached": daily_pnl >= goal,
+                "trades_today": len(self._trades_today_locked()),
+                "total_trades": len(closed),
+                "win_rate": win_rate,
+            },
+            "opening_range": self.opening_ranges.get(sym),
+            "market_ticker": self.market_ticker,
+            "mtf_trend": self.mtf_trends.get(sym),
+            "institutional_secrets": (inst := self._evaluate_institutional_secrets_locked(sym, chain)),
+            "quant_regime": {
+                "z_score": self._compute_spot_zscore_locked(sym, spot_now, vwap_val),
+                "vix": float((self.market_ticker.get("VIX") or {}).get("ltp") or 0.0),
+                "next_expiry": (self.next_expiry_chains.get(sym) or {}).get("expiry"),
+                "open_pop_pct": self._compute_pop_pct(sym, chain, pos, float(inst.get("atm_iv_pct") or 1.1)) if pos else 0.0,
+            },
+            "chains_summary": {
+                k: {
+                    "spotLtp": float((self.latest_chains.get(k) or {}).get("spotLtp") or 0.0),
+                    "maxPain": int((self.latest_chains.get(k) or {}).get("maxPain") or 0),
+                    "pcr": float((self.latest_chains.get(k) or {}).get("pcr") or 0.0),
+                    "expiry": (self.latest_chains.get(k) or {}).get("expiry", "--"),
+                    "strikes_count": len((self.latest_chains.get(k) or {}).get("strikes") or []),
+                }
+                for k in ("NIFTY", "SENSEX")
+            },
+            "scorecard": self.get_scorecard_locked(),
+            "compounding": self._compounding_status_locked(),
+            "gap_shield": self._evaluate_gap_expiry_shield_locked(sym),
+            "persistence": {
+                "storage_dir": str(STORAGE_DIR),
+                "volume_mounted": STORAGE_DIR != BASE_DIR,
+            },
+            "recorder": {
+                "enabled": bool(self.state.get("config", {}).get("chain_recorder_enabled", True)),
+                "frames_today": int(getattr(self, "recorded_frames_today", 0)),
+                "file": str(CHAIN_HISTORY_FILE),
+            },
+            "realistic_execution_match": bool(self.state.get("config", {}).get("realistic_execution_match", True)),
+            "latest_backtest": self.latest_backtest.get(sym),
+            "kotak_ws": self.kotak_bridge.get_status(demo_mode=bool(self.state.get("demo_mode", False))),
+            "config": self.state["config"],
+            "open_position": pos,
+            "closed_trades": closed[:25],
+            "signal_logs": self.state.get("signal_logs", [])[:15],
+            "chain": self.latest_chains.get(sym),
+            "morning_briefing": self.morning_briefings.get(sym),
+            "spot_history": list(self.spot_histories[sym]),
+        }

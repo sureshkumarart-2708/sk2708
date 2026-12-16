@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="ta">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Footprint &amp; Imbalance Candle — Kotak Safe Paper Trader</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    :root {
+      --background: #0b1120;
+      --card: #111827;
+      --foreground: #f1f5f9;
+      --muted-foreground: #94a3b8;
+      --border: #1e293b;
+      --card-border: #1f2937;
+      --primary: #3b82f6;
+      --primary-foreground: #ffffff;
+      --success: #22c55e;
+      --error: #ef4444;
+      --warning: #f59e0b;
+    }
+    body { background: var(--background); color: var(--foreground); font-family: system-ui, -apple-system, sans-serif; }
+  </style>
+</head>
+<body class="antialiased m-0 p-3 sm:p-5">
+  <div class="max-w-6xl mx-auto space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-[var(--card)] border border-[var(--border)]">
+      <div>
+        <div class="flex flex-wrap items-center gap-2">
+          <h1 class="text-base sm:text-lg font-semibold">Footprint &amp; Imbalance Candle — Safe Paper Prototype</h1>
+          <span class="px-2 py-0.5 rounded-full text-xs font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">BID × ASK ORDER FLOW</span>
+        </div>
+        <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+          ஒவ்வொரு Candle உள்ளேயும் <strong>Bid (Sell) × Ask (Buy)</strong> Volume, <strong>Diagonal Imbalance</strong>, <strong>POC</strong>, <strong>Delta</strong> மற்றும் <strong>Trap Absorption</strong> ஆகியவற்றைச் சோதித்துப் பாருங்கள்.
+        </p>
+      </div>
+      <span id="guardrailBadge" class="px-2.5 py-1 rounded-md text-xs font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">GUARDRAIL: ACTIVE</span>
+    </div>
+
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div class="p-3 rounded-xl bg-[var(--card)] border border-[var(--border)]">
+        <div class="text-xs text-[var(--muted-foreground)]">Paper Capital &amp; Net P&amp;L</div>
+        <div id="kpiBalance" class="text-base sm:text-lg font-semibold font-mono tabular-nums mt-1">₹1,00,000</div>
+        <div id="kpiPnl" class="text-xs font-mono tabular-nums mt-0.5 text-[var(--muted-foreground)]">Net: ₹0 (0.00%)</div>
+      </div>
+      <div class="p-3 rounded-xl bg-[var(--card)] border border-[var(--border)]">
+        <div class="text-xs text-[var(--muted-foreground)]">Last Candle Delta / CVD</div>
+        <div id="kpiDelta" class="text-base sm:text-lg font-semibold font-mono tabular-nums mt-1">Delta: 0</div>
+        <div id="kpiCvd" class="text-xs font-mono tabular-nums mt-0.5 text-[var(--muted-foreground)]">CVD: 0</div>
+      </div>
+      <div class="p-3 rounded-xl bg-[var(--card)] border border-[var(--border)]">
+        <div class="text-xs text-[var(--muted-foreground)]">Position &amp; Win Rate</div>
+        <div id="kpiPos" class="text-base sm:text-lg font-semibold font-mono tabular-nums mt-1">FLAT</div>
+        <div id="kpiWr" class="text-xs font-mono tabular-nums mt-0.5 text-[var(--muted-foreground)]">Win Rate: 0% (0/0)</div>
+      </div>
+      <div class="p-3 rounded-xl bg-[var(--card)] border border-[var(--border)]">
+        <div class="text-xs text-[var(--muted-foreground)]">Order Flow AI Signal</div>
+        <div id="kpiSignal" class="text-sm sm:text-base font-semibold mt-1">தயார்</div>
+        <div id="kpiReason" class="text-xs text-[var(--muted-foreground)] mt-0.5 truncate">Run Flow அழுத்தவும்</div>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <div class="lg:col-span-9 p-3.5 rounded-xl bg-[var(--card)] border border-[var(--border)] space-y-3 min-w-0">
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[var(--card-border)] text-xs">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button id="btnPlay" type="button" class="px-3 py-1.5 rounded-md bg-[var(--primary)] text-[var(--primary-foreground)] font-medium cursor-pointer hover:opacity-90">▶ Run Flow</button>
+            <button id="btnStep" type="button" class="px-2.5 py-1.5 rounded-md border border-[var(--border)] cursor-pointer">+1 Candle</button>
+            <button id="btnReset" type="button" class="px-2.5 py-1.5 rounded-md border border-[var(--border)] text-[var(--muted-foreground)] cursor-pointer">↺ Reset</button>
+            <select id="speedSelect" class="bg-[var(--background)] border border-[var(--border)] rounded-md px-2 py-1.5 text-xs">
+              <option value="1100">Slow (படிக்க)</option>
+              <option value="550" selected>Medium</option>
+              <option value="220">Fast</option>
+            </select>
+          </div>
+          <div class="flex flex-wrap items-center gap-3 text-[var(--muted-foreground)]">
+            <span class="flex items-center gap-1"><span class="inline-block w-2.5 h-2.5 rounded-sm bg-emerald-500/60"></span> Buy Imb</span>
+            <span class="flex items-center gap-1"><span class="inline-block w-2.5 h-2.5 rounded-sm bg-red-500/60"></span> Sell Imb</span>
+            <span class="flex items-center gap-1"><span class="inline-block w-2.5 h-2.5 rounded-sm border border-amber-400"></span> POC</span>
+          </div>
+        </div>
+        <div class="relative w-full overflow-x-auto">
+          <canvas id="fpCanvas" class="w-full block rounded-lg" style="height: 440px;"></canvas>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--card-border)] text-xs text-[var(--muted-foreground)]">
+          <span>படிக்கும் முறை: இடது எண் = <strong>Bid (Sell)</strong> | வலது எண் = <strong>Ask (Buy)</strong>.</span>
+          <div class="flex items-center gap-1.5">
+            <button id="btnManualBuy" type="button" class="px-2.5 py-1 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-medium cursor-pointer">Paper BUY</button>
+            <button id="btnManualSell" type="button" class="px-2.5 py-1 rounded bg-red-500/15 text-red-400 border border-red-500/30 font-medium cursor-pointer">Paper SELL</button>
+            <button id="btnManualClose" type="button" class="px-2.5 py-1 rounded border border-[var(--border)] cursor-pointer">Close</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="lg:col-span-3 space-y-4">
+        <div class="p-3.5 rounded-xl bg-[var(--card)] border border-[var(--border)] space-y-3 text-xs">
+          <h2 class="text-sm font-semibold">1. Footprint Scenario</h2>
+          <select id="scenarioSelect" class="w-full bg-[var(--background)] border border-[var(--border)] rounded-md px-2 py-2 text-xs">
+            <option value="breakout">Stacked Buy Imbalance Breakout</option>
+            <option value="absorption">Buyers Trapped / Absorption Top (Trap)</option>
+            <option value="breakdown">Aggressive Sell Imbalance Drop</option>
+          </select>
+          <div class="pt-2 border-t border-[var(--card-border)] space-y-2.5">
+            <h2 class="text-sm font-semibold">2. Imbalance Settings</h2>
+            <div class="grid grid-cols-2 gap-2">
+              <label class="space-y-1"><span class="text-[var(--muted-foreground)]">Imbalance Ratio</span><input id="inpRatio" type="number" step="0.5" min="1.5" max="8" value="3.0" class="w-full bg-[var(--background)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" /></label>
+              <label class="space-y-1"><span class="text-[var(--muted-foreground)]">Min Vol Filter</span><input id="inpMinVol" type="number" step="10" min="10" max="500" value="40" class="w-full bg-[var(--background)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" /></label>
+              <label class="space-y-1"><span class="text-[var(--muted-foreground)]">Stop-Loss (Pts)</span><input id="inpSlPts" type="number" step="5" min="5" max="100" value="25" class="w-full bg-[var(--background)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" /></label>
+              <label class="space-y-1"><span class="text-[var(--muted-foreground)]">Target (Pts)</span><input id="inpTgtPts" type="number" step="5" min="10" max="200" value="50" class="w-full bg-[var(--background)] border border-[var(--border)] rounded px-2 py-1.5 font-mono" /></label>
+            </div>
+            <label class="flex items-center justify-between gap-2 p-2 rounded-lg bg-[var(--background)] border border-[var(--card-border)] cursor-pointer"><span>Auto Bot (Stacked Imbalance)</span><input id="chkAutoBot" type="checkbox" checked /></label>
+            <label class="flex items-center justify-between gap-2 p-2 rounded-lg bg-[var(--background)] border border-[var(--card-border)] cursor-pointer"><span>Trap Absorption Guard</span><input id="chkTrapGuard" type="checkbox" checked /></label>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="p-3.5 rounded-xl bg-[var(--card)] border border-[var(--border)] space-y-2">
+      <div class="flex items-center justify-between text-xs"><h2 class="text-sm font-semibold">Order Flow Paper Trades</h2><span id="logCount" class="text-[var(--muted-foreground)] font-mono">0 trades</span></div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-xs border-collapse">
+          <thead><tr class="border-b border-[var(--card-border)] text-[var(--muted-foreground)]"><th class="py-2 pr-3">#</th><th class="py-2 pr-3">Candle</th><th class="py-2 pr-3">Side</th><th class="py-2 pr-3">Entry</th><th class="py-2 pr-3">Exit</th><th class="py-2 pr-3">Footprint Trigger</th><th class="py-2 text-right">P&amp;L (₹)</th></tr></thead>
+          <tbody id="tradeTableBody" class="divide-y divide-[var(--card-border)]"><tr><td colspan="7" class="py-4 text-center text-[var(--muted-foreground)]">இன்னும் trades இல்லை. "▶ Run Flow" அழுத்திப் பாருங்கள்.</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const TICK = 5, START_CAP = 100000, LOT_QTY = 75;
+    let candles = [], visibleCount = 6, timer = null, capital = START_CAP, position = null, trades = [], zones = [], locked = false;
+    const canvas = document.getElementById("fpCanvas"), ctx = canvas.getContext("2d");
+    const snap = p => Math.round(p / TICK) * TICK;
+
+    function buildFootprintCandle(idx, open, close, profileType) {
+      const o = snap(open), c = snap(close);
+      const low = Math.min(o, c) - TICK * (Math.floor(Math.random() * 2) + 1);
+      const high = Math.max(o, c) + TICK * (Math.floor(Math.random() * 2) + 1);
+      const rows = {};
+      for (let p = low; p <= high; p += TICK) {
+        let bid = 25 + Math.floor(Math.random() * 65), ask = 25 + Math.floor(Math.random() * 65);
+        if (profileType === "bull_imbalance" && p >= o && p <= c) { bid = 18 + Math.floor(Math.random() * 25); ask = 110 + Math.floor(Math.random() * 140); }
+        else if (profileType === "bear_imbalance" && p <= o && p >= c) { bid = 115 + Math.floor(Math.random() * 145); ask = 18 + Math.floor(Math.random() * 25); }
+        else if (profileType === "trap_top" && p >= high - TICK * 2) { ask = 190 + Math.floor(Math.random() * 90); bid = 170 + Math.floor(Math.random() * 80); }
+        rows[p] = { price: p, bid, ask };
+      }
+      return { idx, open: o, high, low, close: c, rows };
+    }
+
+    function analyzeCandle(candle) {
+      const ratio = Math.max(1.5, parseFloat(document.getElementById("inpRatio").value) || 3.0);
+      const minVol = Math.max(10, parseInt(document.getElementById("inpMinVol").value, 10) || 40);
+      const prices = Object.keys(candle.rows).map(Number).sort((a, b) => a - b);
+      let totalBid = 0, totalAsk = 0, pocPrice = prices[0], pocVol = -1, buyStreak = 0, sellStreak = 0, maxBuy = 0, maxSell = 0, sBuyP = null, sSellP = null;
+      prices.forEach((p, idx) => {
+        const r = candle.rows[p]; r.buyImb = false; r.sellImb = false;
+        totalBid += r.bid; totalAsk += r.ask;
+        if (r.bid + r.ask > pocVol) { pocVol = r.bid + r.ask; pocPrice = p; }
+        if (idx > 0 && r.ask >= minVol && r.ask >= candle.rows[prices[idx - 1]].bid * ratio) {
+          r.buyImb = true; buyStreak++; maxBuy = Math.max(maxBuy, buyStreak);
+          if (buyStreak === 3 && sBuyP === null) sBuyP = prices[idx - 1];
+        } else buyStreak = 0;
+        if (idx < prices.length - 1 && r.bid >= minVol && r.bid >= candle.rows[prices[idx + 1]].ask * ratio) {
+          r.sellImb = true; sellStreak++; maxSell = Math.max(maxSell, sellStreak);
+          if (sellStreak === 3 && sSellP === null) sSellP = prices[idx + 1];
+        } else sellStreak = 0;
+      });
+      candle.delta = totalAsk - totalBid; candle.poc = pocPrice;
+      candle.stackedBuy = maxBuy >= 3; candle.stackedSell = maxSell >= 3;
+      candle.stackedBuyPrice = sBuyP; candle.stackedSellPrice = sSellP;
+    }
+
+    function generateScenario(type) {
+      const arr = []; let p = 24200;
+      for (let i = 0; i < 26; i++) {
+        let open = p, close = p, prof = "normal";
+        if (type === "breakout") {
+          if (i < 7) close = open + (i % 2 === 0 ? 15 : -10);
+          else if (i <= 9) { close = open + 30; prof = "bull_imbalance"; }
+          else if (i <= 15) { close = open + 20; prof = i % 2 === 0 ? "bull_imbalance" : "normal"; }
+          else close = open + (Math.random() > 0.45 ? 10 : -15);
+        } else if (type === "absorption") {
+          if (i < 7) close = open + 10;
+          else if (i === 8) { close = open + 25; prof = "bull_imbalance"; }
+          else if (i === 9) { close = open - 15; prof = "trap_top"; }
+          else if (i <= 15) { close = open - 25; prof = "bear_imbalance"; }
+          else close = open - 5;
+        } else {
+          if (i < 7) close = open + (i % 2 === 0 ? -10 : 10);
+          else if (i <= 12) { close = open - 25; prof = "bear_imbalance"; }
+          else close = open - 10;
+        }
+        const c = buildFootprintCandle(i, open, close, prof);
+        analyzeCandle(c); arr.push(c); p = c.close;
+      }
+      let cvd = 0; arr.forEach(c => { cvd += c.delta; c.cvd = cvd; });
+      return arr;
+    }
+
+    function openPos(side, price, idx, reason) {
+      if (position || locked) return;
+      const slPts = Math.max(5, parseFloat(document.getElementById("inpSlPts").value) || 25);
+      const tgtPts = Math.max(10, parseFloat(document.getElementById("inpTgtPts").value) || 50);
+      position = { side, entry: price, sl: side === "BUY" ? price - slPts : price + slPts, target: side === "BUY" ? price + tgtPts : price - tgtPts, entryIdx: idx, reason };
+    }
+
+    function closePos(exitPrice, idx, exitReason) {
+      if (!position) return;
+      const diff = position.side === "BUY" ? (exitPrice - position.entry) : (position.entry - exitPrice);
+      const pnl = +(diff * LOT_QTY).toFixed(0);
+      capital += pnl;
+      trades.unshift({ id: trades.length + 1, bar: `#${position.entryIdx + 1} → #${idx + 1}`, side: position.side, entry: position.entry, exit: exitPrice, reason: `${position.reason} | ${exitReason}`, pnl });
+      position = null;
+      if (capital <= START_CAP * 0.98) { locked = true; stopFlow(); }
+    }
+
+    function evaluateCandle(idx) {
+      const c = candles[idx], autoBot = document.getElementById("chkAutoBot").checked, trapGuard = document.getElementById("chkTrapGuard").checked;
+      const sigEl = document.getElementById("kpiSignal"), rsnEl = document.getElementById("kpiReason");
+      if (c.stackedBuy) zones.push({ price: c.stackedBuyPrice, type: "BUY" });
+      if (c.stackedSell) zones.push({ price: c.stackedSellPrice, type: "SELL" });
+      if (position) {
+        if (position.side === "BUY") {
+          if (c.low <= position.sl) { closePos(position.sl, idx, "SL Hit"); sigEl.textContent = "SL Hit"; rsnEl.textContent = "நஷ்டம் கட்டுப்படுத்தப்பட்டது"; return; }
+          if (c.high >= position.target) { closePos(position.target, idx, "Target Hit"); sigEl.textContent = "Target லாபம்!"; rsnEl.textContent = "Stacked Imbalance வெற்றி"; return; }
+        } else {
+          if (c.high >= position.sl) { closePos(position.sl, idx, "SL Hit"); sigEl.textContent = "SL Hit"; rsnEl.textContent = "நஷ்டம் கட்டுப்படுத்தப்பட்டது"; return; }
+          if (c.low <= position.target) { closePos(position.target, idx, "Target Hit"); sigEl.textContent = "Target லாபம்!"; rsnEl.textContent = "Sell Imbalance Target"; return; }
+        }
+      }
+      if (!autoBot || locked || position) return;
+      const isGreen = c.close >= c.open;
+      const topTrap = Object.values(c.rows).slice(-2).some(r => r.ask > 150 && r.bid > 140) && !isGreen;
+      if (trapGuard && topTrap) { sigEl.textContent = "TRAP DETECTED!"; rsnEl.textContent = "Top Absorption — BUY தவிர்த்தது"; return; }
+      if (c.stackedBuy && c.delta > 0 && isGreen) { openPos("BUY", c.close, idx, "3+ Buy Imbalance"); sigEl.textContent = "AUTO BUY"; rsnEl.textContent = `Stacked Buy Imb + Delta +${c.delta}`; }
+      else if (c.stackedSell && c.delta < 0 && !isGreen) { openPos("SELL", c.close, idx, "3+ Sell Imbalance"); sigEl.textContent = "AUTO SELL"; rsnEl.textContent = `Stacked Sell Imb + Delta ${c.delta}`; }
+      else { sigEl.textContent = "காத்திருக்கிறது"; rsnEl.textContent = `Delta: ${c.delta >= 0 ? "+" : ""}${c.delta} | POC: ${c.poc}`; }
+    }
+
+    function drawFootprint() {
+      const dpr = window.devicePixelRatio || 1, cssW = Math.max(canvas.clientWidth || 700, 680), cssH = 440;
+      canvas.width = Math.round(cssW * dpr); canvas.height = Math.round(cssH * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = "#0b1120"; ctx.fillRect(0, 0, cssW, cssH);
+      const view = candles.slice(Math.max(0, visibleCount - 9), visibleCount);
+      if (!view.length) return;
+      const pad = { top: 16, right: 56, bottom: 56, left: 10 }, plotW = cssW - pad.left - pad.right, plotH = cssH - pad.top - pad.bottom;
+      let minP = Infinity, maxP = -Infinity;
+      view.forEach(c => { minP = Math.min(minP, c.low); maxP = Math.max(maxP, c.high); });
+      minP -= TICK; maxP += TICK;
+      const rowH = Math.min(20, Math.max(12, plotH / Math.max(6, Math.round((maxP - minP) / TICK) + 1)));
+      const colW = plotW / Math.max(view.length, 6), yOf = p => pad.top + ((maxP - p) / TICK) * rowH;
+
+      ctx.font = "10px monospace"; ctx.fillStyle = "#94a3b8"; ctx.strokeStyle = "#1f2937";
+      for (let p = minP; p <= maxP; p += TICK * 2) {
+        const y = yOf(p); if (y > pad.top + plotH) continue;
+        ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(cssW - pad.right, y); ctx.stroke();
+        ctx.fillText(p.toFixed(0), cssW - pad.right + 6, y + 3);
+      }
+
+      zones.forEach(z => {
+        if (z.price < minP || z.price > maxP) return;
+        ctx.fillStyle = z.type === "BUY" ? "rgba(34,197,94,0.12)" : "rgba(239,68,68,0.12)";
+        ctx.fillRect(pad.left, yOf(z.price) - rowH / 2, plotW, rowH);
+      });
+
+      if (position) {
+        [{ val: position.entry, c: "#f1f5f9", l: `ENTRY ${position.entry}` }, { val: position.sl, c: "#ef4444", l: `SL ${position.sl}` }, { val: position.target, c: "#22c55e", l: `TGT ${position.target}` }].forEach(ln => {
+          if (ln.val < minP || ln.val > maxP) return;
+          const y = yOf(ln.val); ctx.save(); ctx.strokeStyle = ln.c; ctx.setLineDash([4, 3]);
+          ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(cssW - pad.right, y); ctx.stroke();
+          ctx.fillStyle = ln.c; ctx.fillText(ln.l, pad.left + 4, y - 3); ctx.restore();
+        });
+      }
+
+      view.forEach((c, colIdx) => {
+        const x0 = pad.left + colIdx * colW + 4, cellW = Math.max(54, colW - 8), isUp = c.close >= c.open;
+        ctx.fillStyle = isUp ? "#22c55e" : "#ef4444";
+        const bTop = yOf(Math.max(c.open, c.close)), bBot = yOf(Math.min(c.open, c.close));
+        ctx.fillRect(x0, bTop, 4, Math.max(4, bBot - bTop));
+        ctx.fillRect(x0 + 1.5, yOf(c.high), 1, yOf(c.low) - yOf(c.high));
+
+        Object.values(c.rows).forEach(r => {
+          const cy = yOf(r.price) - rowH / 2, boxX = x0 + 7, halfW = (cellW - 8) / 2;
+          if (r.sellImb) { ctx.fillStyle = "rgba(239,68,68,0.35)"; ctx.fillRect(boxX, cy + 1, halfW - 1, rowH - 2); }
+          if (r.buyImb) { ctx.fillStyle = "rgba(34,197,94,0.35)"; ctx.fillRect(boxX + halfW + 1, cy + 1, halfW - 1, rowH - 2); }
+          if (r.price === c.poc) { ctx.strokeStyle = "#f59e0b"; ctx.lineWidth = 1.2; ctx.strokeRect(boxX, cy + 1, cellW - 8, rowH - 2); }
+          ctx.font = "10px monospace"; ctx.textAlign = "right"; ctx.fillStyle = r.sellImb ? "#f1f5f9" : "#94a3b8";
+          ctx.fillText(String(r.bid), boxX + halfW - 3, cy + rowH * 0.72);
+          ctx.textAlign = "left"; ctx.fillStyle = r.buyImb ? "#f1f5f9" : "#94a3b8";
+          ctx.fillText(String(r.ask), boxX + halfW + 4, cy + rowH * 0.72);
+        });
+
+        const footY = cssH - 40; ctx.textAlign = "center"; ctx.font = "bold 10px monospace";
+        ctx.fillStyle = c.delta >= 0 ? "#22c55e" : "#ef4444"; ctx.fillText(`${c.delta >= 0 ? "+" : ""}${c.delta}`, x0 + cellW / 2, footY);
+        ctx.font = "10px monospace"; ctx.fillStyle = "#94a3b8"; ctx.fillText(`#${c.idx + 1}`, x0 + cellW / 2, footY + 14);
+        ctx.textAlign = "left";
+      });
+    }
+
+    function renderAll() {
+      drawFootprint();
+      const last = candles[visibleCount - 1], net = capital - START_CAP, netPct = ((net / START_CAP) * 100).toFixed(2);
+      document.getElementById("kpiBalance").textContent = `₹${capital.toLocaleString("en-IN")}`;
+      const pnlEl = document.getElementById("kpiPnl");
+      pnlEl.textContent = `Net: ${net >= 0 ? "+" : ""}₹${net} (${net >= 0 ? "+" : ""}${netPct}%)`;
+      pnlEl.style.color = net > 0 ? "#22c55e" : net < 0 ? "#ef4444" : "";
+      if (last) {
+        const dEl = document.getElementById("kpiDelta"); dEl.textContent = `Delta: ${last.delta >= 0 ? "+" : ""}${last.delta}`;
+        dEl.style.color = last.delta >= 0 ? "#22c55e" : "#ef4444";
+        document.getElementById("kpiCvd").textContent = `CVD: ${last.cvd >= 0 ? "+" : ""}${last.cvd} | POC: ${last.poc}`;
+      }
+      document.getElementById("kpiPos").textContent = position ? `${position.side} @ ${position.entry}` : "FLAT";
+      const wins = trades.filter(t => t.pnl > 0).length;
+      document.getElementById("kpiWr").textContent = `Win Rate: ${trades.length ? Math.round((wins / trades.length) * 100) : 0}% (${wins}/${trades.length})`;
+      document.getElementById("guardrailBadge").textContent = locked ? "GUARDRAIL: LOCKED (MAX LOSS)" : "GUARDRAIL: ACTIVE";
+      document.getElementById("logCount").textContent = `${trades.length} trades`;
+      document.getElementById("tradeTableBody").innerHTML = trades.length ? trades.map(t => `
+        <tr><td class="py-1.5 pr-3 font-mono">${t.id}</td><td class="py-1.5 pr-3 font-mono">${t.bar}</td>
+        <td class="py-1.5 pr-3 font-medium" style="color:${t.side === "BUY" ? "#22c55e" : "#ef4444"}">${t.side}</td>
+        <td class="py-1.5 pr-3 font-mono">${t.entry}</td><td class="py-1.5 pr-3 font-mono">${t.exit}</td>
+        <td class="py-1.5 pr-3 text-[var(--muted-foreground)]">${t.reason}</td>
+        <td class="py-1.5 text-right font-mono font-medium" style="color:${t.pnl >= 0 ? "#22c55e" : "#ef4444"}">${t.pnl >= 0 ? "+" : ""}₹${t.pnl}</td></tr>
+      `).join("") : `<tr><td colspan="7" class="py-4 text-center text-[var(--muted-foreground)]">இன்னும் trades இல்லை. "▶ Run Flow" அழுத்திப் பாருங்கள்.</td></tr>`;
+    }
+
+    function stepFlow() { if (visibleCount >= candles.length) { stopFlow(); return; } const idx = visibleCount++; evaluateCandle(idx); renderAll(); }
+    function startFlow() { if (timer || locked) return; if (visibleCount >= candles.length) resetFlow(); timer = setInterval(stepFlow, parseInt(document.getElementById("speedSelect").value, 10) || 550); document.getElementById("btnPlay").textContent = "❚❚ Pause"; }
+    function stopFlow() { if (timer) { clearInterval(timer); timer = null; } document.getElementById("btnPlay").textContent = "▶ Run Flow"; }
+    function resetFlow() {
+      stopFlow(); candles = generateScenario(document.getElementById("scenarioSelect").value); visibleCount = 6; capital = START_CAP; position = null; trades = []; zones = []; locked = false;
+      for (let i = 0; i < visibleCount; i++) analyzeCandle(candles[i]);
+      document.getElementById("kpiSignal").textContent = "தயார்"; document.getElementById("kpiReason").textContent = "Run Flow அழுத்தவும்"; renderAll();
+    }
+
+    document.getElementById("btnPlay").onclick = () => timer ? stopFlow() : startFlow();
+    document.getElementById("btnStep").onclick = () => { stopFlow(); stepFlow(); };
+    document.getElementById("btnReset").onclick = resetFlow;
+    document.getElementById("scenarioSelect").onchange = resetFlow;
+    document.getElementById("speedSelect").onchange = () => { if (timer) { stopFlow(); startFlow(); } };
+    ["inpRatio", "inpMinVol"].forEach(id => { document.getElementById(id).onchange = () => { candles.forEach(analyzeCandle); renderAll(); }; });
+    document.getElementById("btnManualBuy").onclick = () => { const c = candles[visibleCount - 1]; if (c) { openPos("BUY", c.close, visibleCount - 1, "Manual"); renderAll(); } };
+    document.getElementById("btnManualSell").onclick = () => { const c = candles[visibleCount - 1]; if (c) { openPos("SELL", c.close, visibleCount - 1, "Manual"); renderAll(); } };
+    document.getElementById("btnManualClose").onclick = () => { const c = candles[visibleCount - 1]; if (c && position) { closePos(c.close, visibleCount - 1, "Manual Close"); renderAll(); } };
+    window.addEventListener("resize", renderAll);
+    resetFlow();
+  </script>
+</body>
+</html>

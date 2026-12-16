@@ -1,0 +1,1124 @@
+<!DOCTYPE html>
+<html lang="ta">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>Kotak Safe Auto Paper-Trade Agent Dashboard</title>
+  <style>
+    :root {
+      --bg: #080d18; --card: #11192c; --card2: #0d1526; --border: #1d2c4a;
+      --text: #eaf0fa; --muted: #8ca0c2; --green: #22c55e; --red: #ef4444;
+      --amber: #f59e0b; --blue: #3b82f6; --cyan: #38bdf8; --purple: #a855f7;
+    }
+    * { box-sizing: border-box; font-family: "Segoe UI", system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); font-size: 13px; }
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 10px; padding: 12px 16px; background: #0c1426; border-bottom: 1px solid var(--border);
+      position: sticky; top: 0; z-index: 20;
+    }
+    .brand { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-weight: 700; font-size: 15px; }
+    .pill {
+      padding: 3px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 700;
+      border: 1px solid var(--border); background: #162238; color: var(--text);
+      display: inline-flex; align-items: center; gap: 4px;
+    }
+    .pill.safe, .pill.pass { border-color: #166534; background: #052e16; color: #4ade80; }
+    .pill.warn { border-color: #92400e; background: #451a03; color: #fbbf24; }
+    .pill.fail { border-color: #991b1b; background: #450a0a; color: #f87171; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+    button {
+      cursor: pointer; border: 1px solid var(--border); background: #19253d; color: var(--text);
+      padding: 5px 9px; border-radius: 7px; font-weight: 600; font-size: 11px; transition: 0.15s;
+    }
+    .controls button { padding: 4px 8px; font-size: 11px; border-radius: 6px; line-height: 1.25; }
+    .feature-strip {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+      margin-bottom: 10px;
+    }
+    .mini-badge {
+      padding: 3px 8px; border-radius: 6px; font-size: 10.5px; font-weight: 600;
+      border: 1px solid #243759; background: #0e1628; color: #cbd5e1;
+      display: inline-flex; align-items: center; gap: 4px; cursor: pointer;
+    }
+    .mini-badge.on { border-color: #166534; background: #072814; color: #4ade80; }
+    .mini-badge.warn { border-color: #92400e; background: #361805; color: #fbbf24; }
+    .details-bar {
+      display: flex; justify-content: center; margin: 10px 0 12px;
+    }
+    button:hover { border-color: var(--blue); }
+    button.active { background: var(--blue); border-color: var(--blue); color: #fff; }
+    button.btn-green { background: #15803d; border-color: #16a34a; color: #fff; }
+    button.btn-red { background: #b91c1c; border-color: #dc2626; color: #fff; }
+    button.btn-amber { background: #b45309; border-color: #d97706; color: #fff; }
+    button.btn-purple { background: #6d28d9; border-color: #7c3aed; color: #fff; }
+    button.sm { padding: 4px 8px; font-size: 11px; border-radius: 6px; }
+    .wrap { padding: 12px 16px 28px; max-width: 1520px; margin: 0 auto; }
+
+    .link-banner {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      background: linear-gradient(90deg, #0f1c36, #14223d); border: 1px solid #263f6e;
+      border-radius: 10px; padding: 10px 14px; margin-bottom: 12px; font-size: 12px;
+    }
+    .url-chip {
+      display: inline-flex; align-items: center; gap: 6px; background: #09101e;
+      border: 1px solid #273c63; padding: 4px 9px; border-radius: 7px; font-family: Consolas, monospace;
+      color: var(--cyan);
+    }
+
+    .agent-hero {
+      background: linear-gradient(135deg, #101b32, #0d1629);
+      border: 1px solid #243b64; border-radius: 12px; padding: 14px; margin-bottom: 12px;
+    }
+    .agent-top {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+      margin-bottom: 10px;
+    }
+    .dot {
+      display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px;
+      background: var(--green); box-shadow: 0 0 8px var(--green);
+    }
+    .dot.paused { background: var(--amber); box-shadow: none; }
+    .funnel-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 8px;
+    }
+    .f-box {
+      background: var(--card2); border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px;
+    }
+    .f-label { color: var(--muted); font-size: 11px; margin-bottom: 3px; }
+    .f-val { font-size: 19px; font-weight: 800; }
+    .f-sub { font-size: 10.5px; color: var(--muted); margin-top: 2px; }
+
+    .stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px; margin-bottom: 12px;
+    }
+    .stat-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+    .stat-label { color: var(--muted); font-size: 11px; margin-bottom: 4px; }
+    .stat-val { font-size: 17px; font-weight: 700; }
+    .goal-bar { width: 100%; height: 6px; background: #1c2944; border-radius: 99px; margin-top: 6px; overflow: hidden; }
+    .goal-fill { height: 100%; background: var(--green); width: 0%; transition: width 0.3s; }
+    .pos { color: var(--green); }
+    .neg { color: var(--red); }
+
+    .grid { display: grid; grid-template-columns: 1.12fr 0.88fr; gap: 12px; }
+    .roadmap-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 4px; }
+    @media (max-width: 980px) {
+      .grid, .roadmap-grid { grid-template-columns: 1fr; }
+      .topbar { padding: 10px 12px; }
+      .wrap { padding: 10px 12px 24px; }
+    }
+    .panel {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px 14px; margin-bottom: 12px;
+    }
+    .panel-title {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 8px; font-weight: 700; font-size: 13px; margin-bottom: 10px; color: #cfe0fb;
+    }
+    canvas { width: 100%; height: 210px; background: #09101d; border: 1px solid #18253e; border-radius: 8px; display: block; }
+    .level-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; font-size: 12px; }
+    .lvl { padding: 4px 8px; border-radius: 6px; background: #0e1628; border: 1px solid var(--border); }
+    .pos-box { background: #0d1629; border: 1px solid #243759; border-radius: 10px; padding: 12px; }
+    .pos-row { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+    .log-list {
+      max-height: 165px; overflow-y: auto; font-family: Consolas, monospace; font-size: 11.5px;
+      background: #09101d; border: 1px solid #18253e; border-radius: 8px; padding: 8px; line-height: 1.5;
+    }
+    .tg-item { border-bottom: 1px solid #18253e; padding: 6px 0; white-space: pre-wrap; }
+    .tg-item:last-child { border-bottom: none; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { padding: 6px 5px; border-bottom: 1px solid #18253e; text-align: right; }
+    th { color: var(--muted); font-weight: 600; font-size: 11px; }
+    td.center, th.center { text-align: center; }
+    tr.atm-row { background: rgba(59, 130, 246, 0.14); }
+    .tag { font-size: 10px; padding: 1px 5px; border-radius: 4px; margin-left: 4px; font-weight: 700; }
+    .tag.sup { background: #064e3b; color: #34d399; }
+    .tag.res { background: #7f1d1d; color: #fca5a5; }
+    .tag.mp { background: #78350f; color: #fcd34d; }
+    .rm-list { list-style: none; padding: 0; margin: 0; }
+    .rm-list li {
+      padding: 8px 10px; background: var(--card2); border: 1px solid #1b2a47;
+      border-radius: 8px; margin-bottom: 7px; line-height: 1.45;
+    }
+    .rm-list li strong { display: block; font-size: 12.5px; margin-bottom: 2px; }
+    .rm-list li span { color: var(--muted); font-size: 11.5px; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <span>🛡️ Kotak Safe Agent Dashboard</span>
+      <span class="pill safe">100% PAPER / READ-ONLY</span>
+      <span id="healthBadge" class="pill warn">Health: Checking...</span>
+      <span id="tgBadge" class="pill warn">Telegram: --</span>
+      <span id="feedBadge" class="pill">--</span>
+      <span id="wsBadge" class="pill warn">WS: --</span>
+    </div>
+    <div class="controls">
+      <button id="btnNifty" onclick="setSymbol('NIFTY')">NIFTY (65)</button>
+      <button id="btnSensex" onclick="setSymbol('SENSEX')">SENSEX (20)</button>
+      <button id="btnStratQuant" onclick="applyAgyQuant()" title="Antigravity Mathematical Regime Engine: VWAP Z-Score + 5m/15m MTF + VIX Compression routing Condor / Iron Fly / Debit Spread under Rs.75k safety lock">⚛️ AGY QUANT</button>
+      <button id="btnStratSafe75k" onclick="applySafe75k()" title="Rs.75,000 Safe Option Selling: 1-Lot Iron Condor / Spread, Max 3 Entries/Day, 3% Daily Risk Lock & Kotak Charges">🛡️ SAFE 75K</button>
+      <button id="btnStratFly" onclick="setStrategy('IRON_FLY')" title="4-Leg ATM Iron Butterfly for Expiry & Low VIX">🦋 IRON FLY</button>
+      <button id="btnStratDebit" onclick="setStrategy('DEBIT_SPREAD')" title="Bull Call / Bear Put Defined-Risk Debit Spread">📐 DEBIT</button>
+      <button id="btnStratCal" onclick="setStrategy('CALENDAR')" title="Near-Week Short + Next-Week Long Calendar Spread">📅 CALENDAR</button>
+      <button id="btnStratStraddle" onclick="setStrategy('EVENT_STRADDLE')" title="ATM CE+PE Long Straddle for Volatility Breakouts">💥 STRADDLE</button>
+      <button id="btnStratSmart" onclick="setStrategy('SMART_SPREAD')" title="Asymmetric Low-Risk High-Profit Spread (30% Tight SL vs 70% T2 + VWAP Flip Guard)">⚡ SMART SPREAD</button>
+      <button id="btnStratH" onclick="setStrategy('HYBRID')">HYBRID</button>
+      <button id="btnStratB" onclick="setStrategy('BUYING')">BUYING</button>
+      <button id="btnStratS" onclick="setStrategy('SPREAD')">SPREAD</button>
+      <button id="btnDemo" onclick="toggleDemo()">Feed: LIVE</button>
+      <button id="btnAuto" onclick="toggleAuto()">🤖 Agent: OFF</button>
+      <button onclick="recheckHealth()">🩺 Health</button>
+      <button class="btn-amber" onclick="resetWallet()">↺ Reset ₹75k</button>
+      <button id="btnToggleDetailsTop" onclick="toggleDetailsDrawer()">👁️ Details</button>
+    </div>
+  </div>
+
+  <div class="wrap">
+    <!-- Uniform Small Feature Status Icons (Daily Check & Quick Toggles) -->
+    <div class="feature-strip">
+      <span id="icTrail" class="mini-badge on" title="Trailing Profit Lock: Peak +₹900 -> locks rising profit floor">🔒 Trail Lock: ON</span>
+      <span id="icCompound" class="mini-badge on" onclick="toggleCompounding()" title="Click to toggle Auto-Compounding or view daily tier">📈 Compound: ON (1 Lot)</span>
+      <span id="icGap" class="mini-badge on" title="Big Gap (>=0.8%) & Expiry Morning Shield (09:15-09:30)">🛡️ Gap Shield: CLEAR</span>
+      <span id="icEod" class="mini-badge" onclick="sendSummaryTelegram()" title="Click to send Daily Strategy Leaderboard Summary to Telegram">📊 EOD 15:20: Ready</span>
+      <span id="icStore" class="mini-badge" title="Cloud Persistence Storage">💾 Store: Local</span>
+      <span id="icSlip" class="mini-badge on" title="100-to-100 Live Execution Match: Bid/Ask Slippage + Kotak Charges on ALL Trades">⚖️ Live Match: ON</span>
+      <span id="icRec" class="mini-badge on" onclick="replayRecordedChain()" title="1-Minute Live Option Chain Recorder — Click to replay captured live strikes">⏺️ Rec 1m: 0</span>
+    </div>
+
+    <!-- Live Market Ticker: NIFTY 50, SENSEX & INDIA VIX (Front Visible) -->
+    <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:8px; margin-bottom:12px;">
+      <div class="stat-card" style="cursor:pointer; border-color:#26406b;" onclick="setSymbol('NIFTY')">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span class="stat-label">🇮🇳 NIFTY 50 LIVE</span>
+          <span id="tkNiftyChg" class="pill">--</span>
+        </div>
+        <div class="stat-val" id="tkNiftyVal" style="font-size:20px;">--</div>
+        <div class="f-sub" id="tkNiftyChain">Option Chain: --</div>
+      </div>
+      <div class="stat-card" style="cursor:pointer; border-color:#26406b;" onclick="setSymbol('SENSEX')">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span class="stat-label">🏛️ BSE SENSEX LIVE</span>
+          <span id="tkSensexChg" class="pill">--</span>
+        </div>
+        <div class="stat-val" id="tkSensexVal" style="font-size:20px;">--</div>
+        <div class="f-sub" id="tkSensexChain">Option Chain: --</div>
+      </div>
+      <div class="stat-card" style="border-color:#26406b;">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span class="stat-label">🌡️ INDIA VIX LIVE</span>
+          <span id="tkVixChg" class="pill">--</span>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:baseline; margin-top:2px;">
+          <div class="stat-val" id="tkVixVal" style="font-size:20px;">--</div>
+          <span id="tkVixMood" style="font-size:11px; color:var(--cyan); font-weight:700;">--</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Agent Plug & Execution Funnel Monitor -->
+    <div class="agent-hero">
+      <div class="agent-top">
+        <div>
+          <span id="agentDot" class="dot paused"></span>
+          <strong style="font-size:14px;">🤖 Auto Paper-Trade Agent Activity:</strong>
+          <span id="agentPhase" style="color:var(--cyan); margin-left:6px; font-weight:600;">Initializing...</span>
+        </div>
+        <div style="color:var(--muted); font-size:11.5px;">
+          Last Scan: <strong id="agScanTime">--</strong> &nbsp;|&nbsp; Uptime: <strong id="agUptime">0m</strong>
+        </div>
+      </div>
+      <div class="funnel-grid">
+        <div class="f-box">
+          <div class="f-label">Scans Run (செக் எண்ணிக்கை)</div>
+          <div class="f-val" id="mScans">0</div>
+          <div class="f-sub">Live / Demo Feed Loops</div>
+        </div>
+        <div class="f-box">
+          <div class="f-label">Signals Found (செட்டப்)</div>
+          <div class="f-val" style="color:var(--cyan)" id="mSignals">0</div>
+          <div class="f-sub">OI + Trend / Spread Match</div>
+        </div>
+        <div class="f-box">
+          <div class="f-label">Entries Executed (ஆர்டர்)</div>
+          <div class="f-val pos" id="mEntries">0</div>
+          <div class="f-sub" id="mEntriesSub">Auto: 0 | Manual: 0</div>
+        </div>
+        <div class="f-box">
+          <div class="f-label">Skipped / Guarded (தவிர்ப்பு)</div>
+          <div class="f-val" style="color:var(--amber)" id="mSkipped">0</div>
+          <div class="f-sub" id="mSkipReason">--</div>
+        </div>
+        <div class="f-box">
+          <div class="f-label">🎯 Target 1 / 🏆 Target 2</div>
+          <div class="f-val pos" id="mTargets">0 / 0</div>
+          <div class="f-sub">Profit Milestones Hit</div>
+        </div>
+        <div class="f-box">
+          <div class="f-label">🛑 SL Exits (ஸ்டாப்-லாஸ்)</div>
+          <div class="f-val neg" id="mSls">0</div>
+          <div class="f-sub">Protected Capital Exits</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Wallet Stats & Daily Auto-Compounding Progress (Front Visible) -->
+    <div class="stats">
+      <div class="stat-card">
+        <div class="stat-label">Option Capital / Equity</div>
+        <div class="stat-val" id="stEquity">₹75,000.00</div>
+        <div class="f-sub">Free Cash: <span id="stCash">₹75,000.00</span></div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label" id="lblGoalTitle">Today P&amp;L vs Goal</div>
+        <div class="stat-val" id="stDailyGoal">₹0 / ₹3,750</div>
+        <div class="goal-bar"><div id="goalFill" class="goal-fill"></div></div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">📈 Daily Auto-Compounding</div>
+        <div class="stat-val" id="stCompoundVal">1 Lot (₹75k Tier)</div>
+        <div class="f-sub" id="stCompoundSub">Next 2 Lots @ ₹1,50,000 (0%)</div>
+      </div>
+      <div class="stat-card"><div class="stat-label">Live Open MTM</div><div class="stat-val" id="stUnrealized">₹0.00</div></div>
+      <div class="stat-card"><div class="stat-label">Win Rate / Kotak Costs</div><div class="stat-val" id="stWin">0% (0/3)</div><div class="f-sub" id="stCharges">Charges: ₹0.00</div></div>
+    </div>
+
+    <!-- Front Cockpit: Active Auto Trade & Executed Auto Trades -->
+    <div class="grid" style="margin-bottom:8px;">
+      <div class="panel">
+        <div class="panel-title">
+          <span>⚡ Live Auto Trade Position</span>
+          <span id="lastDecisionTop" style="font-size:11px; color:var(--muted)">--</span>
+        </div>
+        <div id="posContainer" class="pos-box">No open paper trade. Turn on <strong>🤖 Agent: ON</strong> to scan automatically.</div>
+      </div>
+      <div class="panel">
+        <div class="panel-title"><span>📒 Executed Agent Trades (Latest)</span></div>
+        <div style="max-height:175px; overflow-y:auto;">
+          <table>
+            <thead>
+              <tr><th style="text-align:left">Contract</th><th>Entry</th><th>Exit</th><th>P&amp;L</th><th>Reason</th></tr>
+            </thead>
+            <tbody id="tradesBody">
+              <tr><td colspan="5" class="center" style="color:var(--muted)">No closed trades yet</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Single Option Button to Show / Hide All Reading & Advanced Panels -->
+    <div class="details-bar">
+      <button id="btnToggleDetails" class="btn-purple" onclick="toggleDetailsDrawer()">👁️ View Reading &amp; Advanced Panels (Option Chain, Levels, Chart, Backtest, Kotak TOTP &amp; Logs)</button>
+    </div>
+
+    <!-- Hidden By Default: Reading & Secondary Tools Drawer -->
+    <div id="detailsDrawer" style="display:none;">
+      <div class="link-banner">
+        <div>
+          <strong>🌐 Web Access (PC &amp; Phone):</strong>
+          <span style="color:var(--muted)">போனில் (Same Wi-Fi) பார்க்க Phone Link-ஐ ஓபன் பண்ணுங்க; வெளியிடத்தில் 4G/5G-ல் பார்க்க Telegram <b>@nifty_sk_bot</b>-க்கு <code>/status</code>, <code>/compound</code>, <code>/summary</code> அனுப்புங்க!</span>
+        </div>
+        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+          <span class="url-chip">PC: <span id="pcUrl">http://127.0.0.1:8787</span></span>
+          <span class="url-chip">📱 Phone (Wi-Fi): <span id="mobUrl">--</span></span>
+          <button class="sm" onclick="copyMobileUrl()">📋 Copy Phone Link</button>
+        </div>
+      </div>
+
+    <div class="grid">
+      <div>
+        <div class="panel">
+          <div class="panel-title">
+            <span id="chartHeader">Spot Trend &amp; OI Levels</span>
+            <span id="spotDisplay" style="font-size:13.5px;">Spot: --</span>
+          </div>
+          <canvas id="spotChart" width="760" height="210"></canvas>
+          <div class="level-strip">
+            <span class="lvl">OI Support: <strong id="lvlSup" class="pos">--</strong></span>
+            <span class="lvl">Session VWAP: <strong id="lvlVwap" style="color:#e879f9">--</strong></span>
+            <span class="lvl">Max Pain: <strong id="lvlMp" style="color:var(--amber)">--</strong></span>
+            <span class="lvl">OI Resistance: <strong id="lvlRes" class="neg">--</strong></span>
+            <span class="lvl">PCR: <strong id="lvlPcr">--</strong></span>
+            <span class="lvl">Expiry: <strong id="lvlExp">--</strong></span>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title">
+            <span>🧪 1-Click Manual Test Trades</span>
+            <div style="display:flex; flex-wrap:wrap; gap:5px;">
+              <button class="btn-green sm" onclick="manualBuy('CE')">+ ATM CE</button>
+              <button class="btn-red sm" onclick="manualBuy('PE')">+ ATM PE</button>
+              <button class="btn-purple sm" onclick="manualBuy('PE', null, 'CREDIT_SPREAD')">+ Bull Put</button>
+              <button class="btn-purple sm" onclick="manualBuy('CE', null, 'CREDIT_SPREAD')">+ Bear Call</button>
+              <button class="btn-amber sm" onclick="manualBuy('IC', null, 'IRON_FLY')">+ Iron Fly</button>
+              <button class="btn-green sm" onclick="manualBuy('CE', null, 'DEBIT_SPREAD')">+ Bull Debit</button>
+              <button class="btn-red sm" onclick="manualBuy('PE', null, 'DEBIT_SPREAD')">+ Bear Debit</button>
+              <button class="sm" onclick="manualBuy('PE', null, 'CALENDAR')">+ Calendar</button>
+              <button class="btn-amber sm" onclick="manualBuy('ALL', null, 'LONG_STRADDLE')">+ Straddle</button>
+            </div>
+          </div>
+          <div style="font-size:11.5px; color:var(--muted);">Quick paper-order testing tools (current active trade shows at top).</div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title">
+            <span>🧠 Live Agent Reasoning Log</span>
+          </div>
+          <div id="logBox" class="log-list">Waiting for agent ticks...</div>
+        </div>
+      </div>
+
+      <div>
+        <div class="panel">
+          <div class="panel-title">
+            <span>📊 Live Option Chain</span>
+            <span id="chainUpdated" style="font-size:11px; color:var(--muted)">--</span>
+          </div>
+          <div style="max-height:310px; overflow-y:auto;">
+            <table>
+              <thead>
+                <tr><th>Buy</th><th>Call OI</th><th>CE LTP</th><th class="center">Strike</th><th>PE LTP</th><th>Put OI</th><th>Buy</th></tr>
+              </thead>
+              <tbody id="chainBody">
+                <tr><td colspan="7" class="center" style="color:var(--muted)">Loading option chain...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title">
+            <span>📲 Telegram Alerts &amp; Bot Log (@nifty_sk_bot)</span>
+            <button class="sm" onclick="testTelegram()">📲 Test Alert</button>
+          </div>
+          <div id="tgBox" class="log-list" style="max-height:140px;">No alerts yet.</div>
+        </div>
+      </div>
+    </div>
+
+      <div class="panel">
+        <div class="panel-title">
+          <span>🏛️ 4 Pro Institutional Secrets (Live Trap &amp; Regime Shield)</span>
+          <span class="pill safe">AUTO GUARD ON</span>
+        </div>
+        <div class="kv">
+          <div class="kv-box">
+            <div class="k">1. OI Trap / Short-Covering</div>
+            <div id="instOi" class="v" style="font-size:11.5px;">--</div>
+          </div>
+          <div class="kv-box">
+            <div class="k">2. Time Window Filter</div>
+            <div id="instTime" class="v" style="font-size:11.5px;">--</div>
+          </div>
+          <div class="kv-box">
+            <div class="k">3. BankNifty + Rel Lead</div>
+            <div id="instCross" class="v" style="font-size:11.5px;">--</div>
+          </div>
+          <div class="kv-box">
+            <div class="k">4. ATM IV% Edge Filter</div>
+            <div id="instIv" class="v" style="font-size:11.5px;">--</div>
+          </div>
+        </div>
+      </div>
+
+    <!-- Upgrade Hub: MTF Filter, Scorecard & 30-Day Backtester -->
+    <div class="roadmap-grid">
+      <div class="panel">
+        <div class="panel-title">
+          <span>🧭 MTF (5m + 15m) Filter &amp; 📊 Accuracy Scorecard</span>
+          <div class="controls" style="gap:6px;">
+            <span id="mtfBadge" class="pill">--</span>
+            <a href="/api/scorecard/export" download="kotak_safe_scorecard.csv" style="text-decoration:none;"><button class="sm btn-amber" type="button">📥 Export CSV</button></a>
+          </div>
+        </div>
+        <div class="kv">
+          <div class="kv-box">
+            <div class="k">5m Trend / RSI</div>
+            <div id="mtf5m" class="v" style="font-size:12px;">--</div>
+          </div>
+          <div class="kv-box">
+            <div class="k">15m Trend / RSI</div>
+            <div id="mtf15m" class="v" style="font-size:12px;">--</div>
+          </div>
+          <div class="kv-box">
+            <div class="k">Weekly (7d) Net</div>
+            <div id="scWeekly" class="v" style="font-size:12px;">--</div>
+          </div>
+          <div class="kv-box">
+            <div class="k">Monthly (30d) Net</div>
+            <div id="scMonthly" class="v" style="font-size:12px;">--</div>
+          </div>
+        </div>
+        <div id="scStrat" class="log-list" style="margin-top:8px;max-height:74px;font-size:11px;">Waiting for closed paper trades...</div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">
+          <span>🧪 In-Dashboard 30-Day Backtester (<span id="btStratTag">--</span>)</span>
+          <div class="controls" style="gap:6px;">
+            <button id="btnRunBtQuant" class="btn-purple sm" onclick="runBacktest('AGY_QUANT')">⚛️ Backtest AGY_QUANT</button>
+            <button id="btnRunBt" class="btn-green sm" onclick="runBacktest('SAFE_75K')">▶ Backtest SAFE_75K</button>
+          </div>
+        </div>
+        <div class="kv">
+          <div class="kv-box">
+            <div class="k">30D Net Profit (ROI)</div>
+            <div id="btNet" class="v" style="font-size:13px;">Click Run 30D</div>
+          </div>
+          <div class="kv-box">
+            <div class="k">Green Days / Win Rate</div>
+            <div id="btWin" class="v" style="font-size:12px;">--</div>
+          </div>
+          <div class="kv-box">
+            <div class="k">Best Day / Worst Day</div>
+            <div id="btExtremes" class="v" style="font-size:12px;">--</div>
+          </div>
+          <div class="kv-box">
+            <div class="k">Est. Kotak Charges</div>
+            <div id="btCharges" class="v" style="font-size:12px;">--</div>
+          </div>
+        </div>
+        <div id="btDaily" class="log-list" style="margin-top:8px;max-height:74px;font-size:11px;">Run 30-Day Replay to verify SAFE 75K performance with Kotak charges.</div>
+      </div>
+    </div>
+
+    <!-- Full Kotak TOTP (Base32) + Live Tick WebSocket & Margin Panel -->
+    <div class="panel" style="margin-top:12px; border-color:#26406b;">
+      <div class="panel-title">
+        <span>🔐 Full Kotak TOTP (Base32) + ⚡ Live Tick WebSocket &amp; Broker Margin</span>
+        <div class="controls" style="gap:6px;">
+          <button class="sm" onclick="reconnectWs()">🔄 Reconnect WS</button>
+          <button class="btn-amber sm" onclick="queryMargin()">💰 Query Margin</button>
+        </div>
+      </div>
+      <div class="kv">
+        <div class="kv-box">
+          <div class="k">TOTP Auth Status</div>
+          <div id="wsTotpMode" class="v" style="font-size:12px;">--</div>
+        </div>
+        <div class="kv-box">
+          <div class="k">WebSocket Stream / Ticks</div>
+          <div id="wsStateVal" class="v" style="font-size:12px;">--</div>
+        </div>
+        <div class="kv-box">
+          <div class="k">Live Fut / Bid-Ask</div>
+          <div id="wsBidAsk" class="v" style="font-size:12px;">--</div>
+        </div>
+        <div class="kv-box">
+          <div class="k">Broker Margin Query</div>
+          <div id="wsMargin" class="v" style="font-size:12px;">--</div>
+        </div>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; align-items:center;">
+        <input id="inpTotpSecret" type="password" placeholder="Paste Kotak Authenticator Base32 Secret Key (16+ chars A-Z, 2-7)" style="flex:2; min-width:220px; padding:7px 10px; border-radius:7px; border:1px solid #2b3f66; background:#09101d; color:var(--text); font-size:12px;">
+        <input id="inpKotakMpin" type="password" placeholder="MPIN (Optional)" style="width:110px; padding:7px 10px; border-radius:7px; border:1px solid #2b3f66; background:#09101d; color:var(--text); font-size:12px;">
+        <input id="inpKotakUcc" type="text" placeholder="UCC (e.g. Z1CLJ)" style="width:110px; padding:7px 10px; border-radius:7px; border:1px solid #2b3f66; background:#09101d; color:var(--text); font-size:12px;">
+        <input id="inpKotakMobile" type="text" placeholder="Mobile (10-digit)" style="width:130px; padding:7px 10px; border-radius:7px; border:1px solid #2b3f66; background:#09101d; color:var(--text); font-size:12px;">
+        <button class="btn-green sm" onclick="connectKotakTotp()">🔗 Save Base32 &amp; Connect Live WS</button>
+      </div>
+      <div id="wsNote" style="margin-top:6px; font-size:11px; color:var(--muted);">--</div>
+    </div>
+
+    <!-- Added Features vs Next Roadmap Panel -->
+    <div class="roadmap-grid">
+      <div class="panel">
+        <div class="panel-title"><span>✅ நாம இதுவரை Add பண்ணியவை (Live &amp; Active Now)</span></div>
+        <ul class="rm-list">
+          <li><strong>1. Startup Health-Check &amp; Railway 24x7 Cloud</strong><span>PC ஆஃப் ஆனாலும் Cloud-ல் ஓடும் + எங்கிருந்தாலும் 4G/5G HTTPS லிங்க் &amp; Two-Way Telegram (<code>/status</code>, <code>/morning</code>, <code>/safe75k</code>, <code>/scorecard</code>, <code>/backtest</code>).</span></li>
+          <li><strong>2. Live Ticker: NIFTY 50, SENSEX &amp; INDIA VIX</strong><span>ஒரே இடத்தில் லைவ் Spot, புள்ளிகள் மாற்றம் &amp; India VIX Volatility நிலை + Option Chain, Max Pain, PCR.</span></li>
+          <li><strong>3. Morning Prep &amp; Double Top/Bottom (M / W)</strong><span>தினமும் காலை 9:05 IST-க்கு Telegram அலெர்ட்: Minor S1/R1, EOD Max Return Zones &amp; 15m/Daily M/W பாட்டர்ன்.</span></li>
+          <li><strong>4. SAFE 75K (₹75,000) Option Selling Engine</strong><span>1-Lot Hedged Iron Condor / Spread, தினம் Max 3 Entries, -₹2,250 (3%) Risk Lock, ₹3,750 Goal &amp; Kotak Charges Deduction.</span></li>
+          <li><strong>5. Multi-Timeframe (5m + 15m) Trend Filter</strong><span>LIVE-ல் 5m + 15m EMA/RSI Confirmation கொண்டு Strong Opposite Trend-ல் Credit Spread எடுப்பதைத் தடுக்கும்.</span></li>
+          <li><strong>6. In-Dashboard 30-Day Replay Backtester</strong><span>1-கிளிக் மூலம் கடந்த 30 நாள் Real Market + Kotak Charges Win Rate, Drawdown &amp; Net Profit டெஸ்ட் செய்யும்.</span></li>
+          <li><strong>7. Weekly &amp; Monthly Accuracy Scorecard + CSV</strong><span>வார/மாதாந்திர Strategy Win Rate, Charges &amp; Excel/CSV ரிப்போர்ட் ஒரே கிளிக்கில் டவுன்லோட் செய்யலாம்.</span></li>
+          <li><strong>8. AGY_QUANT + Option-A Strategy Suite Live</strong><span>VWAP Z-Score + 5m/15m MTF + VIX Regime Adaptive Engine (<code>AGY_QUANT</code>), <code>IRON_FLY</code>, <code>DEBIT_SPREAD</code>, <code>CALENDAR</code> &amp; <code>EVENT_STRADDLE</code>.</span></li>
+          <li><strong>9. Full Kotak TOTP (Base32) + Live Tick WebSocket</strong><span>Kotak 2FA Base32 Auto-Login, Live Futures/Spot WebSocket &amp; <code>margin_required</code> API தயார் (மேலே உள்ள Box-ல் Base32 Key கொடுத்ததும் Stream ஆகும்).</span></li>
+        </ul>
+      </div>
+      <div class="panel">
+        <div class="panel-title"><span>🚀 அடுத்து நாம சேர்க்க வேண்டியது (Future Roadmap)</span></div>
+        <ul class="rm-list">
+          <li><strong>1. Full Live Base32 Key Pairing (1-Step User Input)</strong><span>தற்போதைய <code>.env</code>-ல் 6-digit OTP உள்ளதால் மேலே Base32 Authenticator Key மட்டும் கொடுத்தால் Live Sub-Second Tick &amp; Exact Broker Margin முழுமையாக இயங்கும்.</span></li>
+          <li><strong>2. Multi-Expiry Auto Rollover &amp; Slippage Audit</strong><span>வாராந்திர Expiry முடிந்ததும் அடுத்த Expiry Calendar/Condor தானாக Shift ஆகும் வசதி.</span></li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- Morning Prep: S/R, EOD Max Reversal Zones & Double Top/Bottom (Bottom inside Details) -->
+    <div class="panel" id="morningPanel" style="border-color:#26406b; background:linear-gradient(135deg,#0f1a30,#0b1324);">
+      <div class="panel-title">
+        <span>☀️ Morning Prep: S/R, EOD Zones &amp; M/W Patterns (Auto-Sent to Telegram 09:05 IST)</span>
+        <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+          <span id="mbBias" class="pill">--</span>
+          <button class="sm" onclick="refreshMorningBrief()">🔄 Refresh Prep</button>
+          <button class="btn-green sm" onclick="sendMorningTelegram()">📲 Send Telegram Alert</button>
+        </div>
+      </div>
+      <div class="funnel-grid" style="margin-bottom:10px;">
+        <div class="f-box" style="border-color:#166534;">
+          <div class="f-label">🟢 Minor Support (Bounce Up Zone)</div>
+          <div class="f-val pos" id="mbSup" style="font-size:17px;">--</div>
+          <div class="f-sub">கீழே வந்தால் தொட்டுட்டு மேல போலாம்</div>
+        </div>
+        <div class="f-box" style="border-color:#991b1b;">
+          <div class="f-label">🔴 Minor Resistance (First Hurdle)</div>
+          <div class="f-val neg" id="mbRes" style="font-size:17px;">--</div>
+          <div class="f-sub">சின்ன ரெசிஸ்டன்ட் / முதல் தடை</div>
+        </div>
+        <div class="f-box" style="border-color:#b91c1c;">
+          <div class="f-label">⛔ EOD Max High (Return Down Zone)</div>
+          <div class="f-val neg" id="mbEodHigh" style="font-size:17px;">--</div>
+          <div class="f-sub">இன்றைய உச்ச எல்லை — தொட்டால் Return!</div>
+        </div>
+        <div class="f-box" style="border-color:#15803d;">
+          <div class="f-label">🛡️ EOD Max Low (Bounce Up Zone)</div>
+          <div class="f-val pos" id="mbEodLow" style="font-size:17px;">--</div>
+          <div class="f-sub">இன்றைய கீழ் எல்லை — தொட்டால் Return!</div>
+        </div>
+      </div>
+      <div style="display:grid; grid-template-columns:repeat(auto-fit,minmax(290px,1fr)); gap:8px;">
+        <div class="f-box">
+          <div class="f-label">📐 Double Top (M) &amp; Double Bottom (W) Scanner</div>
+          <div id="mbPatterns" style="font-size:12px; line-height:1.5; color:#dbeafe;">Loading chart patterns...</div>
+        </div>
+        <div class="f-box">
+          <div class="f-label">🎯 இன்றைய ஈஸி மெத்தட் (Morning Playbook)</div>
+          <div id="mbPlaybook" style="font-size:12px; line-height:1.5; color:#d1fae5;">Preparing morning plan...</div>
+        </div>
+      </div>
+    </div>
+    </div><!-- End Hidden detailsDrawer -->
+  </div>
+
+  <script>
+    let currentState = null;
+    let showDetails = localStorage.getItem("kotak_show_details") === "1";
+
+    function syncDrawerUi() {
+      const dr = document.getElementById("detailsDrawer");
+      const btn = document.getElementById("btnToggleDetails");
+      const btnTop = document.getElementById("btnToggleDetailsTop");
+      if (dr) dr.style.display = showDetails ? "block" : "none";
+      if (btn) btn.textContent = showDetails
+        ? "🙈 Hide Reading & Advanced Panels (Keep Front Clean)"
+        : "👁️ View Reading & Advanced Panels (Option Chain, Levels, Chart, Backtest, Kotak TOTP & Logs)";
+      if (btnTop) btnTop.textContent = showDetails ? "🙈 Hide" : "👁️ Details";
+    }
+    function toggleDetailsDrawer() {
+      showDetails = !showDetails;
+      localStorage.setItem("kotak_show_details", showDetails ? "1" : "0");
+      syncDrawerUi();
+    }
+    async function toggleCompounding() {
+      const cur = !!(currentState && currentState.compounding && currentState.compounding.enabled);
+      await api("/api/compounding", { enabled: !cur });
+      await refreshState();
+    }
+    async function sendSummaryTelegram() {
+      const r = await api("/api/summary/send", {});
+      alert((r.ok ? "✅ " : "ℹ️ ") + (r.message || "Done") + "\n\n" + (r.summary || ""));
+      await refreshState();
+    }
+
+    function fmtInr(v) {
+      const n = Number(v || 0);
+      return (n < 0 ? "-" : "") + "₹" + Math.abs(n).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    }
+    function fmtOi(v) {
+      const n = Number(v || 0);
+      if (n >= 10000000) return (n / 10000000).toFixed(2) + "Cr";
+      if (n >= 100000) return (n / 100000).toFixed(1) + "L";
+      return Math.round(n / 1000) + "K";
+    }
+    function fmtUptime(sec) {
+      const s = Number(sec || 0);
+      const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+      return h > 0 ? `${h}h ${m}m` : `${m}m ${s % 60}s`;
+    }
+    async function api(url, body = null) {
+      const opts = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+      return await (await fetch(url, opts)).json();
+    }
+    async function refreshState() {
+      try { const s = await api("/api/state"); currentState = s; render(s); } catch (e) {}
+    }
+    async function refreshHealth() {
+      try {
+        const h = await api("/api/health");
+        const b = document.getElementById("healthBadge");
+        b.textContent = "Health: " + (h.overall || "UNKNOWN");
+        b.className = "pill " + ((h.overall === "PASS" || h.overall === "FIXED") ? "pass" : (h.overall === "WARN" ? "warn" : "fail"));
+        b.title = (h.checks || []).map(c => `[${c.status}] ${c.name}: ${c.detail}`).join("\n");
+      } catch (e) {}
+    }
+    async function recheckHealth() { await api("/api/health", { recheck: true }); await refreshHealth(); }
+    async function setSymbol(sym) { await api("/api/control", { active_symbol: sym }); await refreshState(); await refreshMorningBrief(); }
+    async function setStrategy(st) { await api("/api/control", { strategy_mode: st }); await refreshState(); }
+    async function applySafe75k() {
+      await api("/api/capital", { capital: 75000, reset_trades: false });
+      await refreshState();
+    }
+    async function applyAgyQuant() {
+      await api("/api/quant", { reset_trades: false, max_entries: 25, daily_goal: 5000 });
+      await refreshState();
+    }
+    async function connectKotakTotp() {
+      const sec = document.getElementById("inpTotpSecret").value.trim();
+      const mpin = document.getElementById("inpKotakMpin").value.trim();
+      const ucc = document.getElementById("inpKotakUcc").value.trim();
+      const mob = document.getElementById("inpKotakMobile").value.trim();
+      if (!sec && !ucc && !mob && !mpin) { alert("Please paste your Kotak Base32 Authenticator Secret Key or enter UCC/Mobile."); return; }
+      const r = await api("/api/kotak/connect", { totp_secret: sec || null, mpin: mpin || null, ucc: ucc || null, mobile_number: mob || null });
+      document.getElementById("inpTotpSecret").value = "";
+      document.getElementById("inpKotakMpin").value = "";
+      document.getElementById("inpKotakUcc").value = "";
+      document.getElementById("inpKotakMobile").value = "";
+      alert((r.ok ? "✅ " : "⚠️ ") + r.message);
+      await refreshState();
+    }
+    async function reconnectWs() {
+      const r = await api("/api/kotak/reconnect", {});
+      alert((r.ok ? "✅ " : "ℹ️ ") + r.message);
+      await refreshState();
+    }
+    async function queryMargin() {
+      const r = await api("/api/kotak/margin");
+      const m = r.margin || {};
+      alert(`💰 Margin (${m.source || "ESTIMATE"}): ₹${Number(m.margin || 0).toLocaleString("en-IN")}\n${m.detail || ""}`);
+      await refreshState();
+    }
+    async function toggleDemo() { if (currentState) { await api("/api/control", { demo_mode: !currentState.demo_mode }); await refreshState(); } }
+    async function toggleAuto() { if (currentState) { await api("/api/control", { auto_trade_enabled: !currentState.auto_trade_enabled }); await refreshState(); } }
+    async function manualBuy(optType, strike = null, kind = "BUY_OPTION") {
+      const res = await api("/api/order", { opt_type: optType, strike, kind });
+      if (!res.ok) alert(res.message || "Order blocked");
+      await refreshState();
+    }
+    async function manualExit() { await api("/api/exit", {}); await refreshState(); }
+    async function resetWallet() {
+      if (!confirm("Reset virtual wallet to ₹75,000 (SAFE 75K)?")) return;
+      await api("/api/reset", { capital: 75000 }); await refreshState();
+    }
+    async function testTelegram() {
+      const r = await api("/api/telegram/test", {});
+      alert((r.ok ? "✅ " : "ℹ️ ") + r.message);
+      await refreshState();
+    }
+    async function refreshMorningBrief() {
+      try {
+        const r = await api("/api/morning-briefing");
+        if (r && r.briefing) renderMorning(r.briefing);
+      } catch (e) {}
+    }
+    async function sendMorningTelegram() {
+      const sym = currentState ? currentState.active_symbol : "NIFTY";
+      const r = await api("/api/morning-briefing/send", { symbol: sym });
+      alert((r.ok ? "✅ " : "ℹ️ ") + r.message);
+      await refreshState();
+    }
+    function renderMorning(b) {
+      if (!b || !b.levels) return;
+      const lv = b.levels;
+      document.getElementById("mbBias").textContent = `${b.symbol} | ${b.bias}`;
+      document.getElementById("mbSup").textContent = `${lv.minor_support_low} – ${lv.minor_support}`;
+      document.getElementById("mbRes").textContent = `${lv.minor_resistance} – ${lv.minor_resistance_high}`;
+      document.getElementById("mbEodHigh").textContent = `${lv.eod_max_high_low} – ${lv.eod_max_high_top}`;
+      document.getElementById("mbEodLow").textContent = `${lv.eod_max_low_bot} – ${lv.eod_max_low_top}`;
+      const p15 = (b.patterns && b.patterns["15m"]) ? b.patterns["15m"].summary : "--";
+      const p1d = (b.patterns && b.patterns.daily) ? b.patterns.daily.summary : "--";
+      document.getElementById("mbPatterns").innerHTML = `<div><strong>15m:</strong> ${p15}</div><div style="margin-top:4px;"><strong>Daily:</strong> ${p1d}</div>`;
+      document.getElementById("mbPlaybook").innerHTML = (b.easy_method || []).map(x => `<div>• ${x}</div>`).join("");
+    }
+    async function runBacktest(stratOverride) {
+      const btn = document.getElementById(stratOverride === "AGY_QUANT" ? "btnRunBtQuant" : "btnRunBt");
+      const sym = currentState ? currentState.active_symbol : "NIFTY";
+      const origTxt = btn.textContent;
+      btn.disabled = true; btn.textContent = "⏳ Running...";
+      try {
+        const r = await api("/api/backtest", { symbol: sym, strategy: stratOverride || null });
+        if (r && r.backtest) renderBacktest(r.backtest);
+        await refreshState();
+      } catch (e) {
+        alert("Backtest failed: " + e.message);
+      } finally {
+        btn.disabled = false; btn.textContent = origTxt;
+      }
+    }
+    function renderBacktest(bt) {
+      if (!bt || !bt.days_tested) return;
+      document.getElementById("btStratTag").textContent = bt.strategy || "SAFE_75K";
+      const net = Number(bt.net_profit || 0);
+      const netEl = document.getElementById("btNet");
+      netEl.textContent = `${fmtInr(net)} (${Number(bt.roi_pct || 0).toFixed(2)}%)`;
+      netEl.className = "v " + (net >= 0 ? "pos" : "neg");
+      document.getElementById("btWin").textContent = `${bt.green_days}/${bt.days_tested} days | Win ${bt.win_rate}% (${bt.total_trades} tr)`;
+      document.getElementById("btExtremes").textContent = `+₹${Number(bt.best_day || 0).toFixed(0)} / ₹${Number(bt.worst_day || 0).toFixed(0)}`;
+      document.getElementById("btCharges").textContent = fmtInr(bt.total_charges || 0);
+      const recent = (bt.daily || []).slice(-6).reverse();
+      const regs = bt.regimes || {};
+      const regHtml = Object.keys(regs).map(k =>
+        `<span class="pill" style="margin:2px 4px 2px 0;">${k}: ${regs[k].green_days}/${regs[k].days}d (${fmtInr(regs[k].net_pnl)})</span>`
+      ).join("");
+      document.getElementById("btDaily").innerHTML = (regHtml ? `<div style="margin-bottom:4px;">${regHtml}</div>` : "") + (recent.map(d => {
+        const dp = Number(d.pnl ?? d.net_pnl ?? 0);
+        const ent = d.entries ?? d.trades ?? 0;
+        const rg = d.regime ? ` [${d.regime}]` : "";
+        return `<div class="${dp >= 0 ? 'pos' : 'neg'}">${d.date}${rg}: Net ₹${dp.toFixed(0)} (${ent} entries, cost ₹${Number(d.charges || 0).toFixed(0)})</div>`;
+      }).join("") || "No replay rows.");
+    }
+    async function replayRecordedChain() {
+      const r = await api("/api/recorder/replay");
+      alert(`⏺️ Live Recorded Chain Replay\nFrames: ${r.frames || 0} | Trades: ${r.trades || 0}\nNet P&L: ${fmtInr(r.net_pnl || 0)}\n${r.detail || ""}`);
+    }
+    function copyMobileUrl() {
+      const txt = document.getElementById("mobUrl").textContent;
+      if (navigator.clipboard && txt && txt !== "--") {
+        navigator.clipboard.writeText(txt);
+        alert("Phone Link Copied:\n" + txt);
+      }
+    }
+
+    function render(s) {
+      if (s.urls) {
+        document.getElementById("pcUrl").textContent = s.urls.pc || "http://127.0.0.1:8787";
+        document.getElementById("mobUrl").textContent = s.urls.mobile || "--";
+      }
+
+      document.getElementById("btnNifty").className = s.active_symbol === "NIFTY" ? "active" : "";
+      document.getElementById("btnSensex").className = s.active_symbol === "SENSEX" ? "active" : "";
+      if (s.lot_sizes) {
+        document.getElementById("btnNifty").textContent = `NIFTY (${s.lot_sizes.NIFTY})`;
+        document.getElementById("btnSensex").textContent = `SENSEX (${s.lot_sizes.SENSEX})`;
+      }
+      document.getElementById("btnStratQuant").className = s.strategy_mode === "AGY_QUANT" ? "active" : "";
+      document.getElementById("btnStratSafe75k").className = s.strategy_mode === "SAFE_75K" ? "active" : "";
+      document.getElementById("btnStratFly").className = s.strategy_mode === "IRON_FLY" ? "active" : "";
+      document.getElementById("btnStratDebit").className = s.strategy_mode === "DEBIT_SPREAD" ? "active" : "";
+      document.getElementById("btnStratCal").className = s.strategy_mode === "CALENDAR" ? "active" : "";
+      document.getElementById("btnStratStraddle").className = s.strategy_mode === "EVENT_STRADDLE" ? "active" : "";
+      document.getElementById("btnStratSmart").className = s.strategy_mode === "SMART_SPREAD" ? "active" : "";
+      document.getElementById("btnStratH").className = s.strategy_mode === "HYBRID" ? "active" : "";
+      document.getElementById("btnStratB").className = s.strategy_mode === "BUYING" ? "active" : "";
+      document.getElementById("btnStratS").className = s.strategy_mode === "SPREAD" ? "active" : "";
+
+      const btnDemo = document.getElementById("btnDemo");
+      btnDemo.textContent = s.demo_mode ? "Feed: DEMO SIM" : "Feed: LIVE KOTAK";
+      btnDemo.className = s.demo_mode ? "btn-amber" : "";
+
+      const btnAuto = document.getElementById("btnAuto");
+      btnAuto.textContent = s.auto_trade_enabled ? "🤖 Agent: ON" : "🤖 Agent: OFF";
+      btnAuto.className = s.auto_trade_enabled ? "btn-green" : "";
+
+      document.getElementById("feedBadge").textContent = s.feed_status || "--";
+      const ws = s.kotak_ws || {};
+      const wsB = document.getElementById("wsBadge");
+      const wsState = ws.ws_state || "--";
+      wsB.textContent = "WS: " + wsState;
+      wsB.className = "pill " + (wsState === "CONNECTED" ? "pass" : (wsState === "DEMO_SIM" ? "safe" : "warn"));
+      document.getElementById("wsTotpMode").textContent = ws.totp_mode || "--";
+      document.getElementById("wsStateVal").textContent = `${wsState} (${ws.ticks_received || 0} ticks)`;
+      const wt = (ws.live_ticks || {})[s.active_symbol] || {};
+      document.getElementById("wsBidAsk").textContent = `Fut ${wt.fut_ltp || 0} | ${wt.best_bid || 0}/${wt.best_ask || 0}`;
+      const wm = ws.last_margin || {};
+      document.getElementById("wsMargin").textContent = `${fmtInr(wm.margin || 0)} (${wm.source || "--"})`;
+      document.getElementById("wsNote").textContent = ws.has_base32
+        ? `2FA Ready | Authenticated: ${ws.authenticated ? "YES" : "NO"} | Note: ${ws.last_error || "Ready"}`
+        : `Info: Current .env holds 6-digit OTP (${ws.totp_mode}). Paste Authenticator Base32 Secret Key above for Live WS & Broker Margin.`;
+      const tg = s.telegram || {};
+      const tgB = document.getElementById("tgBadge");
+      tgB.textContent = tg.configured ? "Telegram: Linked" : "Telegram: Link Needed";
+      tgB.className = "pill " + (tg.configured ? "pass" : "warn");
+
+      // Agent Funnel Telemetry
+      const ag = s.agent || {};
+      document.getElementById("agentDot").className = ag.running ? "dot" : "dot paused";
+      document.getElementById("agentPhase").textContent = ag.phase || "--";
+      document.getElementById("agScanTime").textContent = ag.last_scan_at || "--";
+      document.getElementById("agUptime").textContent = fmtUptime(ag.uptime_sec);
+      document.getElementById("mScans").textContent = ag.scans_total || 0;
+      document.getElementById("mSignals").textContent = ag.signals_detected || 0;
+      document.getElementById("mEntries").textContent = ag.entries_executed || 0;
+      document.getElementById("mEntriesSub").textContent = `Auto: ${ag.auto_entries || 0} | Manual: ${ag.manual_entries || 0}`;
+      document.getElementById("mSkipped").textContent = ag.skipped_signals || 0;
+      document.getElementById("mSkipReason").textContent = ag.last_skip_reason || "No skips";
+      document.getElementById("mTargets").textContent = `${ag.t1_hits || 0} / ${ag.t2_hits || 0}`;
+      document.getElementById("mSls").textContent = ag.sl_hits || 0;
+
+      const w = s.wallet || {};
+      document.getElementById("stCash").textContent = fmtInr(w.cash);
+      document.getElementById("stEquity").textContent = fmtInr(w.equity);
+
+      const dPnl = Number(w.daily_realized_pnl || 0);
+      const goal = Number(w.daily_profit_goal || 6000);
+      const dgEl = document.getElementById("stDailyGoal");
+      document.getElementById("lblGoalTitle").textContent = `Today Net P&L vs ₹${goal.toLocaleString("en-IN")} Goal`;
+      dgEl.textContent = `${fmtInr(dPnl)} / ₹${goal.toLocaleString("en-IN")}`;
+      dgEl.className = "stat-val " + (dPnl > 0 ? "pos" : (dPnl < 0 ? "neg" : ""));
+      document.getElementById("goalFill").style.width = Math.min(100, Math.max(0, (dPnl / goal) * 100)) + "%";
+
+      const unrelEl = document.getElementById("stUnrealized");
+      unrelEl.textContent = fmtInr(w.unrealized_pnl);
+      unrelEl.className = "stat-val " + (w.unrealized_pnl > 0 ? "pos" : (w.unrealized_pnl < 0 ? "neg" : ""));
+      document.getElementById("stWin").textContent = `${w.win_rate || 0}% (${w.trades_today || 0}/${s.config?.max_auto_trades_per_day || 3})`;
+      document.getElementById("stCharges").textContent = `Gross: ${fmtInr(w.daily_gross_pnl || 0)} | Cost: ${fmtInr(w.daily_charges || 0)}`;
+
+      // Update Uniform Small Feature Strip + Auto-Compounding Daily Card
+      const cp = s.compounding || {};
+      const gs = s.gap_shield || {};
+      const ps = s.persistence || {};
+      document.getElementById("stCompoundVal").textContent = `${cp.lot_multiplier || 1} Lot (${cp.enabled ? "AUTO" : "FIXED"})`;
+      document.getElementById("stCompoundSub").textContent = `Next ${Number(cp.lot_multiplier || 1) + 1}L @ ${fmtInr(cp.next_milestone || 150000)} (${cp.milestone_progress_pct || 0}%) | SL -${fmtInr(cp.daily_risk_lock || 2250)}`;
+      const icC = document.getElementById("icCompound");
+      icC.textContent = `📈 Compound: ${cp.enabled ? "ON" : "OFF"} (${cp.lot_multiplier || 1}L)`;
+      icC.className = "mini-badge " + (cp.enabled ? "on" : "");
+      const icG = document.getElementById("icGap");
+      icG.textContent = `🛡️ Gap Shield: ${gs.blocked ? "WAIT 09:30" : (gs.reason || "CLEAR")}`;
+      icG.className = "mini-badge " + (gs.blocked ? "warn" : "on");
+      const opPos = s.open_position;
+      const icT = document.getElementById("icTrail");
+      icT.textContent = opPos && opPos.trailing_lock_active
+        ? `🔒 Trail: +₹${Number(opPos.trailing_floor_inr || 0).toFixed(0)} LOCK`
+        : "🔒 Trail Lock: ON";
+      icT.className = "mini-badge " + (s.config?.trailing_lock_enabled !== false ? "on" : "");
+      const icS = document.getElementById("icStore");
+      icS.textContent = ps.volume_mounted ? "💾 Store: Cloud Vol" : "💾 Store: Local";
+      icS.className = "mini-badge " + (ps.volume_mounted ? "on" : "");
+      const rec = s.recorder || {};
+      document.getElementById("icRec").textContent = `⏺️ Rec 1m: ${rec.frames_today || 0}`;
+      document.getElementById("icSlip").textContent = s.realistic_execution_match !== false ? "⚖️ Live Match: ON" : "⚖️ Live Match: OFF";
+
+      const mt = s.market_ticker || {};
+      function renderTickCard(key, valId, chgId) {
+        const d = mt[key];
+        const vEl = document.getElementById(valId), cEl = document.getElementById(chgId);
+        if (!d || !d.ltp) { vEl.textContent = "--"; cEl.textContent = "--"; cEl.className = "pill"; return; }
+        vEl.textContent = Number(d.ltp).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        const ch = Number(d.chg || 0), pc = Number(d.pct || 0);
+        cEl.textContent = `${ch >= 0 ? "+" : ""}${ch.toFixed(2)} (${pc >= 0 ? "+" : ""}${pc.toFixed(2)}%)`;
+        cEl.className = "pill " + (ch >= 0 ? "pass" : "fail");
+      }
+      renderTickCard("NIFTY", "tkNiftyVal", "tkNiftyChg");
+      renderTickCard("SENSEX", "tkSensexVal", "tkSensexChg");
+      renderTickCard("VIX", "tkVixVal", "tkVixChg");
+      document.getElementById("tkVixMood").textContent = mt.vix_mood || "--";
+      const cs = s.chains_summary || {};
+      function fmtChainSub(k) {
+        const c = cs[k] || {};
+        if (!c.strikes_count) return "Option Chain: Loading...";
+        return `Chain: MP ${c.maxPain || "--"} | PCR ${c.pcr || "--"} | ${c.strikes_count} strikes (${c.expiry || "--"})`;
+      }
+      document.getElementById("tkNiftyChain").textContent = fmtChainSub("NIFTY");
+      document.getElementById("tkSensexChain").textContent = fmtChainSub("SENSEX");
+
+      // MTF Filter & Accuracy Scorecard & Backtest
+      const mtf = s.mtf_trend || {};
+      const qr = s.quant_regime || {};
+      const mtfBadge = document.getElementById("mtfBadge");
+      const al = mtf.alignment || "--";
+      mtfBadge.textContent = `${al} | Z:${Number(qr.z_score || 0).toFixed(2)}`;
+      mtfBadge.className = "pill " + (al === "STRONG_BULL" ? "pass" : (al === "STRONG_BEAR" ? "fail" : "warn"));
+      const tf5 = mtf.tf5m || mtf.tf_5m || {}, tf15 = mtf.tf15m || mtf.tf_15m || {};
+      document.getElementById("mtf5m").textContent = tf5.bias ? `${tf5.bias} (RSI ${tf5.rsi ?? "--"})` : "--";
+      document.getElementById("mtf15m").textContent = tf15.bias ? `${tf15.bias} (RSI ${tf15.rsi ?? "--"})` : "--";
+
+      const sc = s.scorecard || {};
+      const wk = sc.weekly || {}, mo = sc.monthly || {};
+      document.getElementById("scWeekly").textContent = `${fmtInr(wk.net_pnl || 0)} (${wk.win_rate || 0}% / ${wk.trades || 0})`;
+      document.getElementById("scMonthly").textContent = `${fmtInr(mo.net_pnl || 0)} (${mo.win_rate || 0}% / ${mo.trades || 0})`;
+      const byStrat = sc.by_strategy || {};
+      const stratKeys = Object.keys(byStrat);
+      document.getElementById("scStrat").innerHTML = stratKeys.length
+        ? stratKeys.map(k => `<div><strong>${k}:</strong> ${byStrat[k].trades} tr | Win ${byStrat[k].win_rate}% | Net ${fmtInr(byStrat[k].net_pnl)} (Cost ${fmtInr(byStrat[k].charges)})</div>`).join("")
+        : "<div>No closed trades in 30d window yet — CSV export ready anytime.</div>";
+
+      // 4 Institutional Secrets Live Readout
+      const inst = s.institutional_secrets || {};
+      const oiEl = document.getElementById("instOi");
+      oiEl.textContent = inst.oi_verdict || "--";
+      oiEl.className = "v " + ((inst.bull_trap || inst.bear_trap) ? "neg" : "pos");
+      const tmEl = document.getElementById("instTime");
+      tmEl.textContent = inst.time_window || "--";
+      tmEl.style.color = inst.midday_chop ? "#f59e0b" : "#34d399";
+      document.getElementById("instCross").textContent = `${inst.cross_verdict || "--"} (BN ${Number(inst.bn_pct || 0).toFixed(2)}% / REL ${Number(inst.rel_pct || 0).toFixed(2)}%)`;
+      document.getElementById("instIv").textContent = `${inst.atm_iv_pct || 0}% (${inst.iv_verdict || "--"})`;
+
+      const bt = (s.latest_backtest && s.latest_backtest.days_tested) ? s.latest_backtest : null;
+      if (bt) renderBacktest(bt);
+
+      const ch = s.chain;
+      document.getElementById("chartHeader").textContent = `${s.active_symbol} Spot Trend & OI Levels`;
+      if (ch) {
+        document.getElementById("spotDisplay").textContent = `Spot: ${ch.spotLtp} | Fut: ${ch.futureLtp}`;
+        document.getElementById("lvlSup").textContent = ch.maxPutOiStrike;
+        const vwEl = document.getElementById("lvlVwap");
+        vwEl.textContent = s.vwap ? `${s.vwap} (${s.vwap_bias})` : "--";
+        vwEl.style.color = s.vwap_bias === "ABOVE" ? "#4ade80" : (s.vwap_bias === "BELOW" ? "#f87171" : "#e879f9");
+        document.getElementById("lvlMp").textContent = ch.maxPain;
+        document.getElementById("lvlRes").textContent = ch.maxCallOiStrike;
+        document.getElementById("lvlPcr").textContent = ch.pcr;
+        document.getElementById("lvlExp").textContent = ch.expiry || "--";
+        document.getElementById("chainUpdated").textContent = "Updated: " + ch.updatedAt;
+      }
+
+      renderChart(s.spot_history || [], ch);
+      if (s.morning_briefing) renderMorning(s.morning_briefing);
+      renderPosition(s.open_position, Number((s.quant_regime || {}).open_pop_pct || 0));
+      renderChain(ch);
+      renderTrades(s.closed_trades || []);
+      document.getElementById("lastDecisionTop").textContent = s.last_decision || "--";
+      document.getElementById("logBox").innerHTML = (s.signal_logs || []).map(x => `<div>${x}</div>`).join("") || "No logs yet.";
+      document.getElementById("tgBox").innerHTML = (tg.recent_alerts || []).map(a =>
+        `<div class="tg-item"><strong>[${a.time}] ${a.status}</strong>\n${a.text}</div>`
+      ).join("") || "No alerts yet.";
+    }
+
+    function renderPosition(pos, popPct = 0) {
+      const box = document.getElementById("posContainer");
+      if (!pos) {
+        box.innerHTML = 'No open paper trade. Turn on <strong>🤖 Agent: ON</strong> or click a test button inside Details.';
+        return;
+      }
+      const cls = pos.unrealized_pnl >= 0 ? "pos" : "neg";
+      box.innerHTML = `
+        <div class="pos-row">
+          <div>
+            <strong style="font-size:15px;">${pos.contract}</strong>
+            <span class="pill" style="margin-left:6px;">${pos.kind} | ${pos.mode} | Qty ${pos.qty}</span>
+            ${popPct > 0 ? `<span class="pill pass" style="margin-left:4px;">🎯 Win Prob: ${popPct.toFixed(1)}%</span>` : ''}
+            ${pos.adjusted ? '<span class="pill safe" style="margin-left:4px;">🔄 ADJUSTED</span>' : ''}
+            ${pos.t1_hit ? '<span class="pill safe" style="margin-left:4px;">🎯 T1 HIT</span>' : ''}
+            ${pos.trailing_lock_active ? `<span class="pill safe" style="margin-left:4px;">🔒 LOCK +₹${Number(pos.trailing_floor_inr || 0).toFixed(0)}</span>` : ''}
+          </div>
+          <div>
+            <span class="${cls}" style="font-size:17px; font-weight:700;">${fmtInr(pos.unrealized_pnl)} (${pos.pnl_pct >= 0 ? "+" : ""}${pos.pnl_pct}%)</span>
+            <button class="btn-red sm" style="margin-left:10px;" onclick="manualExit()">Exit Now</button>
+          </div>
+        </div>
+        <div style="margin-top:8px; color:var(--muted); font-size:12px;">
+          Entry: <strong>₹${pos.entry_ltp}</strong> | Live: <strong>₹${pos.current_ltp}</strong> |
+          SL: <strong class="neg">₹${pos.sl_ltp}</strong> |
+          T1: <strong class="pos">₹${pos.target1_ltp}</strong> |
+          T2: <strong class="pos">₹${pos.target2_ltp}</strong> |
+          ${pos.reason}
+        </div>`;
+    }
+
+    function renderChain(ch) {
+      const body = document.getElementById("chainBody");
+      if (!ch || !ch.strikes || !ch.strikes.length) {
+        body.innerHTML = '<tr><td colspan="7" class="center" style="color:var(--muted)">No live option chain (switch to DEMO SIM to test anytime)</td></tr>';
+        return;
+      }
+      const spot = Number(ch.spotLtp || 0);
+      let atm = ch.strikes[0].strike, best = Infinity;
+      for (const r of ch.strikes) { const d = Math.abs(r.strike - spot); if (d < best) { best = d; atm = r.strike; } }
+      body.innerHTML = ch.strikes.map(r => {
+        const tags = [];
+        if (r.strike === ch.maxPutOiStrike) tags.push('<span class="tag sup">SUP</span>');
+        if (r.strike === ch.maxPain) tags.push('<span class="tag mp">MP</span>');
+        if (r.strike === ch.maxCallOiStrike) tags.push('<span class="tag res">RES</span>');
+        return `
+          <tr class="${r.strike === atm ? "atm-row" : ""}">
+            <td><button class="btn-green sm" onclick="manualBuy('CE', ${r.strike})">Buy</button></td>
+            <td>${fmtOi(r.callOi)}</td>
+            <td><strong>${Number(r.callLtp || 0).toFixed(2)}</strong></td>
+            <td class="center"><strong>${r.strike}</strong>${tags.join("")}</td>
+            <td><strong>${Number(r.putLtp || 0).toFixed(2)}</strong></td>
+            <td>${fmtOi(r.putOi)}</td>
+            <td><button class="btn-red sm" onclick="manualBuy('PE', ${r.strike})">Buy</button></td>
+          </tr>`;
+      }).join("");
+    }
+
+    function renderTrades(trades) {
+      const body = document.getElementById("tradesBody");
+      if (!trades.length) {
+        body.innerHTML = '<tr><td colspan="5" class="center" style="color:var(--muted)">No closed trades yet</td></tr>';
+        return;
+      }
+      body.innerHTML = trades.map(t => `
+        <tr>
+          <td style="text-align:left"><strong>${t.contract || (t.symbol + " " + t.strike + " " + t.opt_type)}</strong><br><span style="color:var(--muted);font-size:10px">${t.date} ${t.entry_time}</span></td>
+          <td>₹${t.entry_ltp}</td>
+          <td>₹${t.exit_ltp}</td>
+          <td class="${t.pnl >= 0 ? "pos" : "neg"}"><strong>${fmtInr(t.pnl)}</strong></td>
+          <td style="font-size:11px; color:var(--muted)">${t.exit_reason}</td>
+        </tr>`).join("");
+    }
+
+    function renderChart(hist, ch) {
+      const canvas = document.getElementById("spotChart");
+      const ctx = canvas.getContext("2d");
+      const W = canvas.width, H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+      if (!hist.length) {
+        ctx.fillStyle = "#64748b"; ctx.font = "13px Segoe UI";
+        ctx.fillText("Waiting for price ticks (use DEMO SIM when market is closed)...", 24, H / 2);
+        return;
+      }
+      const prices = hist.map(p => p.spot);
+      const vwaps = hist.map(p => p.vwap || p.spot);
+      const levels = [];
+      if (ch) {
+        if (ch.maxPutOiStrike) levels.push({ px: ch.maxPutOiStrike, color: "#22c55e", label: "SUP " + ch.maxPutOiStrike });
+        if (ch.maxPain) levels.push({ px: ch.maxPain, color: "#f59e0b", label: "MP " + ch.maxPain });
+        if (ch.maxCallOiStrike) levels.push({ px: ch.maxCallOiStrike, color: "#ef4444", label: "RES " + ch.maxCallOiStrike });
+      }
+      let minP = Math.min(...prices, ...vwaps), maxP = Math.max(...prices, ...vwaps);
+      for (const lv of levels) {
+        if (Math.abs(lv.px - prices[prices.length - 1]) < (prices[prices.length - 1] * 0.015)) {
+          minP = Math.min(minP, lv.px); maxP = Math.max(maxP, lv.px);
+        }
+      }
+      const pad = Math.max(10, (maxP - minP) * 0.15); minP -= pad; maxP += pad;
+      const yFor = px => H - 20 - ((px - minP) / Math.max(1, maxP - minP)) * (H - 34);
+
+      ctx.font = "11px Consolas";
+      for (const lv of levels) {
+        const y = yFor(lv.px);
+        if (y >= 10 && y <= H - 14) {
+          ctx.save(); ctx.setLineDash([5, 4]); ctx.strokeStyle = lv.color;
+          ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W - 80, y); ctx.stroke();
+          ctx.fillStyle = lv.color; ctx.fillText(lv.label, 8, y - 3); ctx.restore();
+        }
+      }
+      // Draw Session VWAP curve
+      ctx.save();
+      ctx.strokeStyle = "#e879f9"; ctx.lineWidth = 1.6; ctx.setLineDash([4, 3]); ctx.beginPath();
+      vwaps.forEach((v, i) => {
+        const x = 12 + (i / Math.max(1, hist.length - 1)) * (W - 95);
+        const y = yFor(v);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.restore();
+
+      ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 2.2; ctx.beginPath();
+      hist.forEach((p, i) => {
+        const x = 12 + (i / Math.max(1, hist.length - 1)) * (W - 95);
+        const y = yFor(p.spot);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      const lastV = vwaps[vwaps.length - 1], vy = yFor(lastV);
+      ctx.fillStyle = "#e879f9"; ctx.font = "bold 10px Consolas";
+      ctx.fillText("VWAP " + lastV.toFixed(0), Math.max(6, W - 165), Math.max(12, Math.min(H - 6, vy - 4)));
+
+      const last = prices[prices.length - 1], ly = yFor(last);
+      ctx.fillStyle = "#38bdf8"; ctx.fillRect(W - 82, ly - 9, 78, 18);
+      ctx.fillStyle = "#06101f"; ctx.font = "bold 11px Consolas"; ctx.fillText(last.toFixed(1), W - 77, ly + 4);
+    }
+
+    syncDrawerUi();
+    refreshHealth();
+    refreshState();
+    refreshMorningBrief();
+    setInterval(refreshState, 2000);
+  </script>
+</body>
+</html>

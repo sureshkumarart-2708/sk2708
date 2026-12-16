@@ -1,0 +1,8 @@
+.env
+logs/
+data/*.csv
+*.bak
+__pycache__/
+paper_state.json
+paper_trades.csv
+health_status.json
