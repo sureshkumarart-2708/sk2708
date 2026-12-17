@@ -6,6 +6,7 @@ Uses real NIFTY/SENSEX 15-minute candles and deducts exact Kotak Neo charges
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
 
@@ -33,6 +34,183 @@ def _calc_zscore(closes: List[float], vwap: float) -> float:
     return round((closes[-1] - vwap) / std, 2)
 
 
+def run_gamma_blast_backtest(
+    symbol: str = "NIFTY",
+    bars_15m: Optional[List[Dict[str, Any]]] = None,
+    daily_bars: Optional[List[Dict[str, Any]]] = None,
+    budget: float = 5500.0,
+) -> Dict[str, Any]:
+    """Replay World-Best Coiled-Spring Volatility Squeeze + VWAP Gamma Blast across 15m sessions."""
+    sym = "SENSEX" if "SENSEX" in symbol.upper() else "NIFTY"
+    lot_unit = 65 if sym == "NIFTY" else 20
+    if daily_bars is None:
+        daily_bars = fetch_yahoo_ohlc(sym, range_str="6mo", interval="1d")
+    if bars_15m is None:
+        bars_15m = fetch_yahoo_ohlc(sym, range_str="60d", interval="15m")
+
+    daily_map = {b["date"]: b for b in daily_bars}
+    sorted_daily = [b["date"] for b in daily_bars]
+    days: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for b in bars_15m:
+        days[b["date"]].append(b)
+
+    cap = 75000.0
+    trades: List[Dict[str, Any]] = []
+    daily_summary: List[Dict[str, Any]] = []
+
+    for d, bars in sorted(days.items())[-45:]:
+        if len(bars) < 8:
+            continue
+        prev_h, prev_l, prev_c = float(bars[0]["high"]), float(bars[0]["low"]), float(bars[0]["open"])
+        if d in daily_map:
+            idx_d = sorted_daily.index(d)
+            if idx_d > 0:
+                pb = daily_bars[idx_d - 1]
+                prev_h, prev_l, prev_c = float(pb["high"]), float(pb["low"]), float(pb["close"])
+        piv = compute_pivots_and_camarilla(prev_h, prev_l, prev_c)
+        day_atr = max(80.0 if sym == "NIFTY" else 240.0, prev_h - prev_l)
+        vwap_sum = 0.0
+        closes: List[float] = []
+        highs: List[float] = []
+        lows: List[float] = []
+        orh, orl = float(bars[0]["high"]), float(bars[0]["low"])
+        day_pnl = 0.0
+        day_chg = 0.0
+        entries = 0
+        pos = None
+        cooldown = 0
+
+        for i, b in enumerate(bars):
+            h, l, c = float(b["high"]), float(b["low"]), float(b["close"])
+            tp = (h + l + c) / 3.0
+            closes.append(c)
+            highs.append(h)
+            lows.append(l)
+            vwap_sum += tp
+            vwap = vwap_sum / (i + 1)
+
+            if pos is not None:
+                entry_spot = pos["entry_spot"]
+                entry_opt = pos["entry_opt"]
+                qty = pos["qty"]
+                is_ce = pos["opt_type"] == "CE"
+                fav_move = (h - entry_spot) if is_ce else (entry_spot - l)
+                adv_move = (entry_spot - l) if is_ce else (h - entry_spot)
+                close_move = (c - entry_spot) if is_ce else (entry_spot - c)
+                scale_pts = day_atr * 0.35
+
+                def _opt_px(mv: float) -> float:
+                    if mv >= 0:
+                        ratio = mv / max(40.0, scale_pts)
+                        return round(entry_opt + entry_opt * (0.95 * ratio + 1.85 * (ratio ** 1.45)), 2)
+                    loss_r = abs(mv) / max(30.0, scale_pts * 0.45)
+                    return round(max(1.0, entry_opt * math.exp(-1.15 * loss_r)), 2)
+
+                peak_opt = max(pos["peak_opt"], _opt_px(fav_move))
+                trough_opt = _opt_px(-max(0.0, adv_move))
+                cur_opt = _opt_px(close_move)
+                pos["peak_opt"] = peak_opt
+                peak_mult = peak_opt / entry_opt
+                sl_opt = pos["sl_opt"]
+                if peak_mult >= 3.0:
+                    sl_opt = max(sl_opt, entry_opt * (peak_mult * 0.72))
+                elif peak_mult >= 2.0:
+                    sl_opt = max(sl_opt, entry_opt * 1.60)
+                elif peak_mult >= 1.45:
+                    sl_opt = max(sl_opt, entry_opt * 1.08)
+                pos["sl_opt"] = sl_opt
+
+                exit_opt = None
+                reason = ""
+                if trough_opt <= sl_opt:
+                    exit_opt = max(1.0, sl_opt)
+                    reason = f"ROCKET_TRAIL_{peak_mult:.1f}x" if exit_opt > entry_opt else "GAMMA_SL"
+                elif i == len(bars) - 1:
+                    exit_opt = cur_opt
+                    reason = "EOD_CLOSE"
+                elif (i - pos["entry_idx"]) >= 6 and cur_opt < entry_opt * 0.85:
+                    exit_opt = cur_opt
+                    reason = "THETA_TIME_STOP"
+
+                if exit_opt is not None:
+                    chg = calc_real_charges(exit_opt * qty, entry_opt * qty, 2)
+                    net = round((exit_opt - entry_opt) * qty - chg, 2)
+                    day_pnl += net
+                    day_chg += chg
+                    trades.append({"date": d, "pnl": net, "charges": chg, "reason": reason})
+                    pos = None
+                    cooldown = i + 1
+                    continue
+
+            if pos is not None or i < 2 or i <= cooldown or entries >= 5 or day_pnl <= -6000.0:
+                continue
+
+            rng4 = max(highs[-4:-1]) - min(lows[-4:-1]) if i >= 4 else (h - l)
+            squeezed = rng4 <= (day_atr * 0.42)
+            z_sc = _calc_zscore(closes, vwap)
+            bull_brk = c > max(highs[-3:-1] or [orh]) and c > vwap and c > piv["pp"] * 0.998
+            bear_brk = c < min(lows[-3:-1] or [orl]) and c < vwap and c < piv["pp"] * 1.002
+            take = "CE" if (squeezed and bull_brk and z_sc >= 0.75) else ("PE" if (squeezed and bear_brk and z_sc <= -0.75) else None)
+            if take:
+                base_opt = 32.0 if i >= 14 else (55.0 if i >= 8 else 95.0)
+                if sym == "SENSEX":
+                    base_opt *= 1.15
+                lots = max(1, int(budget // (base_opt * lot_unit)))
+                pos = {
+                    "opt_type": take,
+                    "entry_spot": c,
+                    "entry_opt": round(base_opt, 2),
+                    "sl_opt": round(base_opt * 0.68, 2),
+                    "peak_opt": base_opt,
+                    "qty": lots * lot_unit,
+                    "entry_idx": i,
+                }
+                entries += 1
+
+        day_open, day_close = float(bars[0]["open"]), float(bars[-1]["close"])
+        day_hi, day_lo = max(float(x["high"]) for x in bars), min(float(x["low"]) for x in bars)
+        day_rng_pct = ((day_hi - day_lo) / max(1.0, day_open)) * 100.0
+        day_ret_pct = ((day_close - day_open) / max(1.0, day_open)) * 100.0
+        regime = "HIGH_VOLATILITY" if day_rng_pct >= 1.45 else ("BULL_TREND" if day_ret_pct >= 0.45 else ("BEAR_CORRECTION" if day_ret_pct <= -0.45 else "SIDEWAYS_RANGE"))
+        cap += day_pnl
+        daily_summary.append({"date": d, "pnl": round(day_pnl, 2), "charges": round(day_chg, 2), "entries": entries, "regime": regime})
+
+    regimes: Dict[str, Dict[str, Any]] = {}
+    for row in daily_summary:
+        rec = regimes.setdefault(row["regime"], {"days": 0, "green_days": 0, "net_pnl": 0.0})
+        rec["days"] += 1
+        if row["pnl"] > 0:
+            rec["green_days"] += 1
+        rec["net_pnl"] = round(rec["net_pnl"] + row["pnl"], 2)
+    wins = sum(1 for t in trades if t["pnl"] > 0)
+    green_days = sum(1 for x in daily_summary if x["pnl"] > 0)
+    net_profit = round(cap - 75000.0, 2)
+    pnls = [x["pnl"] for x in daily_summary] or [0.0]
+    gross_profit = round(sum(float(x["pnl"]) + float(x["charges"]) for x in daily_summary), 2)
+    return {
+        "symbol": sym,
+        "strategy": "GAMMA_BLAST",
+        "max_entries_per_day": 5,
+        "daily_goal": 15000.0,
+        "start_capital": 75000.0,
+        "end_capital": round(cap, 2),
+        "gross_profit": gross_profit,
+        "net_profit": net_profit,
+        "roi_pct": round((net_profit / 75000.0) * 100.0, 1),
+        "days_tested": len(daily_summary),
+        "green_days": green_days,
+        "total_trades": len(trades),
+        "win_rate": round((wins / len(trades)) * 100.0, 1) if trades else 0.0,
+        "avg_daily_pnl": round(sum(pnls) / max(1, len(pnls)), 2),
+        "best_day": round(max(pnls), 2),
+        "worst_day": round(min(pnls), 2),
+        "total_charges": round(sum(x["charges"] for x in daily_summary), 2),
+        "regimes": regimes,
+        "daily": daily_summary[-10:],
+        "generated_at": ist_now().strftime("%Y-%m-%d %H:%M IST"),
+    }
+
+
 def run_safe75k_backtest(
     symbol: str = "NIFTY",
     bars_15m: Optional[List[Dict[str, Any]]] = None,
@@ -40,7 +218,9 @@ def run_safe75k_backtest(
     strategy: str = "SAFE_75K",
     max_entries_override: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Replay SAFE_75K or AGY_QUANT (with 4 Institutional Secrets) across 15m sessions."""
+    """Replay SAFE_75K, AGY_QUANT, or GAMMA_BLAST across 15m sessions."""
+    if str(strategy).upper() in ("GAMMA_BLAST", "GAMMA"):
+        return run_gamma_blast_backtest(symbol=symbol, bars_15m=bars_15m, daily_bars=daily_bars)
     sym = "SENSEX" if "SENSEX" in symbol.upper() else "NIFTY"
     strat = "AGY_QUANT" if str(strategy).upper() in ("AGY_QUANT", "QUANT") else "SAFE_75K"
     lot = 65 if sym == "NIFTY" else 20

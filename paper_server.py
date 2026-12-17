@@ -115,6 +115,16 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
         )
         return ("✅ " if ok else "⚠️ ") + msg
 
+    if cmd in ("/gamma", "/gamma_blast"):
+        parts = raw_text.strip().split()
+        bgt = float(parts[1]) if (len(parts) > 1 and parts[1].replace(".", "", 1).isdigit()) else 5500.0
+        gb = engine.configure_gamma_blast(reset_trades=False, budget_inr=bgt)
+        return (
+            f"⚡ GAMMA_BLAST Hunter Activated! ({gb['active_symbol']})\n"
+            f"Budget/Shot: Rs.{gb['config'].get('gamma_budget_inr', 5500):,.0f} | Micro SL: -{gb['config'].get('gamma_sl_pct', 32):.0f}%\n"
+            f"Engine: Volatility Squeeze + VWAP + OI Short-Covering -> Uncapped 2x-5x Rocket Trail!"
+        )
+
     if cmd in ("/quant", "/agy_quant"):
         parts = raw_text.strip().split()
         max_e = int(parts[1]) if (len(parts) > 1 and parts[1].isdigit()) else 25
@@ -305,7 +315,10 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
             if self.path.startswith("/api/backtest"):
                 snap = engine.get_snapshot()
                 sym = "SENSEX" if "SENSEX" in self.path.upper() else snap["active_symbol"]
-                req_strat = "AGY_QUANT" if "QUANT" in self.path.upper() else ("SAFE_75K" if "SAFE_75K" in self.path.upper() else None)
+                req_strat = (
+                    "GAMMA_BLAST" if "GAMMA" in self.path.upper()
+                    else ("AGY_QUANT" if "QUANT" in self.path.upper() else ("SAFE_75K" if "SAFE_75K" in self.path.upper() else None))
+                )
                 with engine.lock:
                     cached = engine.latest_backtest.get(sym)
                 if not cached or "run=1" in self.path.lower() or (req_strat and cached.get("strategy") != req_strat):
@@ -365,11 +378,23 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                 self._send_json(200, {"ok": ok, "message": msg, "state": engine.get_snapshot()})
                 return
 
+            if self.path == "/api/gamma":
+                snap = engine.configure_gamma_blast(
+                    reset_trades=bool(data.get("reset_trades", False)),
+                    budget_inr=float(data.get("budget", 5500.0) or 5500.0),
+                    keep_quant=data.get("keep_quant") if "keep_quant" in data else None,
+                    enable=data.get("enable") if "enable" in data else None,
+                )
+                self._send_json(200, snap)
+                return
+
             if self.path == "/api/quant":
                 snap = engine.configure_agy_quant(
                     reset_trades=bool(data.get("reset_trades", False)),
                     max_entries=int(data.get("max_entries", 25) or 25),
                     daily_goal=float(data.get("daily_goal", 5000.0) or 5000.0),
+                    max_daily_loss=float(data["max_daily_loss"]) if data.get("max_daily_loss") is not None else None,
+                    capital=float(data["capital"]) if data.get("capital") is not None else None,
                 )
                 self._send_json(200, snap)
                 return
@@ -456,7 +481,7 @@ def start_polling_loop(engine: PaperTradeEngine, stop_event: threading.Event) ->
     def loop() -> None:
         while not stop_event.is_set():
             engine.poll_once()
-            interval = 2.0 if engine.state.get("demo_mode") else 4.0
+            interval = 2.0
             stop_event.wait(interval)
 
     t = threading.Thread(target=loop, daemon=True)

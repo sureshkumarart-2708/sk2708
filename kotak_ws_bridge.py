@@ -31,7 +31,12 @@ SYMBOL_WS_PRESETS = {
 
 
 def normalize_base32(secret: str) -> str:
-    return re.sub(r"\s+", "", str(secret or "")).upper()
+    s = str(secret or "").strip()
+    if "otpauth://" in s.lower():
+        m = re.search(r"[?&]secret=([A-Za-z2-7=]+)", s, re.IGNORECASE)
+        if m:
+            s = m.group(1)
+    return re.sub(r"\s+", "", s).upper()
 
 
 def is_valid_base32_totp(secret: str) -> bool:
@@ -54,7 +59,10 @@ def save_totp_secret(
     env_path: Optional[Path] = None,
 ) -> Tuple[bool, str]:
     """Validate Base32 TOTP secret (and optional MPIN/UCC/Mobile) and persist safely into .env."""
-    norm = normalize_base32(secret or "")
+    raw_s = str(secret or "").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", raw_s):
+        return False, "That looks like your Kotak Consumer Key (already saved!). Paste only the Base32 TOTP Setup Key (A-Z, 2-7 without hyphens)."
+    norm = normalize_base32(raw_s)
     updates: Dict[str, str] = {}
     if norm:
         if not is_valid_base32_totp(norm):
@@ -235,12 +243,19 @@ class KotakLiveSessionBridge:
             ws = "DEMO_SIM" if demo_mode else (
                 self.ws_state if self.ws_state not in ("IDLE",) else ("WAITING_BASE32" if totp_mode != "BASE32_READY" else "READY")
             )
+            ucc_val = self._effective_ucc()
+            mob_val = self._effective_mobile()
+            mpin_val = self._effective_mpin()
             return {
                 "totp_mode": totp_mode,
                 "has_base32": totp_mode == "BASE32_READY",
-                "has_mpin": bool(self._effective_mpin()),
-                "has_ucc": bool(self._effective_ucc()),
-                "has_mobile": bool(self._effective_mobile()),
+                "has_mpin": bool(mpin_val),
+                "has_ucc": bool(ucc_val),
+                "has_mobile": bool(mob_val),
+                "has_consumer_key": bool(self._read_env_var("KOTAK_CONSUMER_KEY")),
+                "ucc_hint": ucc_val,
+                "mobile_hint": (f"******{mob_val[-4:]}" if len(mob_val) >= 4 else ""),
+                "mpin_hint": ("Saved (••••••)" if mpin_val else ""),
                 "authenticated": self.authenticated,
                 "ws_state": ws,
                 "connected_at": self.connected_at or "--",

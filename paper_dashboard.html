@@ -136,6 +136,11 @@
     .tag.sup { background: #064e3b; color: #34d399; }
     .tag.res { background: #7f1d1d; color: #fca5a5; }
     .tag.mp { background: #78350f; color: #fcd34d; }
+    @keyframes tickFlashUp { 0% { background: rgba(34, 197, 94, 0.35); } 100% { background: transparent; } }
+    @keyframes tickFlashDown { 0% { background: rgba(239, 68, 68, 0.35); } 100% { background: transparent; } }
+    .tick-up { animation: tickFlashUp 1.1s ease-out; color: #4ade80; }
+    .tick-down { animation: tickFlashDown 1.1s ease-out; color: #f87171; }
+    .tick-delta { font-size: 10px; margin-left: 3px; font-weight: 700; }
     .rm-list { list-style: none; padding: 0; margin: 0; }
     .rm-list li {
       padding: 8px 10px; background: var(--card2); border: 1px solid #1b2a47;
@@ -158,8 +163,10 @@
     <div class="controls">
       <button id="btnNifty" onclick="setSymbol('NIFTY')">NIFTY (65)</button>
       <button id="btnSensex" onclick="setSymbol('SENSEX')">SENSEX (20)</button>
+      <button id="btnStratGamma" onclick="applyGammaBlast()" title="World-Best Volatility Squeeze + OI Short-Covering Gamma Blast Hunter (₹5.5k Fixed Budget/Shot -> 2x-5x Rocket Trail, Zero Fakeout Guard)">⚡ GAMMA BLAST</button>
       <button id="btnStratQuant" onclick="applyAgyQuant()" title="Antigravity Mathematical Regime Engine: VWAP Z-Score + 5m/15m MTF + VIX Compression routing Condor / Iron Fly / Debit Spread under Rs.75k safety lock">⚛️ AGY QUANT</button>
-      <button id="btnStratSafe75k" onclick="applySafe75k()" title="Rs.75,000 Safe Option Selling: 1-Lot Iron Condor / Spread, Max 3 Entries/Day, 3% Daily Risk Lock & Kotak Charges">🛡️ SAFE 75K</button>
+      <button id="btnStrat2L" onclick="applyTwoLakhLab()" title="₹2,00,000 Paper Lab: Max 30 Entries/Day | Target +₹25,000 | Risk Lock -₹25,000 (1-Click Reset ₹75k anytime)">🧪 2L Lab (30Tr/±25k)</button>
+      <button id="btnStratSafe75k" onclick="applySafe75k()" title="Rs.75,000 Safe Option Selling: 1-Lot Iron Condor / Spread, Max 6 Entries/Day, 3% Daily Risk Lock & Kotak Charges">🛡️ SAFE 75K</button>
       <button id="btnStratFly" onclick="setStrategy('IRON_FLY')" title="4-Leg ATM Iron Butterfly for Expiry & Low VIX">🦋 IRON FLY</button>
       <button id="btnStratDebit" onclick="setStrategy('DEBIT_SPREAD')" title="Bull Call / Bear Put Defined-Risk Debit Spread">📐 DEBIT</button>
       <button id="btnStratCal" onclick="setStrategy('CALENDAR')" title="Near-Week Short + Next-Week Long Calendar Spread">📅 CALENDAR</button>
@@ -264,7 +271,7 @@
       </div>
     </div>
 
-    <!-- Wallet Stats & Daily Auto-Compounding Progress (Front Visible) -->
+    <!-- Front Wallet Stats (Compounding moved to Hide Icon + Details Drawer) -->
     <div class="stats">
       <div class="stat-card">
         <div class="stat-label">Option Capital / Equity</div>
@@ -275,11 +282,6 @@
         <div class="stat-label" id="lblGoalTitle">Today P&amp;L vs Goal</div>
         <div class="stat-val" id="stDailyGoal">₹0 / ₹3,750</div>
         <div class="goal-bar"><div id="goalFill" class="goal-fill"></div></div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">📈 Daily Auto-Compounding</div>
-        <div class="stat-val" id="stCompoundVal">1 Lot (₹75k Tier)</div>
-        <div class="f-sub" id="stCompoundSub">Next 2 Lots @ ₹1,50,000 (0%)</div>
       </div>
       <div class="stat-card"><div class="stat-label">Live Open MTM</div><div class="stat-val" id="stUnrealized">₹0.00</div></div>
       <div class="stat-card"><div class="stat-label">Win Rate / Kotak Costs</div><div class="stat-val" id="stWin">0% (0/3)</div><div class="f-sub" id="stCharges">Charges: ₹0.00</div></div>
@@ -309,13 +311,58 @@
       </div>
     </div>
 
-    <!-- Single Option Button to Show / Hide All Reading & Advanced Panels -->
+    <!-- Front Visible Live Chart (NIFTY / SENSEX) & Tick-by-Tick Live Option Chain -->
+    <div class="grid" style="margin-bottom:10px;">
+      <div class="panel">
+        <div class="panel-title">
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            <span id="chartHeader">Live Spot &amp; VWAP Chart</span>
+            <button class="sm" onclick="setSymbol('NIFTY')">NIFTY Chart</button>
+            <button class="sm" onclick="setSymbol('SENSEX')">SENSEX Chart</button>
+          </div>
+          <span id="spotDisplay" style="font-size:13px; font-weight:700; color:var(--cyan);">Spot: --</span>
+        </div>
+        <canvas id="spotChart" width="760" height="210"></canvas>
+        <div class="level-strip">
+          <span class="lvl">OI Support: <strong id="lvlSup" class="pos">--</strong></span>
+          <span class="lvl">Session VWAP: <strong id="lvlVwap" style="color:#e879f9">--</strong></span>
+          <span class="lvl">Max Pain: <strong id="lvlMp" style="color:var(--amber)">--</strong></span>
+          <span class="lvl">OI Resistance: <strong id="lvlRes" class="neg">--</strong></span>
+          <span class="lvl">PCR: <strong id="lvlPcr">--</strong></span>
+          <span class="lvl">Expiry: <strong id="lvlExp">--</strong></span>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">
+          <span>📊 Live Option Chain (Tick-by-Tick)</span>
+          <span id="chainUpdated" style="font-size:11px; color:var(--green); font-weight:600;">⚡ Live Ticks</span>
+        </div>
+        <div style="max-height:285px; overflow-y:auto;">
+          <table>
+            <thead>
+              <tr><th>Buy</th><th>Call OI</th><th>CE LTP (Δ)</th><th class="center">Strike</th><th>PE LTP (Δ)</th><th>Put OI</th><th>Buy</th></tr>
+            </thead>
+            <tbody id="chainBody">
+              <tr><td colspan="7" class="center" style="color:var(--muted)">Loading option chain...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Single Option Button to Show / Hide Secondary Tools, Compounding & Logs -->
     <div class="details-bar">
-      <button id="btnToggleDetails" class="btn-purple" onclick="toggleDetailsDrawer()">👁️ View Reading &amp; Advanced Panels (Option Chain, Levels, Chart, Backtest, Kotak TOTP &amp; Logs)</button>
+      <button id="btnToggleDetails" class="btn-purple" onclick="toggleDetailsDrawer()">👁️ Details (Compounding, Backtest, Morning Prep, Kotak TOTP &amp; Logs)</button>
     </div>
 
     <!-- Hidden By Default: Reading & Secondary Tools Drawer -->
     <div id="detailsDrawer" style="display:none;">
+      <div class="stat-card" style="margin-bottom:10px;">
+        <div class="stat-label">📈 Daily Auto-Compounding Details</div>
+        <div class="stat-val" id="stCompoundVal">1 Lot (₹75k Tier)</div>
+        <div class="f-sub" id="stCompoundSub">Next 2 Lots @ ₹1,50,000 (0%)</div>
+      </div>
       <div class="link-banner">
         <div>
           <strong>🌐 Web Access (PC &amp; Phone):</strong>
@@ -330,22 +377,6 @@
 
     <div class="grid">
       <div>
-        <div class="panel">
-          <div class="panel-title">
-            <span id="chartHeader">Spot Trend &amp; OI Levels</span>
-            <span id="spotDisplay" style="font-size:13.5px;">Spot: --</span>
-          </div>
-          <canvas id="spotChart" width="760" height="210"></canvas>
-          <div class="level-strip">
-            <span class="lvl">OI Support: <strong id="lvlSup" class="pos">--</strong></span>
-            <span class="lvl">Session VWAP: <strong id="lvlVwap" style="color:#e879f9">--</strong></span>
-            <span class="lvl">Max Pain: <strong id="lvlMp" style="color:var(--amber)">--</strong></span>
-            <span class="lvl">OI Resistance: <strong id="lvlRes" class="neg">--</strong></span>
-            <span class="lvl">PCR: <strong id="lvlPcr">--</strong></span>
-            <span class="lvl">Expiry: <strong id="lvlExp">--</strong></span>
-          </div>
-        </div>
-
         <div class="panel">
           <div class="panel-title">
             <span>🧪 1-Click Manual Test Trades</span>
@@ -363,33 +394,15 @@
           </div>
           <div style="font-size:11.5px; color:var(--muted);">Quick paper-order testing tools (current active trade shows at top).</div>
         </div>
+      </div>
 
+      <div>
         <div class="panel">
           <div class="panel-title">
             <span>🧠 Live Agent Reasoning Log</span>
           </div>
           <div id="logBox" class="log-list">Waiting for agent ticks...</div>
         </div>
-      </div>
-
-      <div>
-        <div class="panel">
-          <div class="panel-title">
-            <span>📊 Live Option Chain</span>
-            <span id="chainUpdated" style="font-size:11px; color:var(--muted)">--</span>
-          </div>
-          <div style="max-height:310px; overflow-y:auto;">
-            <table>
-              <thead>
-                <tr><th>Buy</th><th>Call OI</th><th>CE LTP</th><th class="center">Strike</th><th>PE LTP</th><th>Put OI</th><th>Buy</th></tr>
-              </thead>
-              <tbody id="chainBody">
-                <tr><td colspan="7" class="center" style="color:var(--muted)">Loading option chain...</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
         <div class="panel">
           <div class="panel-title">
             <span>📲 Telegram Alerts &amp; Bot Log (@nifty_sk_bot)</span>
@@ -460,6 +473,7 @@
         <div class="panel-title">
           <span>🧪 In-Dashboard 30-Day Backtester (<span id="btStratTag">--</span>)</span>
           <div class="controls" style="gap:6px;">
+            <button id="btnRunBtGamma" class="btn-amber sm" onclick="runBacktest('GAMMA_BLAST')">⚡ Backtest GAMMA</button>
             <button id="btnRunBtQuant" class="btn-purple sm" onclick="runBacktest('AGY_QUANT')">⚛️ Backtest AGY_QUANT</button>
             <button id="btnRunBt" class="btn-green sm" onclick="runBacktest('SAFE_75K')">▶ Backtest SAFE_75K</button>
           </div>
@@ -513,11 +527,14 @@
           <div id="wsMargin" class="v" style="font-size:12px;">--</div>
         </div>
       </div>
-      <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; align-items:center;">
-        <input id="inpTotpSecret" type="password" placeholder="Paste Kotak Authenticator Base32 Secret Key (16+ chars A-Z, 2-7)" style="flex:2; min-width:220px; padding:7px 10px; border-radius:7px; border:1px solid #2b3f66; background:#09101d; color:var(--text); font-size:12px;">
-        <input id="inpKotakMpin" type="password" placeholder="MPIN (Optional)" style="width:110px; padding:7px 10px; border-radius:7px; border:1px solid #2b3f66; background:#09101d; color:var(--text); font-size:12px;">
-        <input id="inpKotakUcc" type="text" placeholder="UCC (e.g. Z1CLJ)" style="width:110px; padding:7px 10px; border-radius:7px; border:1px solid #2b3f66; background:#09101d; color:var(--text); font-size:12px;">
-        <input id="inpKotakMobile" type="text" placeholder="Mobile (10-digit)" style="width:130px; padding:7px 10px; border-radius:7px; border:1px solid #2b3f66; background:#09101d; color:var(--text); font-size:12px;">
+      <div id="wsDefaultsBanner" style="margin-top:8px; padding:7px 10px; border-radius:7px; background:rgba(16,185,129,0.10); border:1px solid rgba(16,185,129,0.35); font-size:11px; color:#a7f3d0;">
+        Checking server defaults...
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; align-items:center;">
+        <input id="inpTotpSecret" type="password" placeholder="Paste ONLY Base32 TOTP Setup Key (A-Z, 2-7 — NOT Consumer Key UUID)" style="flex:2; min-width:220px; padding:7px 10px; border-radius:7px; border:1px solid #2b3f66; background:#09101d; color:var(--text); font-size:12px;">
+        <input id="inpKotakUcc" type="text" placeholder="UCC (Saved Default)" style="width:120px; padding:7px 10px; border-radius:7px; border:1px solid #166534; background:#09101d; color:#86efac; font-size:12px;">
+        <input id="inpKotakMobile" type="text" placeholder="Mobile (Saved Default)" style="width:135px; padding:7px 10px; border-radius:7px; border:1px solid #166534; background:#09101d; color:#86efac; font-size:12px;">
+        <input id="inpKotakMpin" type="password" placeholder="MPIN (Saved Default)" style="width:125px; padding:7px 10px; border-radius:7px; border:1px solid #166534; background:#09101d; color:#86efac; font-size:12px;">
         <button class="btn-green sm" onclick="connectKotakTotp()">🔗 Save Base32 &amp; Connect Live WS</button>
       </div>
       <div id="wsNote" style="margin-top:6px; font-size:11px; color:var(--muted);">--</div>
@@ -662,8 +679,17 @@
       await api("/api/capital", { capital: 75000, reset_trades: false });
       await refreshState();
     }
+    async function applyGammaBlast() {
+      const keepQuant = !!(currentState && currentState.strategy_mode === "AGY_QUANT");
+      await api("/api/gamma", { reset_trades: false, budget: 5500, keep_quant: keepQuant });
+      await refreshState();
+    }
     async function applyAgyQuant() {
       await api("/api/quant", { reset_trades: false, max_entries: 25, daily_goal: 5000 });
+      await refreshState();
+    }
+    async function applyTwoLakhLab() {
+      await api("/api/quant", { reset_trades: false, max_entries: 30, daily_goal: 25000, max_daily_loss: 25000, capital: 200000 });
       await refreshState();
     }
     async function connectKotakTotp() {
@@ -675,7 +701,6 @@
       const r = await api("/api/kotak/connect", { totp_secret: sec || null, mpin: mpin || null, ucc: ucc || null, mobile_number: mob || null });
       document.getElementById("inpTotpSecret").value = "";
       document.getElementById("inpKotakMpin").value = "";
-      document.getElementById("inpKotakUcc").value = "";
       document.getElementById("inpKotakMobile").value = "";
       alert((r.ok ? "✅ " : "⚠️ ") + r.message);
       await refreshState();
@@ -794,7 +819,10 @@
         document.getElementById("btnNifty").textContent = `NIFTY (${s.lot_sizes.NIFTY})`;
         document.getElementById("btnSensex").textContent = `SENSEX (${s.lot_sizes.SENSEX})`;
       }
+      document.getElementById("btnStratGamma").className = (s.strategy_mode === "GAMMA_BLAST" || s.gamma_blast_enabled) ? "active" : "";
       document.getElementById("btnStratQuant").className = s.strategy_mode === "AGY_QUANT" ? "active" : "";
+      const btn2l = document.getElementById("btnStrat2L");
+      if (btn2l) btn2l.className = (s.strategy_mode === "AGY_QUANT" && Number(s.wallet?.starting_capital || 0) >= 190000) ? "active" : "";
       document.getElementById("btnStratSafe75k").className = s.strategy_mode === "SAFE_75K" ? "active" : "";
       document.getElementById("btnStratFly").className = s.strategy_mode === "IRON_FLY" ? "active" : "";
       document.getElementById("btnStratDebit").className = s.strategy_mode === "DEBIT_SPREAD" ? "active" : "";
@@ -817,8 +845,35 @@
       const ws = s.kotak_ws || {};
       const wsB = document.getElementById("wsBadge");
       const wsState = ws.ws_state || "--";
-      wsB.textContent = "WS: " + wsState;
-      wsB.className = "pill " + (wsState === "CONNECTED" ? "pass" : (wsState === "DEMO_SIM" ? "safe" : "warn"));
+      const liveFeedOk = String(s.feed_status || "").toUpperCase().startsWith("LIVE");
+      if (wsState === "CONNECTED") {
+        wsB.textContent = "WS: CONNECTED";
+        wsB.className = "pill pass";
+      } else if (liveFeedOk) {
+        wsB.textContent = "AUTO-TRADE: LIVE READY";
+        wsB.className = "pill pass";
+      } else {
+        wsB.textContent = "WS: " + wsState;
+        wsB.className = "pill " + (wsState === "DEMO_SIM" ? "safe" : "warn");
+      }
+      const bannerEl = document.getElementById("wsDefaultsBanner");
+      if (bannerEl) {
+        const readyParts = [];
+        if (ws.has_consumer_key) readyParts.push("Consumer Key ✅");
+        if (ws.has_ucc) readyParts.push(`UCC: ${ws.ucc_hint || "Saved"} ✅`);
+        if (ws.has_mobile) readyParts.push(`Mobile: ${ws.mobile_hint || "Saved"} ✅`);
+        if (ws.has_mpin) readyParts.push(`MPIN: ${ws.mpin_hint || "Saved"} ✅`);
+        bannerEl.innerHTML = (readyParts.length
+          ? `<strong>Defaults Saved on Server:</strong> ${readyParts.join(" &nbsp;|&nbsp; ")} &nbsp;— கீழே 3 பாக்ஸ் காலியா இருந்தாலும் ஆட்டோவா எடுத்துக்கும்!`
+          : "Enter UCC / Mobile / MPIN / Base32 Setup Key below.")
+          + " <span style=\"color:#93c5fd;\">(Note: NIFTY/SENSEX/Auto-Trade runs LIVE even without WebSocket 2FA!)</span>";
+      }
+      const uccInp = document.getElementById("inpKotakUcc");
+      if (uccInp && !uccInp.value && ws.ucc_hint) { uccInp.value = ws.ucc_hint; }
+      const mobInp = document.getElementById("inpKotakMobile");
+      if (mobInp && ws.mobile_hint) { mobInp.placeholder = `Saved: ${ws.mobile_hint}`; }
+      const mpinInp = document.getElementById("inpKotakMpin");
+      if (mpinInp && ws.mpin_hint) { mpinInp.placeholder = ws.mpin_hint; }
       document.getElementById("wsTotpMode").textContent = ws.totp_mode || "--";
       document.getElementById("wsStateVal").textContent = `${wsState} (${ws.ticks_received || 0} ticks)`;
       const wt = (ws.live_ticks || {})[s.active_symbol] || {};
@@ -855,7 +910,8 @@
       const dPnl = Number(w.daily_realized_pnl || 0);
       const goal = Number(w.daily_profit_goal || 6000);
       const dgEl = document.getElementById("stDailyGoal");
-      document.getElementById("lblGoalTitle").textContent = `Today Net P&L vs ₹${goal.toLocaleString("en-IN")} Goal`;
+      const maxLoss = Number(s.config?.max_daily_loss || 2250);
+      document.getElementById("lblGoalTitle").textContent = `Today P&L vs ₹${goal.toLocaleString("en-IN")} Goal (SL -₹${maxLoss.toLocaleString("en-IN")})`;
       dgEl.textContent = `${fmtInr(dPnl)} / ₹${goal.toLocaleString("en-IN")}`;
       dgEl.className = "stat-val " + (dPnl > 0 ? "pos" : (dPnl < 0 ? "neg" : ""));
       document.getElementById("goalFill").style.width = Math.min(100, Math.max(0, (dPnl / goal) * 100)) + "%";
@@ -1007,12 +1063,16 @@
         </div>`;
     }
 
+    let prevChainLtp = {};
+    let chainTickSeq = 0;
     function renderChain(ch) {
       const body = document.getElementById("chainBody");
       if (!ch || !ch.strikes || !ch.strikes.length) {
         body.innerHTML = '<tr><td colspan="7" class="center" style="color:var(--muted)">No live option chain (switch to DEMO SIM to test anytime)</td></tr>';
         return;
       }
+      chainTickSeq += 1;
+      const symKey = (currentState && currentState.active_symbol) || "SENSEX";
       const spot = Number(ch.spotLtp || 0);
       let atm = ch.strikes[0].strike, best = Infinity;
       for (const r of ch.strikes) { const d = Math.abs(r.strike - spot); if (d < best) { best = d; atm = r.strike; } }
@@ -1021,17 +1081,29 @@
         if (r.strike === ch.maxPutOiStrike) tags.push('<span class="tag sup">SUP</span>');
         if (r.strike === ch.maxPain) tags.push('<span class="tag mp">MP</span>');
         if (r.strike === ch.maxCallOiStrike) tags.push('<span class="tag res">RES</span>');
+        const k = `${symKey}:${r.strike}`;
+        const ce = Number(r.callLtp || 0), pe = Number(r.putLtp || 0);
+        const prev = prevChainLtp[k] || {};
+        const dCe = prev.ce !== undefined ? Number((ce - prev.ce).toFixed(2)) : 0;
+        const dPe = prev.pe !== undefined ? Number((pe - prev.pe).toFixed(2)) : 0;
+        prevChainLtp[k] = { ce, pe };
+        const ceCls = dCe > 0 ? "tick-up" : (dCe < 0 ? "tick-down" : "");
+        const peCls = dPe > 0 ? "tick-up" : (dPe < 0 ? "tick-down" : "");
+        const ceDelta = dCe !== 0 ? `<span class="tick-delta ${dCe > 0 ? 'pos' : 'neg'}">${dCe > 0 ? '▲' : '▼'}${Math.abs(dCe).toFixed(2)}</span>` : "";
+        const peDelta = dPe !== 0 ? `<span class="tick-delta ${dPe > 0 ? 'pos' : 'neg'}">${dPe > 0 ? '▲' : '▼'}${Math.abs(dPe).toFixed(2)}</span>` : "";
         return `
           <tr class="${r.strike === atm ? "atm-row" : ""}">
             <td><button class="btn-green sm" onclick="manualBuy('CE', ${r.strike})">Buy</button></td>
             <td>${fmtOi(r.callOi)}</td>
-            <td><strong>${Number(r.callLtp || 0).toFixed(2)}</strong></td>
+            <td class="${ceCls}"><strong>${ce.toFixed(2)}</strong>${ceDelta}</td>
             <td class="center"><strong>${r.strike}</strong>${tags.join("")}</td>
-            <td><strong>${Number(r.putLtp || 0).toFixed(2)}</strong></td>
+            <td class="${peCls}"><strong>${pe.toFixed(2)}</strong>${peDelta}</td>
             <td>${fmtOi(r.putOi)}</td>
             <td><button class="btn-red sm" onclick="manualBuy('PE', ${r.strike})">Buy</button></td>
           </tr>`;
       }).join("");
+      const updEl = document.getElementById("chainUpdated");
+      if (updEl && ch.updatedAt) updEl.textContent = `⚡ Tick #${chainTickSeq} • ${ch.updatedAt}`;
     }
 
     function renderTrades(trades) {
@@ -1118,7 +1190,7 @@
     refreshHealth();
     refreshState();
     refreshMorningBrief();
-    setInterval(refreshState, 2000);
+    setInterval(refreshState, 1500);
   </script>
 </body>
 </html>

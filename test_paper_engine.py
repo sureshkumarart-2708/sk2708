@@ -971,6 +971,102 @@ def test_compounding_trailing_gap_summary_and_minimal_ui() -> None:
         paper_engine.TRADES_CSV = orig_csv
 
 
+def test_gamma_blast_squeeze_and_rocket_trail() -> None:
+    import backtest_engine
+
+    orig_state, orig_csv = paper_engine.STATE_FILE, paper_engine.TRADES_CSV
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            paper_engine.STATE_FILE = Path(tmp) / "state.json"
+            paper_engine.TRADES_CSV = Path(tmp) / "trades.csv"
+            eng = paper_engine.PaperTradeEngine(demo_mode=True)
+            eng.configure_safe_75k(reset_trades=True)
+            gb = eng.configure_gamma_blast(reset_trades=False, budget_inr=5500.0)
+            assert gb["strategy_mode"] == "GAMMA_BLAST"
+            assert gb["wallet"]["starting_capital"] == 75000.0
+            assert gb["config"]["gamma_budget_inr"] == 5500.0
+            eng.set_controls(active_symbol="SENSEX", auto_trade=True)
+
+            # 1. Fixed Rs.5.5k Budget Scaling on SENSEX (20 qty/lot) -> Rs.20 strike gets 13 lots = 260 qty (Rs.5,200)
+            ch = {
+                "spotLtp": 83600.0,
+                "pcr": 1.12,
+                "maxPutOiStrike": 83400,
+                "maxCallOiStrike": 84000,
+                "strikes": [
+                    {"strike": 83600, "callLtp": 120.0, "putLtp": 95.0, "callOiChg": -40000, "putOiChg": 55000},
+                    {"strike": 83700, "callLtp": 20.0, "putLtp": 140.0, "callOiChg": -25000, "putOiChg": 20000},
+                ],
+            }
+            pick = eng._pick_gamma_blast_strike("SENSEX", ch, "CE", 75000.0, budget=5500.0)
+            assert pick is not None and pick[0] in (83600, 83700)
+            assert (pick[1] * pick[2]) <= 5500.0
+
+            # 2. Fakeout guard blocks breakout when prior range was wide (no squeeze)
+            with eng.lock:
+                eng.vwap_acc["SENSEX"] = {"num": 83450.0, "den": 1.0, "last_spot": 83450.0, "val": 83450.0}
+                eng.spot_histories["SENSEX"].clear()
+                for k in range(6):
+                    eng.spot_histories["SENSEX"].append({"ts": k, "time": "13:00", "spot": 83300.0 + k * 45.0, "vwap": 83450.0, "pcr": 1.0})
+                eng._evaluate_auto_signal_locked("SENSEX", ch)
+                assert eng.state["open_position"] is None
+                assert "SKIP GAMMA FAKEOUT" in eng.state["metrics"]["last_skip_reason"]
+
+                # 3. True Coiled-Spring Squeeze -> triggers GAMMA_BLAST & trails uncapped past 2x/3x/4x!
+                eng.spot_histories["SENSEX"].clear()
+                for k in range(6):
+                    eng.spot_histories["SENSEX"].append({"ts": k, "time": "13:15", "spot": 83510.0 + (k % 2) * 15.0, "vwap": 83500.0, "pcr": 1.1})
+                eng._evaluate_auto_signal_locked("SENSEX", ch)
+                pos = eng.state["open_position"]
+                assert pos is not None and pos["kind"] == "GAMMA_BLAST"
+                entry_ltp = float(pos["entry_ltp"])
+                st = int(pos["strike"])
+
+                # Simulate 3.5x spike -> SL trails 72% peak & position stays OPEN (uncapped!)
+                ch_spike = {"spotLtp": 83950.0, "strikes": [{"strike": st, "callLtp": round(entry_ltp * 3.5, 2), "putLtp": 12.0}]}
+                eng._update_open_position_locked(ch_spike, "SENSEX")
+                assert eng.state["open_position"] is not None
+                assert eng.state["open_position"]["sl_ltp"] >= round(entry_ltp * 2.5, 2)
+
+                # Pullback hits trailing SL -> locks big Rocket profit
+                sl_trig = float(eng.state["open_position"]["sl_ltp"]) - 0.5
+                ch_trail = {"spotLtp": 83850.0, "strikes": [{"strike": st, "callLtp": sl_trig, "putLtp": 15.0}]}
+                eng._update_open_position_locked(ch_trail, "SENSEX")
+                assert eng.state["open_position"] is None
+                assert "ROCKET_TRAIL" in eng.state["closed_trades"][0]["exit_reason"]
+                assert eng.state["closed_trades"][0]["pnl"] > 0
+
+            # 4. Duo Mode: AGY_QUANT + GAMMA_BLAST Overlay active simultaneously!
+            duo = eng.configure_agy_quant(reset_trades=True, max_entries=30, daily_goal=25000.0, max_daily_loss=25000.0, capital=200000.0)
+            duo = eng.configure_gamma_blast(reset_trades=False, budget_inr=5500.0, keep_quant=True, enable=True)
+            assert duo["strategy_mode"] == "AGY_QUANT" and duo["gamma_blast_enabled"] is True
+            assert duo["wallet"]["starting_capital"] == 200000.0
+            assert duo["config"]["daily_profit_goal"] == 25000.0
+            assert duo["config"]["max_daily_loss"] == 25000.0
+            eng.set_controls(active_symbol="SENSEX", auto_trade=True)
+            with eng.lock:
+                eng.last_exit_ts = 0.0
+                eng.opening_ranges["SENSEX"] = {"date": eng.state["last_trade_date"], "orh": 83530.0, "orl": 83480.0}
+                eng.vwap_acc["SENSEX"] = {"num": 83500.0, "den": 1.0, "last_spot": 83500.0, "val": 83500.0}
+                eng.spot_histories["SENSEX"].clear()
+                for k in range(6):
+                    eng.spot_histories["SENSEX"].append({"ts": k, "time": "10:15", "spot": 83505.0 + (k % 2) * 10.0, "vwap": 83500.0, "pcr": 1.15})
+                eng._evaluate_auto_signal_locked("SENSEX", ch)
+                assert eng.state["open_position"] is not None
+                assert eng.state["open_position"]["kind"] == "GAMMA_BLAST"
+
+            # 5. Offline deterministic backtest check for GAMMA_BLAST
+            bars = backtest_engine.fetch_yahoo_ohlc("NIFTY", range_str="60d", interval="15m") if False else [
+                {"date": "2026-12-01", "open": 25000, "high": 25020, "low": 24990, "close": 25010} for _ in range(10)
+            ]
+            d_bars = [{"date": "2026-11-30", "open": 24900, "high": 25050, "low": 24850, "close": 25000}, {"date": "2026-12-01", "open": 25000, "high": 25200, "low": 24980, "close": 25150}]
+            bt_g = backtest_engine.run_safe75k_backtest("NIFTY", bars_15m=bars, daily_bars=d_bars, strategy="GAMMA_BLAST")
+            assert bt_g["strategy"] == "GAMMA_BLAST" and bt_g["days_tested"] == 1
+    finally:
+        paper_engine.STATE_FILE = orig_state
+        paper_engine.TRADES_CSV = orig_csv
+
+
 if __name__ == "__main__":
     test_healthcheck_and_lot_sizes()
     test_t1_t2_daily_goal_and_telegram_alerts()
@@ -983,4 +1079,5 @@ if __name__ == "__main__":
     test_kotak_totp_base32_websocket_and_margin()
     test_institutional_secrets_and_25_entry_quant()
     test_compounding_trailing_gap_summary_and_minimal_ui()
+    test_gamma_blast_squeeze_and_rocket_trail()
     print("ALL TESTS PASSED")
