@@ -1108,8 +1108,9 @@ def test_one_lakh_pro_split_profile() -> None:
             assert s1l["config"]["selling_pool_inr"] == 75000.0
             assert s1l["config"]["gamma_pool_inr"] == 25000.0
             assert s1l["config"]["gamma_budget_inr"] == 6500.0
-            assert s1l["config"]["daily_profit_goal"] == 5000.0
-            assert s1l["config"]["max_daily_loss"] == 5000.0
+            assert s1l["config"]["daily_profit_goal"] == 7500.0
+            assert s1l["config"]["max_daily_loss"] == 15000.0
+            assert s1l["config"]["f1_team_enabled"] is True
             assert s1l["compounding"]["lot_multiplier"] == 1
             assert s1l["compounding"]["gamma_pool_inr"] == 25000.0
             assert s1l["compounding"]["selling_pool_inr"] == 75000.0
@@ -1248,7 +1249,12 @@ def test_three_agent_profit_safety_skills() -> None:
             assert eng.state["strategy_mode"] == "AGY_QUANT"
             assert eng.state["auto_trade_enabled"] is True
             assert eng.state["config"]["auto_index_switch"] is True
+            assert eng.state["config"]["f1_team_enabled"] is True
+            assert eng.state["config"]["daily_profit_goal"] == 7500.0
+            assert eng.state["config"]["max_daily_loss"] == 15000.0
             assert eng.state["config"]["gamma_pool_inr"] == 25000.0
+            eng.configure_one_lakh_pro(reset_trades=True, daily_goal=5000.0, max_daily_loss=5000.0)
+            eng.set_controls(auto_trade=True)
 
             with eng.lock:
                 eng._append_trade_csv = lambda row: None
@@ -1303,6 +1309,78 @@ def test_three_agent_profit_safety_skills() -> None:
                 os.environ[k] = v
 
 
+def test_f1_three_agent_pitwall_team() -> None:
+    """Verify F1 3-Agent Pit-Wall Team (Car #1 Sell 75k + Car #2 Buy/Gamma 25k + F1 Engineer +7.5k/-15k) & Chart Removal."""
+    html = (Path(paper_engine.BASE_DIR) / "paper_dashboard.html").read_text(encoding="utf-8")
+    assert 'id="spotChart"' not in html
+    assert 'id="posContainer2"' in html and 'id="f1RadioBar"' in html
+
+    orig_state, orig_csv = paper_engine.STATE_FILE, paper_engine.TRADES_CSV
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            paper_engine.STATE_FILE = Path(tmp) / "state_f1.json"
+            paper_engine.TRADES_CSV = Path(tmp) / "trades_f1.csv"
+            eng = paper_engine.PaperTradeEngine(demo_mode=True)
+            s1 = eng.configure_one_lakh_pro(reset_trades=True)
+            assert s1["wallet"]["daily_profit_goal"] == 7500.0
+            assert s1["config"]["max_daily_loss"] == 15000.0
+            assert s1["config"]["f1_team_enabled"] is True
+
+            eng.set_controls(active_symbol="NIFTY", auto_trade=True)
+            with eng.lock:
+                eng._append_trade_csv = lambda row: None
+                td = eng.state["last_trade_date"]
+                eng.opening_ranges["NIFTY"] = {"date": td, "orh": 25750.0, "orl": 25680.0}
+                eng.opening_ranges["SENSEX"] = {"date": td, "orh": 83550.0, "orl": 83480.0}
+                eng.vwap_acc["NIFTY"] = {"num": 25700.0, "den": 1.0, "last_spot": 25740.0, "val": 25700.0}
+                eng.vwap_acc["SENSEX"] = {"num": 83500.0, "den": 1.0, "last_spot": 83780.0, "val": 83500.0}
+                eng.mtf_trends["NIFTY"] = {"alignment": "STRONG_BULL"}
+                eng.mtf_trends["SENSEX"] = {"alignment": "STRONG_BULL"}
+                for k in range(5):
+                    eng.spot_histories["NIFTY"].append({"ts": k, "time": "10:15", "spot": 25710.0 + k * 8.0, "vwap": 25700.0, "pcr": 1.15})
+                    eng.spot_histories["SENSEX"].append({"ts": k, "time": "10:15", "spot": 83510.0 + (10.0 if k < 4 else 270.0), "vwap": 83500.0, "pcr": 1.18})
+
+                eng.latest_chains["NIFTY"] = {
+                    "spotLtp": 25742.0, "pcr": 1.16, "maxPutOiStrike": 25600, "maxCallOiStrike": 26100,
+                    "strikes": [
+                        {"strike": 25550, "putLtp": 42.0, "callLtp": 250.0, "callOiChg": 0, "putOiChg": 150000},
+                        {"strike": 25600, "putLtp": 54.0, "callLtp": 210.0, "callOiChg": 0, "putOiChg": 180000},
+                        {"strike": 25650, "putLtp": 72.0, "callLtp": 170.0, "callOiChg": -120000, "putOiChg": 280000},
+                        {"strike": 25700, "putLtp": 92.0, "callLtp": 135.0, "callOiChg": -140000, "putOiChg": 260000},
+                        {"strike": 25750, "putLtp": 110.0, "callLtp": 105.0, "callOiChg": -160000, "putOiChg": 220000},
+                    ],
+                }
+                eng.latest_chains["SENSEX"] = {
+                    "spotLtp": 83780.0, "pcr": 1.20, "maxPutOiStrike": 83300, "maxCallOiStrike": 84500,
+                    "strikes": [
+                        {"strike": 83400, "putLtp": 55.0, "callLtp": 420.0, "callOiChg": 0, "putOiChg": 120000},
+                        {"strike": 83500, "putLtp": 85.0, "callLtp": 320.0, "callOiChg": -150000, "putOiChg": 300000},
+                        {"strike": 83600, "putLtp": 110.0, "callLtp": 265.0, "callOiChg": -170000, "putOiChg": 290000},
+                        {"strike": 83700, "putLtp": 140.0, "callLtp": 220.0, "callOiChg": -200000, "putOiChg": 310000},
+                        {"strike": 83800, "putLtp": 180.0, "callLtp": 185.0, "callOiChg": -220000, "putOiChg": 350000},
+                        {"strike": 84200, "putLtp": 450.0, "callLtp": 18.0, "callOiChg": -190000, "putOiChg": 100000},
+                    ],
+                }
+
+                # Both Car #1 (Sell Driver) AND Car #2 (Buy/Gamma Driver) open CONCURRENTLY!
+                eng._evaluate_f1_team_locked("NIFTY")
+                snap = eng.get_snapshot_locked()
+                assert snap["open_position"] is not None, "Car #1 SELL_DRIVER must open"
+                assert snap["open_position_2"] is not None, "Car #2 BUY_DRIVER must open concurrently"
+                assert snap["f1_telemetry"]["pace_mode"] == "PUSH_FULL"
+
+                # Simulate combined MTM hitting >= 7,500 Goal -> Agent #3 Boxes BOTH Cars immediately!
+                eng.state["open_position"]["unrealized_pnl"] = 3600.0
+                eng.state["open_position_2"]["unrealized_pnl"] = 4100.0
+                eng._evaluate_f1_team_locked("NIFTY")
+                assert eng.state["open_position"] is None and eng.state["open_position_2"] is None
+                assert eng.f1_telemetry["pace_mode"] == "CHECKERED_FLAG_GOAL"
+                assert any(t["exit_reason"] == "GOAL_SNIPER_EXIT" for t in eng.state["closed_trades"])
+    finally:
+        paper_engine.STATE_FILE = orig_state
+        paper_engine.TRADES_CSV = orig_csv
+
+
 if __name__ == "__main__":
     test_healthcheck_and_lot_sizes()
     test_t1_t2_daily_goal_and_telegram_alerts()
@@ -1318,4 +1396,5 @@ if __name__ == "__main__":
     test_gamma_blast_squeeze_and_rocket_trail()
     test_one_lakh_pro_split_profile()
     test_three_agent_profit_safety_skills()
+    test_f1_three_agent_pitwall_team()
     print("ALL TESTS PASSED")

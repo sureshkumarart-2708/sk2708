@@ -291,14 +291,40 @@
       <div class="stat-card"><div class="stat-label">Win Rate / Kotak Costs</div><div class="stat-val" id="stWin">0% (0/3)</div><div class="f-sub" id="stCharges">Charges: ₹0.00</div></div>
     </div>
 
-    <!-- Front Cockpit: Active Auto Trade & Executed Auto Trades -->
+    <!-- Front Cockpit: 3-Agent F1 Pit-Wall Team & Executed Auto Trades -->
+    <div class="panel" style="margin-bottom:8px; border-color:#334155;">
+      <div class="panel-title">
+        <span>🏁 F1 Pit-Wall 3-Agent Cockpit (Goal +₹7,500 | SL -₹15,000)</span>
+        <span id="f1PaceBadge" class="pill safe">STANDBY</span>
+      </div>
+      <div id="f1RadioBar" style="font-size:12px; color:var(--cyan); margin-bottom:8px; font-weight:600;">🎧 F1 Race Engineer initializing...</div>
+      <div class="grid" style="margin-bottom:0;">
+        <div class="pos-box" style="margin:0;">
+          <div style="font-size:11px; color:var(--muted); margin-bottom:4px;">🏎️ CAR #1 — SELL DRIVER (₹75k Pool)</div>
+          <div id="posContainer">Scanning Selling setup...</div>
+        </div>
+        <div class="pos-box" style="margin:0;">
+          <div style="font-size:11px; color:var(--muted); margin-bottom:4px;">⚡ CAR #2 — BUY / GAMMA DRIVER (₹25k Pool)</div>
+          <div id="posContainer2">Scanning Buy / Gamma Breakout...</div>
+        </div>
+      </div>
+    </div>
+
     <div class="grid" style="margin-bottom:8px;">
       <div class="panel">
         <div class="panel-title">
-          <span>⚡ Live Auto Trade Position</span>
+          <span>📌 Live Option Chain Key Levels</span>
           <span id="lastDecisionTop" style="font-size:11px; color:var(--muted)">--</span>
         </div>
-        <div id="posContainer" class="pos-box">No open paper trade. Turn on <strong>🤖 Agent: ON</strong> to scan automatically.</div>
+        <div style="font-size:12.5px; font-weight:700; color:var(--cyan); margin-bottom:8px;" id="spotDisplay">Spot: -- | Fut: --</div>
+        <div class="level-strip">
+          <span class="lvl">OI Support: <strong id="lvlSup" class="pos">--</strong></span>
+          <span class="lvl">Session VWAP: <strong id="lvlVwap" style="color:#e879f9">--</strong></span>
+          <span class="lvl">Max Pain: <strong id="lvlMp" style="color:var(--amber)">--</strong></span>
+          <span class="lvl">OI Resistance: <strong id="lvlRes" class="neg">--</strong></span>
+          <span class="lvl">PCR: <strong id="lvlPcr">--</strong></span>
+          <span class="lvl">Expiry: <strong id="lvlExp">--</strong></span>
+        </div>
       </div>
       <div class="panel">
         <div class="panel-title"><span>📒 Executed Agent Trades (Latest)</span></div>
@@ -315,34 +341,14 @@
       </div>
     </div>
 
-    <!-- Front Visible Live Chart (NIFTY / SENSEX) & Tick-by-Tick Live Option Chain -->
-    <div class="grid" style="margin-bottom:10px;">
-      <div class="panel">
-        <div class="panel-title">
-          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-            <span id="chartHeader">Live Spot &amp; VWAP Chart</span>
-            <button class="sm" onclick="setSymbol('NIFTY')">NIFTY Chart</button>
-            <button class="sm" onclick="setSymbol('SENSEX')">SENSEX Chart</button>
-          </div>
-          <span id="spotDisplay" style="font-size:13px; font-weight:700; color:var(--cyan);">Spot: --</span>
-        </div>
-        <canvas id="spotChart" width="760" height="210"></canvas>
-        <div class="level-strip">
-          <span class="lvl">OI Support: <strong id="lvlSup" class="pos">--</strong></span>
-          <span class="lvl">Session VWAP: <strong id="lvlVwap" style="color:#e879f9">--</strong></span>
-          <span class="lvl">Max Pain: <strong id="lvlMp" style="color:var(--amber)">--</strong></span>
-          <span class="lvl">OI Resistance: <strong id="lvlRes" class="neg">--</strong></span>
-          <span class="lvl">PCR: <strong id="lvlPcr">--</strong></span>
-          <span class="lvl">Expiry: <strong id="lvlExp">--</strong></span>
-        </div>
-      </div>
-
+    <!-- Clean Mobile View (Spot Chart Removed per User Request): Tick-by-Tick Live Option Chain -->
+    <div style="margin-bottom:10px;">
       <div class="panel">
         <div class="panel-title">
           <span>📊 Live Option Chain (Tick-by-Tick)</span>
           <span id="chainUpdated" style="font-size:11px; color:var(--green); font-weight:600;">⚡ Live Ticks</span>
         </div>
-        <div style="max-height:285px; overflow-y:auto;">
+        <div style="max-height:320px; overflow-y:auto;">
           <table>
             <thead>
               <tr><th>Buy</th><th>Call OI</th><th>CE LTP (Δ)</th><th class="center">Strike</th><th>PE LTP (Δ)</th><th>Put OI</th><th>Buy</th></tr>
@@ -693,8 +699,8 @@
       await refreshState();
     }
     async function applyOneLakhPro() {
-      if (!confirm("Switch Weekly Compounding Setup to ₹1,00,000 (Goal ₹5,000 | Rotate Brain ON | Sell ₹75k + Gamma ₹25k)?")) return;
-      await api("/api/one_lakh", { reset_trades: true, capital: 100000, gamma_pool: 25000, gamma_shot_budget: 6500, daily_goal: 5000, max_daily_loss: 5000, max_entries: 25 });
+      if (!confirm("Switch F1 Team Setup to ₹1,00,000 (Goal +₹7,500 | Loss Limit -₹15,000 | Sell ₹75k + Buy/Gamma ₹25k)?")) return;
+      await api("/api/one_lakh", { reset_trades: true, capital: 100000, gamma_pool: 25000, gamma_shot_budget: 6500, daily_goal: 7500, max_daily_loss: 15000, max_entries: 25, f1_team_enabled: true });
       await refreshState();
     }
     async function toggleAutoIndex() {
@@ -736,7 +742,7 @@
       if (!res.ok) alert(res.message || "Order blocked");
       await refreshState();
     }
-    async function manualExit() { await api("/api/exit", {}); await refreshState(); }
+    async function manualExit(slot = 1) { await api("/api/exit", { slot }); await refreshState(); }
     async function resetWallet() {
       if (!confirm("Reset virtual wallet to ₹75,000 (SAFE 75K)?")) return;
       await api("/api/reset", { capital: 75000 }); await refreshState();
@@ -1043,9 +1049,8 @@
       if (bt) renderBacktest(bt);
 
       const ch = s.chain;
-      document.getElementById("chartHeader").textContent = `${s.active_symbol} Spot Trend & OI Levels`;
       if (ch) {
-        document.getElementById("spotDisplay").textContent = `Spot: ${ch.spotLtp} | Fut: ${ch.futureLtp}`;
+        document.getElementById("spotDisplay").textContent = `${s.active_symbol} Spot: ${ch.spotLtp} | Fut: ${ch.futureLtp}`;
         document.getElementById("lvlSup").textContent = ch.maxPutOiStrike;
         const vwEl = document.getElementById("lvlVwap");
         vwEl.textContent = s.vwap ? `${s.vwap} (${s.vwap_bias})` : "--";
@@ -1057,9 +1062,14 @@
         document.getElementById("chainUpdated").textContent = "Updated: " + ch.updatedAt;
       }
 
-      renderChart(s.spot_history || [], ch);
+      const f1 = s.f1_telemetry || {};
+      const f1Badge = document.getElementById("f1PaceBadge");
+      const f1Radio = document.getElementById("f1RadioBar");
+      if (f1Badge) f1Badge.textContent = f1.pace_mode || "STANDBY";
+      if (f1Radio) f1Radio.textContent = f1.radio_call || "🎧 Waiting for F1 Engineer telemetry...";
       if (s.morning_briefing) renderMorning(s.morning_briefing);
-      renderPosition(s.open_position, Number((s.quant_regime || {}).open_pop_pct || 0));
+      renderSlotPosition("posContainer", s.open_position, 1, Number((s.quant_regime || {}).open_pop_pct || 0), "No open Sell trade (Car #1 scanning ₹75k Pool)");
+      renderSlotPosition("posContainer2", s.open_position_2, 2, 0, "No open Buy/Gamma trade (Car #2 scanning ₹25k Pool)");
       renderChain(ch);
       renderTrades(s.closed_trades || []);
       document.getElementById("lastDecisionTop").textContent = s.last_decision || "--";
@@ -1069,10 +1079,11 @@
       ).join("") || "No alerts yet.";
     }
 
-    function renderPosition(pos, popPct = 0) {
-      const box = document.getElementById("posContainer");
+    function renderSlotPosition(elId, pos, slotNum, popPct = 0, emptyText = "No open trade.") {
+      const box = document.getElementById(elId);
+      if (!box) return;
       if (!pos) {
-        box.innerHTML = 'No open paper trade. Turn on <strong>🤖 Agent: ON</strong> or click a test button inside Details.';
+        box.innerHTML = emptyText;
         return;
       }
       const cls = pos.unrealized_pnl >= 0 ? "pos" : "neg";
@@ -1088,7 +1099,7 @@
           </div>
           <div>
             <span class="${cls}" style="font-size:17px; font-weight:700;">${fmtInr(pos.unrealized_pnl)} (${pos.pnl_pct >= 0 ? "+" : ""}${pos.pnl_pct}%)</span>
-            <button class="btn-red sm" style="margin-left:10px;" onclick="manualExit()">Exit Now</button>
+            <button class="btn-red sm" style="margin-left:10px;" onclick="manualExit(${slotNum})">Exit Car #${slotNum}</button>
           </div>
         </div>
         <div style="margin-top:8px; color:var(--muted); font-size:12px;">
@@ -1157,70 +1168,6 @@
           <td class="${t.pnl >= 0 ? "pos" : "neg"}"><strong>${fmtInr(t.pnl)}</strong></td>
           <td style="font-size:11px; color:var(--muted)">${t.exit_reason}</td>
         </tr>`).join("");
-    }
-
-    function renderChart(hist, ch) {
-      const canvas = document.getElementById("spotChart");
-      const ctx = canvas.getContext("2d");
-      const W = canvas.width, H = canvas.height;
-      ctx.clearRect(0, 0, W, H);
-      if (!hist.length) {
-        ctx.fillStyle = "#64748b"; ctx.font = "13px Segoe UI";
-        ctx.fillText("Waiting for price ticks (use DEMO SIM when market is closed)...", 24, H / 2);
-        return;
-      }
-      const prices = hist.map(p => p.spot);
-      const vwaps = hist.map(p => p.vwap || p.spot);
-      const levels = [];
-      if (ch) {
-        if (ch.maxPutOiStrike) levels.push({ px: ch.maxPutOiStrike, color: "#22c55e", label: "SUP " + ch.maxPutOiStrike });
-        if (ch.maxPain) levels.push({ px: ch.maxPain, color: "#f59e0b", label: "MP " + ch.maxPain });
-        if (ch.maxCallOiStrike) levels.push({ px: ch.maxCallOiStrike, color: "#ef4444", label: "RES " + ch.maxCallOiStrike });
-      }
-      let minP = Math.min(...prices, ...vwaps), maxP = Math.max(...prices, ...vwaps);
-      for (const lv of levels) {
-        if (Math.abs(lv.px - prices[prices.length - 1]) < (prices[prices.length - 1] * 0.015)) {
-          minP = Math.min(minP, lv.px); maxP = Math.max(maxP, lv.px);
-        }
-      }
-      const pad = Math.max(10, (maxP - minP) * 0.15); minP -= pad; maxP += pad;
-      const yFor = px => H - 20 - ((px - minP) / Math.max(1, maxP - minP)) * (H - 34);
-
-      ctx.font = "11px Consolas";
-      for (const lv of levels) {
-        const y = yFor(lv.px);
-        if (y >= 10 && y <= H - 14) {
-          ctx.save(); ctx.setLineDash([5, 4]); ctx.strokeStyle = lv.color;
-          ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W - 80, y); ctx.stroke();
-          ctx.fillStyle = lv.color; ctx.fillText(lv.label, 8, y - 3); ctx.restore();
-        }
-      }
-      // Draw Session VWAP curve
-      ctx.save();
-      ctx.strokeStyle = "#e879f9"; ctx.lineWidth = 1.6; ctx.setLineDash([4, 3]); ctx.beginPath();
-      vwaps.forEach((v, i) => {
-        const x = 12 + (i / Math.max(1, hist.length - 1)) * (W - 95);
-        const y = yFor(v);
-        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-      });
-      ctx.stroke();
-      ctx.restore();
-
-      ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 2.2; ctx.beginPath();
-      hist.forEach((p, i) => {
-        const x = 12 + (i / Math.max(1, hist.length - 1)) * (W - 95);
-        const y = yFor(p.spot);
-        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-      });
-      ctx.stroke();
-
-      const lastV = vwaps[vwaps.length - 1], vy = yFor(lastV);
-      ctx.fillStyle = "#e879f9"; ctx.font = "bold 10px Consolas";
-      ctx.fillText("VWAP " + lastV.toFixed(0), Math.max(6, W - 165), Math.max(12, Math.min(H - 6, vy - 4)));
-
-      const last = prices[prices.length - 1], ly = yFor(last);
-      ctx.fillStyle = "#38bdf8"; ctx.fillRect(W - 82, ly - 9, 78, 18);
-      ctx.fillStyle = "#06101f"; ctx.font = "bold 11px Consolas"; ctx.fillText(last.toFixed(1), W - 77, ly + 4);
     }
 
     syncDrawerUi();

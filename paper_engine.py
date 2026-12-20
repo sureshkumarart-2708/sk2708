@@ -237,8 +237,21 @@ class PaperTradeEngine:
         self._next_exp_fetching: bool = False
         self._briefing_fetching: bool = False
         self.last_exit_ts: float = 0.0
+        self.last_exit_ts_2: float = 0.0
+        self.last_exit_reason: str = ""
+        self.last_exit_reason_2: str = ""
         self._kotak_backoff_until: float = 0.0
         self._last_idx_switch_ts: float = 0.0
+        self.f1_telemetry: Dict[str, Any] = {
+            "enabled": False,
+            "pace_mode": "STANDBY",
+            "radio_call": "Pit-Wall Standby",
+            "car1_status": "IDLE",
+            "car2_status": "IDLE",
+            "combined_unrel": 0.0,
+            "car1_unrel": 0.0,
+            "car2_unrel": 0.0,
+        }
         self.started_ts: float = time.time()
         self.last_scan_at: str = "--"
         self.agent_phase: str = "Initializing"
@@ -314,6 +327,7 @@ class PaperTradeEngine:
                 "day_ratchet_floor_inr": 0.0,
                 "day_ratchet_date": "",
                 "auto_index_switch": False,
+                "f1_team_enabled": False,
                 "gap_shield_enabled": True,
                 "gap_shield_pct": 0.8,
                 "realistic_execution_match": True,
@@ -326,6 +340,7 @@ class PaperTradeEngine:
                 "gamma_blast_enabled": False,
             },
             "open_position": None,
+            "open_position_2": None,
             "closed_trades": [],
             "signal_logs": [],
             "last_trade_date": datetime.now().strftime("%Y-%m-%d"),
@@ -346,18 +361,36 @@ class PaperTradeEngine:
         return data
 
     def _load_or_init_state(self, demo_mode: bool) -> Dict[str, Any]:
+        env_1l = os.getenv("DEFAULT_PROFILE", "").strip().upper() == "1L_PRO" and not demo_mode
         if STATE_FILE.exists():
             try:
                 data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and "cash" in data and "config" in data:
                     norm = self._normalize_state(data, demo_mode=demo_mode)
+                    # If run_healthcheck created a blank SAFE_75K placeholder before boot, upgrade cleanly to 1L_PRO!
+                    is_blank_default = (
+                        float(norm.get("starting_capital", 0)) == 75000.0
+                        and norm.get("strategy_mode") == "SAFE_75K"
+                        and not norm.get("closed_trades")
+                        and not norm.get("open_position")
+                    )
+                    if env_1l and is_blank_default:
+                        self.state = norm
+                        self.configure_one_lakh_pro(
+                            reset_trades=True,
+                            auto_index_switch=(os.getenv("AUTO_INDEX_SWITCH", "1").strip() in ("1", "true", "True")),
+                        )
+                        if os.getenv("AUTO_TRADE_ON_BOOT", "1").strip() in ("1", "true", "True"):
+                            self.state["auto_trade_enabled"] = True
+                            self._save_state_locked()
+                        return self.state
                     STATE_FILE.write_text(json.dumps(norm, indent=2), encoding="utf-8")
                     return norm
             except Exception:
                 pass
         fresh = self._default_state(demo_mode=demo_mode)
         STATE_FILE.write_text(json.dumps(fresh, indent=2), encoding="utf-8")
-        if os.getenv("DEFAULT_PROFILE", "").strip().upper() == "1L_PRO" and not demo_mode:
+        if env_1l:
             self.state = fresh
             self.configure_one_lakh_pro(
                 reset_trades=True,
@@ -518,9 +551,12 @@ class PaperTradeEngine:
             self.recalculate_compounding_locked()
 
     def _current_equity_locked(self) -> float:
-        pos = self.state.get("open_position")
-        unrealized = float(pos.get("unrealized_pnl", 0.0)) if pos else 0.0
-        return round(float(self.state.get("cash", 0.0)) + (float(pos["cost"]) + unrealized if pos else 0.0), 2)
+        locked = 0.0
+        for sk in ("open_position", "open_position_2"):
+            pos = self.state.get(sk)
+            if pos:
+                locked += float(pos.get("cost", 0.0)) + float(pos.get("unrealized_pnl", 0.0))
+        return round(float(self.state.get("cash", 0.0)) + locked, 2)
 
     def _active_lot_multiplier_locked(self, needed_unit_margin: float = 0.0) -> int:
         cfg = self.state.get("config", {})
@@ -560,8 +596,9 @@ class PaperTradeEngine:
         prog = round(min(100.0, max(0.0, ((eq - tier_floor) / 75000.0) * 100.0)), 1) if eq >= tier_floor else 0.0
         daily_pnl = self._daily_realized_pnl_locked()
         daily_goal = float(cfg.get("daily_profit_goal", 3750.0))
-        open_pos = self.state.get("open_position")
-        unrel = float(open_pos.get("unrealized_pnl", 0.0)) if open_pos else 0.0
+        p1 = self.state.get("open_position")
+        p2 = self.state.get("open_position_2")
+        unrel = (float(p1.get("unrealized_pnl", 0.0)) if p1 else 0.0) + (float(p2.get("unrealized_pnl", 0.0)) if p2 else 0.0)
         remaining_goal = round(max(0.0, daily_goal - daily_pnl), 2)
         return {
             "enabled": bool(cfg.get("auto_compounding", True)),
@@ -1114,6 +1151,7 @@ class PaperTradeEngine:
         cfg: dict,
         m: dict,
         standalone: bool = True,
+        slot_key: str = "open_position",
     ) -> bool:
         """Attempt Squeeze + VWAP + OI Short-Covering Gamma Blast Buy entry. Returns True if entered."""
         now_hhmm = datetime.now().strftime("%H:%M")
@@ -1181,7 +1219,8 @@ class PaperTradeEngine:
                 strike, ltp, qty, lots = pick
                 sc_tag = "🔥 CE SHORT-COVER" if inst["ce_oi_chg"] < 0 else f"Z={z_sc:+.2f}"
                 self._open_gamma_blast_position_locked(
-                    symbol, strike, "CE", ltp, qty, lots, f"{trig_tag} CE Gamma Blast ({sc_tag}, Rng {rng_show:.0f})", "AUTO"
+                    symbol, strike, "CE", ltp, qty, lots, f"{trig_tag} CE Gamma Blast ({sc_tag}, Rng {rng_show:.0f})", "AUTO",
+                    slot_key=slot_key,
                 )
                 return True
             if standalone:
@@ -1198,7 +1237,8 @@ class PaperTradeEngine:
                 strike, ltp, qty, lots = pick
                 sc_tag = "🔥 PE SHORT-COVER" if inst["pe_oi_chg"] < 0 else f"Z={z_sc:+.2f}"
                 self._open_gamma_blast_position_locked(
-                    symbol, strike, "PE", ltp, qty, lots, f"{trig_tag} PE Gamma Blast ({sc_tag}, Rng {rng_show:.0f})", "AUTO"
+                    symbol, strike, "PE", ltp, qty, lots, f"{trig_tag} PE Gamma Blast ({sc_tag}, Rng {rng_show:.0f})", "AUTO",
+                    slot_key=slot_key,
                 )
                 return True
             if standalone:
@@ -1357,10 +1397,11 @@ class PaperTradeEngine:
             )
 
     def _open_buy_position_locked(
-        self, symbol: str, strike: int, opt_type: str, ltp: float, qty: int, lots: int, reason: str, mode: str
+        self, symbol: str, strike: int, opt_type: str, ltp: float, qty: int, lots: int, reason: str, mode: str,
+        slot_key: str = "open_position", driver: Optional[str] = None,
     ) -> Tuple[bool, str]:
-        if self.state.get("open_position") is not None:
-            return False, "An open paper position already exists"
+        if self.state.get(slot_key) is not None:
+            return False, f"An open paper position already exists in {slot_key}"
         cost = round(ltp * qty, 2)
         cash = float(self.state["cash"])
         if cost > cash:
@@ -1378,10 +1419,13 @@ class PaperTradeEngine:
         m["entries_executed"] = int(m.get("entries_executed", 0)) + 1
         key = "auto_entries" if mode == "AUTO" else "manual_entries"
         m[key] = int(m.get(key, 0)) + 1
-        self.agent_phase = f"Managing {contract} (Watching T1/T2 & SL)"
-        self.state["open_position"] = {
-            "id": f"PT-{int(time.time())}",
+        drv = driver or ("BUY_DRIVER" if slot_key == "open_position_2" else "PRIMARY")
+        if slot_key == "open_position":
+            self.agent_phase = f"Managing {contract} (Watching T1/T2 & SL)"
+        self.state[slot_key] = {
+            "id": f"PT-{int(time.time())}{'-B2' if slot_key == 'open_position_2' else ''}",
             "kind": "BUY_OPTION",
+            "driver": drv,
             "date": datetime.now().strftime("%Y-%m-%d"),
             "symbol": symbol,
             "contract": contract,
@@ -1391,6 +1435,7 @@ class PaperTradeEngine:
             "initial_qty": int(qty),
             "lot_size": self.lot_sizes[symbol],
             "lots": int(lots),
+            "entry_ts": time.time(),
             "entry_time": now_t,
             "entry_ltp": ltp,
             "current_ltp": ltp,
@@ -1407,10 +1452,10 @@ class PaperTradeEngine:
             "reason": reason,
             "mode": mode,
         }
-        self._log_signal_locked(f"BUY {contract} x{qty} @ Rs.{ltp:.2f} | T1 {t1_ltp} | T2 {t2_ltp} | SL {sl_ltp}")
+        self._log_signal_locked(f"[{drv}] BUY {contract} x{qty} @ Rs.{ltp:.2f} | T1 {t1_ltp} | T2 {t2_ltp} | SL {sl_ltp}")
         self._save_state_locked()
         self._notify(
-            f"🟢 PAPER ENTRY ({mode})\n"
+            f"🟢 PAPER ENTRY ({mode} · {drv})\n"
             f"Time: {now_t}\n"
             f"Call/Put: {contract} ({lots} Lot / Qty {qty})\n"
             f"Buy @ Rs.{ltp:.2f} (Cost: Rs.{cost:,.0f})\n"
@@ -1420,11 +1465,12 @@ class PaperTradeEngine:
         return True, "Paper Buy order placed"
 
     def _open_gamma_blast_position_locked(
-        self, symbol: str, strike: int, opt_type: str, ltp: float, qty: int, lots: int, reason: str, mode: str
+        self, symbol: str, strike: int, opt_type: str, ltp: float, qty: int, lots: int, reason: str, mode: str,
+        slot_key: str = "open_position", driver: Optional[str] = None,
     ) -> Tuple[bool, str]:
-        """Open fixed-budget (~Rs.5.5k) Gamma Blast position with uncapped 2x-5x Rocket Trailing SL."""
-        if self.state.get("open_position") is not None:
-            return False, "An open paper position already exists"
+        """Open fixed-budget Gamma Blast position with uncapped 2x-5x Rocket Trailing SL."""
+        if self.state.get(slot_key) is not None:
+            return False, f"An open paper position already exists in {slot_key}"
         cost = round(ltp * qty, 2)
         cash = float(self.state["cash"])
         if cost > cash:
@@ -1442,10 +1488,13 @@ class PaperTradeEngine:
         m["entries_executed"] = int(m.get("entries_executed", 0)) + 1
         key = "auto_entries" if mode == "AUTO" else "manual_entries"
         m[key] = int(m.get(key, 0)) + 1
-        self.agent_phase = f"⚡ Riding {contract} ({lots}L @ ₹{ltp:.1f} | Cost ₹{cost:,.0f} -> Chasing 2x-5x)"
-        self.state["open_position"] = {
-            "id": f"GB-{int(time.time())}",
+        drv = driver or ("BUY_DRIVER" if slot_key == "open_position_2" else "PRIMARY")
+        if slot_key == "open_position":
+            self.agent_phase = f"⚡ Riding {contract} ({lots}L @ ₹{ltp:.1f} | Cost ₹{cost:,.0f} -> Chasing 2x-5x)"
+        self.state[slot_key] = {
+            "id": f"GB-{int(time.time())}{'-B2' if slot_key == 'open_position_2' else ''}",
             "kind": "GAMMA_BLAST",
+            "driver": drv,
             "gamma_mode": True,
             "deduct_charges": True,
             "date": datetime.now().strftime("%Y-%m-%d"),
@@ -1702,10 +1751,11 @@ class PaperTradeEngine:
         return True, "Iron Butterfly placed"
 
     def _open_debit_spread_position_locked(
-        self, symbol: str, ds: Dict[str, Any], reason: str, mode: str
+        self, symbol: str, ds: Dict[str, Any], reason: str, mode: str,
+        slot_key: str = "open_position", driver: Optional[str] = None,
     ) -> Tuple[bool, str]:
-        if self.state.get("open_position") is not None:
-            return False, "An open paper position already exists"
+        if self.state.get(slot_key) is not None:
+            return False, f"An open paper position already exists in {slot_key}"
         unit_cost = float(ds["cost"])
         lot_mult = self._active_lot_multiplier_locked(unit_cost) if mode == "AUTO" else 1
         cost = round(unit_cost * lot_mult, 2)
@@ -1727,10 +1777,14 @@ class PaperTradeEngine:
         m["entries_executed"] = int(m.get("entries_executed", 0)) + 1
         key = "auto_entries" if mode == "AUTO" else "manual_entries"
         m[key] = int(m.get(key, 0)) + 1
-        self.agent_phase = f"Managing {contract} (T1 {t1_val} / T2 {t2_val})"
-        self.state["open_position"] = {
-            "id": f"DS-{int(time.time())}",
+        drv = driver or ("BUY_DRIVER" if slot_key == "open_position_2" else "PRIMARY")
+        if slot_key == "open_position":
+            self.agent_phase = f"Managing {contract} (T1 {t1_val} / T2 {t2_val})"
+        self.state[slot_key] = {
+            "id": f"DS-{int(time.time())}{'-B2' if slot_key == 'open_position_2' else ''}",
             "kind": "DEBIT_SPREAD",
+            "driver": drv,
+            "entry_ts": time.time(),
             "deduct_charges": True,
             "direction": ds["direction"],
             "date": datetime.now().strftime("%Y-%m-%d"),
@@ -1875,8 +1929,8 @@ class PaperTradeEngine:
         self._notify(f"💥 EVENT LONG STRADDLE ({mode})\n{contract} x{qty} | Comb Rs.{comb:.2f}\n🎯 T1 {t1_val} | 🏆 T2 {t2_val} | 🛑 SL {sl_val}")
         return True, "Long Straddle placed"
 
-    def _update_open_position_locked(self, chain: dict, symbol: str) -> None:
-        pos = self.state.get("open_position")
+    def _update_open_position_locked(self, chain: dict, symbol: str, slot_key: str = "open_position") -> None:
+        pos = self.state.get(slot_key)
         if not pos or pos["symbol"] != symbol:
             return
 
@@ -1917,7 +1971,7 @@ class PaperTradeEngine:
                 exit_reason = f"TIME_EXIT_{self.state['config']['square_off_hhmm']}"
 
             if exit_reason:
-                self._close_position_locked(exit_ltp=cur_val, reason=exit_reason)
+                self._close_position_locked(exit_ltp=cur_val, reason=exit_reason, slot_key=slot_key)
             return
 
         if pos.get("kind") == "DEBIT_SPREAD":
@@ -1951,7 +2005,7 @@ class PaperTradeEngine:
             elif not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") >= str(self.state["config"].get("square_off_hhmm", "15:15")):
                 exit_reason = f"TIME_EXIT_{self.state['config']['square_off_hhmm']}"
             if exit_reason:
-                self._close_position_locked(exit_ltp=cur_val, reason=exit_reason)
+                self._close_position_locked(exit_ltp=cur_val, reason=exit_reason, slot_key=slot_key)
             return
 
         if pos.get("kind") == "CALENDAR":
@@ -1977,7 +2031,7 @@ class PaperTradeEngine:
             elif not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") >= str(self.state["config"].get("square_off_hhmm", "15:15")):
                 exit_reason = f"TIME_EXIT_{self.state['config']['square_off_hhmm']}"
             if exit_reason:
-                self._close_position_locked(exit_ltp=cur_val, reason=exit_reason)
+                self._close_position_locked(exit_ltp=cur_val, reason=exit_reason, slot_key=slot_key)
             return
 
         if pos.get("kind") == "LONG_STRADDLE":
@@ -2007,7 +2061,7 @@ class PaperTradeEngine:
             elif not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") >= str(self.state["config"].get("square_off_hhmm", "15:15")):
                 exit_reason = f"TIME_EXIT_{self.state['config']['square_off_hhmm']}"
             if exit_reason:
-                self._close_position_locked(exit_ltp=cur_val, reason=exit_reason)
+                self._close_position_locked(exit_ltp=cur_val, reason=exit_reason, slot_key=slot_key)
             return
 
         if pos.get("kind") == "CREDIT_SPREAD":
@@ -2065,7 +2119,7 @@ class PaperTradeEngine:
                 exit_reason = f"TIME_EXIT_{self.state['config']['square_off_hhmm']}"
 
             if exit_reason:
-                self._close_position_locked(exit_ltp=cur_val, reason=exit_reason)
+                self._close_position_locked(exit_ltp=cur_val, reason=exit_reason, slot_key=slot_key)
             return
 
         if pos.get("kind") == "GAMMA_BLAST":
@@ -2117,7 +2171,7 @@ class PaperTradeEngine:
                 exit_reason = "GAMMA_EOD_15:24"
 
             if exit_reason:
-                self._close_position_locked(exit_ltp=live_ltp, reason=exit_reason)
+                self._close_position_locked(exit_ltp=live_ltp, reason=exit_reason, slot_key=slot_key)
             return
 
         # Standard Option Buying (with T1 partial/trail -> T2 full exit)
@@ -2205,12 +2259,12 @@ class PaperTradeEngine:
                 exit_reason = f"TIME_EXIT_{sq_hhmm}"
 
         if exit_reason:
-            self._close_position_locked(exit_ltp=live_ltp, reason=exit_reason)
+            self._close_position_locked(exit_ltp=live_ltp, reason=exit_reason, slot_key=slot_key)
 
-    def _close_position_locked(self, exit_ltp: Optional[float], reason: str) -> Tuple[bool, str]:
-        pos = self.state.get("open_position")
+    def _close_position_locked(self, exit_ltp: Optional[float], reason: str, slot_key: str = "open_position") -> Tuple[bool, str]:
+        pos = self.state.get(slot_key)
         if not pos:
-            return False, "No open paper position"
+            return False, f"No open paper position in {slot_key}"
 
         px = float(exit_ltp if exit_ltp and exit_ltp > 0 else pos["current_ltp"])
         qty = int(pos["qty"])
@@ -2277,18 +2331,23 @@ class PaperTradeEngine:
             "pnl": pnl,
             "exit_reason": reason,
             "mode": pos["mode"],
+            "driver": pos.get("driver", "PRIMARY"),
         }
         self.state.setdefault("closed_trades", []).insert(0, closed)
         del self.state["closed_trades"][100:]
-        self.state["open_position"] = None
-        self.last_exit_ts = time.time()
-        self.last_exit_reason = reason
+        self.state[slot_key] = None
+        if slot_key == "open_position_2":
+            self.last_exit_ts_2 = time.time()
+            self.last_exit_reason_2 = reason
+        else:
+            self.last_exit_ts = time.time()
+            self.last_exit_reason = reason
+            self.agent_phase = f"Exited {closed['contract']} ({reason}) - Cooling down"
         m = self.state.setdefault("metrics", {})
         if "TARGET_2" in reason:
             m["t2_hits"] = int(m.get("t2_hits", 0)) + 1
         elif "STOP_LOSS" in reason or "TRAILING_SL" in reason:
             m["sl_hits"] = int(m.get("sl_hits", 0)) + 1
-        self.agent_phase = f"Exited {closed['contract']} ({reason}) - Cooling down"
 
         self._append_trade_csv(closed)
         daily_tot = self._daily_realized_pnl_locked()
@@ -2386,6 +2445,13 @@ class PaperTradeEngine:
                             if cur_tk > 0:
                                 ch["spotLtp"] = cur_tk
                         self.latest_chains[symbol] = ch
+                        sp = float(ch.get("spotLtp") or 0.0)
+                        if sp > 0 and (bool(self.state.get("demo_mode")) or self.is_live_market_open()):
+                            self._update_opening_range_locked(symbol, sp, track=True)
+                            vw = self._update_session_vwap_locked(symbol, sp, track_vwap=True)
+                            self.spot_histories[symbol].append(
+                                {"ts": int(time.time()), "time": ch.get("updatedAt", ""), "spot": sp, "vwap": vw, "pcr": float(ch.get("pcr") or 0.0)}
+                            )
             except Exception:
                 pass
             finally:
@@ -3066,6 +3132,217 @@ class PaperTradeEngine:
         self.agent_phase = f"Scanning {symbol} [{strat}] | Spot {spot_now} ({vwap_pos} VWAP {vwap}) | d={spot_chg:+.1f} | PCR {pcr}"
         self._log_signal_locked(f"SCAN {symbol} [{strat}]: Spot {spot_now} ({vwap_pos} VWAP {vwap}, d={spot_chg:+.1f}), PCR {pcr}")
 
+    def _evaluate_f1_team_locked(self, primary_sym: str) -> None:
+        """3-Agent F1 Team: Car #1 SELL_DRIVER (75k) + Car #2 BUY_DRIVER (25k) + Agent #3 F1_RACE_ENGINEER."""
+        cfg = self.state["config"]
+        m = self.state.setdefault("metrics", {})
+        daily_pnl, day_floor = self._update_day_ratchet_locked()
+        goal = float(cfg.get("daily_profit_goal", 7500.0))
+        max_loss = float(cfg.get("max_daily_loss", 15000.0))
+        p1 = self.state.get("open_position")
+        p2 = self.state.get("open_position_2")
+        u1 = float(p1.get("unrealized_pnl", 0.0)) if p1 else 0.0
+        u2 = float(p2.get("unrealized_pnl", 0.0)) if p2 else 0.0
+        comb_unrel = round(u1 + u2, 2)
+        comb_day = round(daily_pnl + comb_unrel, 2)
+        remaining = round(max(0.0, goal - daily_pnl), 2)
+
+        def _box_both(reason: str) -> None:
+            for sk in ("open_position", "open_position_2"):
+                op = self.state.get(sk)
+                if op:
+                    self._close_position_locked(exit_ltp=float(op.get("current_ltp") or op["entry_ltp"]), reason=reason, slot_key=sk)
+
+        # Agent #3 (F1 Race Engineer): Combined Goal, Master SL, and Day Ratchet Enforcement
+        if daily_pnl >= goal or (remaining > 0.0 and comb_unrel >= remaining + (120.0 if (p1 and p2) else 90.0)):
+            _box_both("GOAL_SNIPER_EXIT")
+            self.f1_telemetry = {
+                "enabled": True,
+                "pace_mode": "CHECKERED_FLAG_GOAL",
+                "radio_call": f"🏆 GOAL Rs.{goal:,.0f} REACHED! Both Cars Boxed (+Rs.{self._daily_realized_pnl_locked():,.0f})",
+                "car1_status": "BOXED",
+                "car2_status": "BOXED",
+                "combined_unrel": 0.0,
+                "car1_unrel": 0.0,
+                "car2_unrel": 0.0,
+            }
+            self.agent_phase = self.f1_telemetry["radio_call"]
+            return
+
+        if daily_pnl <= -max_loss or comb_day <= -max_loss:
+            _box_both("MASTER_RISK_LOCK")
+            self.f1_telemetry = {
+                "enabled": True,
+                "pace_mode": "RED_FLAG_RISK",
+                "radio_call": f"🛑 RED FLAG: Master Risk -Rs.{max_loss:,.0f} Hit (Day Rs.{self._daily_realized_pnl_locked():+,.0f})",
+                "car1_status": "RED_FLAG",
+                "car2_status": "RED_FLAG",
+                "combined_unrel": 0.0,
+                "car1_unrel": 0.0,
+                "car2_unrel": 0.0,
+            }
+            self._record_skip_locked(self.f1_telemetry["radio_call"])
+            return
+
+        if day_floor > 0.0 and ((daily_pnl <= day_floor) or (comb_day <= day_floor - 100.0 and daily_pnl > day_floor)):
+            if comb_day <= day_floor - 100.0:
+                _box_both("DAY_RATCHET_LOCK")
+            self.f1_telemetry = {
+                "enabled": True,
+                "pace_mode": "GREEN_FLOOR_LOCKED",
+                "radio_call": f"🛡️ GREEN DAY LOCKED: Floor +Rs.{day_floor:,.0f} Protected",
+                "car1_status": "LOCKED",
+                "car2_status": "LOCKED",
+                "combined_unrel": comb_unrel,
+                "car1_unrel": u1,
+                "car2_unrel": u2,
+            }
+            self._record_skip_locked(self.f1_telemetry["radio_call"])
+            return
+
+        if not self.state.get("auto_trade_enabled"):
+            self.f1_telemetry.update({"enabled": True, "pace_mode": "PIT_PAUSED", "radio_call": "Pit-Wall Paused (Agent OFF)", "combined_unrel": comb_unrel, "car1_unrel": u1, "car2_unrel": u2})
+            self.agent_phase = "Paused (Auto Engine OFF - Monitoring Feed Only)"
+            return
+        if not self.state.get("demo_mode") and not self.is_live_market_open():
+            self.f1_telemetry.update({"enabled": True, "pace_mode": "GRID_WAIT", "radio_call": "Pre-Market Grid (Entries start 09:16 IST)", "combined_unrel": comb_unrel, "car1_unrel": u1, "car2_unrel": u2})
+            self.agent_phase = "Market Closed / Pre-Market Wait (Auto-entries start 09:16 IST)"
+            return
+
+        pace_mode = "PUSH_FULL" if remaining > goal * 0.60 else ("PRECISION_CRUISE" if remaining > goal * 0.20 else "FINISH_SNIPER")
+        buy_conv_req = 68 if pace_mode == "PUSH_FULL" else 74
+
+        trades_today = self._trades_today_locked()
+        auto_entries = {t["id"].split("-T1")[0] for t in trades_today if t.get("mode") == "AUTO"}
+        max_e = int(cfg.get("max_auto_trades_per_day", 25))
+        if len(auto_entries) >= max_e:
+            self.f1_telemetry.update({"enabled": True, "pace_mode": "MAX_LAPS", "radio_call": f"Max Entries ({len(auto_entries)}/{max_e}) reached", "combined_unrel": comb_unrel, "car1_unrel": u1, "car2_unrel": u2})
+            self._record_skip_locked(f"AGY_QUANT COMPLETE: Max {max_e} entries reached today")
+            return
+
+        now_ts = time.time()
+        scan_syms = [primary_sym, "SENSEX" if primary_sym == "NIFTY" else "NIFTY"]
+        avail_cash = float(self.state["cash"])
+        sell_cap = float(cfg.get("selling_pool_inr", 75000.0))
+        gamma_cap = float(cfg.get("gamma_pool_inr", 25000.0))
+
+        # Rank both NIFTY & SENSEX setups
+        cand_list: List[Tuple[int, str, dict, float, float, dict, dict, dict]] = []
+        for s in scan_syms:
+            ch_s = self.latest_chains.get(s)
+            if not ch_s or not ch_s.get("strikes") or len(self.spot_histories[s]) < 4:
+                continue
+            gs = self._evaluate_gap_expiry_shield_locked(s)
+            if gs["blocked"]:
+                continue
+            sp = float(ch_s.get("spotLtp") or 0.0)
+            vw = float(self.vwap_acc[s]["val"] or sp)
+            z = self._compute_spot_zscore_locked(s, sp, vw)
+            inst = self._evaluate_institutional_secrets_locked(s, ch_s)
+            conv = self._compute_quant_conviction_locked(s, ch_s, sp, vw, z, inst)
+            cand_list.append((int(conv["score"]), s, ch_s, sp, vw, {"z": z}, inst, conv))
+        cand_list.sort(key=lambda x: x[0], reverse=True)
+
+        # Car #1: SELL_DRIVER (Slot 1: open_position, Budget <= Rs.75k Pool)
+        sell_cool = 5.0 if getattr(self, "last_exit_reason", "") in ("STALL_PROFIT_HARVEST", "TRAILING_PROFIT_LOCK", "TARGET_2_HIT", "VWAP_FLIP_EXIT") else 15.0
+        if self.state.get("demo_mode"):
+            sell_cool = min(sell_cool, float(cfg.get("demo_cooldown_sec", 10)))
+        if self.state.get("open_position") is None and (not self.last_exit_ts or (now_ts - self.last_exit_ts) >= sell_cool):
+            sell_avail = min(avail_cash, sell_cap)
+            for conv_sc, s, ch_s, sp, vw, zp, inst, conv in cand_list:
+                z = zp["z"]
+                mtf = self.mtf_trends.get(s)
+                al = mtf.get("alignment", "MIXED_SIDEWAYS") if mtf else "MIXED_SIDEWAYS"
+                # Trend-aligned Credit Sell (Bull Put / Bear Call)
+                if sp > vw and conv_sc >= 45 and al != "STRONG_BEAR" and not inst["bull_trap"]:
+                    pick_sp = self._pick_credit_spread(s, ch_s, "BULL_PUT", sell_avail, min_credit=16.0)
+                    if pick_sp:
+                        m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                        self._open_spread_position_locked(s, pick_sp, f"F1 SELL BULL_PUT ({s} Z={z:+.2f}, Conv={conv_sc})", "AUTO", smart=True)
+                        self.state["open_position"]["driver"] = "SELL_DRIVER"
+                        avail_cash = float(self.state["cash"])
+                        break
+                elif sp < vw and conv_sc >= 45 and al != "STRONG_BULL" and not inst["bear_trap"]:
+                    pick_sp = self._pick_credit_spread(s, ch_s, "BEAR_CALL", sell_avail, min_credit=16.0)
+                    if pick_sp:
+                        m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                        self._open_spread_position_locked(s, pick_sp, f"F1 SELL BEAR_CALL ({s} Z={z:+.2f}, Conv={conv_sc})", "AUTO", smart=True)
+                        self.state["open_position"]["driver"] = "SELL_DRIVER"
+                        avail_cash = float(self.state["cash"])
+                        break
+                elif abs(z) < 0.55 and len([t for t in trades_today if "FLY" in str(t.get("contract", ""))]) < 4:
+                    fly = self._pick_iron_fly(s, ch_s, sell_avail)
+                    if fly:
+                        m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                        self._open_iron_fly_position_locked(s, fly, f"F1 SELL IRON_FLY ({s} Z={z:+.2f})", "AUTO")
+                        self.state["open_position"]["driver"] = "SELL_DRIVER"
+                        avail_cash = float(self.state["cash"])
+                        break
+
+        # Car #2: BUY_DRIVER (Slot 2: open_position_2, Dedicated Rs.25k Gamma/Buy Pool — Independent!)
+        buy_cool = 5.0
+        if self.state.get("open_position_2") is None and (not self.last_exit_ts_2 or (now_ts - self.last_exit_ts_2) >= buy_cool):
+            buy_avail = min(avail_cash, gamma_cap)
+            entered_car2 = False
+            # Pass 1: Gamma Blast Rocket across NIFTY & SENSEX
+            if cfg.get("gamma_blast_enabled", True) and buy_avail >= 2000.0:
+                for _, s, ch_s, sp, vw, _, _, _ in cand_list:
+                    h_s = list(self.spot_histories[s])
+                    sp_prev = float(h_s[-4]["spot"])
+                    if self._try_gamma_blast_signal_locked(
+                        s, ch_s, h_s, sp, sp_prev, sp > vw, sp < vw, vw, cfg, m, standalone=False, slot_key="open_position_2"
+                    ):
+                        entered_car2 = True
+                        break
+            # Pass 2: Conviction >= buy_conv_req (Call/Put Buy or Debit Spread) across NIFTY & SENSEX
+            if not entered_car2 and buy_avail >= 1200.0:
+                for conv_sc, s, ch_s, sp, vw, zp, inst, conv in cand_list:
+                    if conv_sc < buy_conv_req:
+                        continue
+                    z = zp["z"]
+                    mtf = self.mtf_trends.get(s)
+                    al = mtf.get("alignment", "MIXED_SIDEWAYS") if mtf else "MIXED_SIDEWAYS"
+                    want_ce = sp > vw and al != "STRONG_BEAR" and not inst["bull_trap"] and conv["direction"] == "BULL"
+                    want_pe = sp < vw and al != "STRONG_BULL" and not inst["bear_trap"] and conv["direction"] == "BEAR"
+                    if want_ce or want_pe:
+                        ot = "CE" if want_ce else "PE"
+                        ds_dir = "BULL_CALL" if want_ce else "BEAR_PUT"
+                        pick = self._pick_buy_strike_and_lots(s, ch_s, ot, buy_avail, min(buy_avail, float(cfg.get("gamma_budget_inr", 6500.0)) * 2.0))
+                        if pick:
+                            strike, ltp, qty, _ = pick
+                            lot_q = self.lot_sizes[s]
+                            if (ltp * lot_q) <= buy_avail:
+                                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                                self._open_buy_position_locked(s, strike, ot, ltp, lot_q, 1, f"F1 BUY {ot} ({s} Conv={conv_sc}/100, {pace_mode})", "AUTO", slot_key="open_position_2", driver="BUY_DRIVER")
+                                entered_car2 = True
+                                break
+                        ds = self._pick_debit_spread(s, ch_s, ds_dir, buy_avail)
+                        if ds and float(ds["net_debit"]) >= 32.0:
+                            m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                            self._open_debit_spread_position_locked(s, ds, f"F1 BUY {ds_dir} ({s} Conv={conv_sc}/100)", "AUTO", slot_key="open_position_2", driver="BUY_DRIVER")
+                            break
+
+        p1 = self.state.get("open_position")
+        p2 = self.state.get("open_position_2")
+        u1 = float(p1.get("unrealized_pnl", 0.0)) if p1 else 0.0
+        u2 = float(p2.get("unrealized_pnl", 0.0)) if p2 else 0.0
+        c1_st = f"{p1['contract']} ({u1:+.0f})" if p1 else "SCANNING SELL (75k)"
+        c2_st = f"{p2['contract']} ({u2:+.0f})" if p2 else f"SCANNING BUY/GAMMA (Conv>={buy_conv_req})"
+        top_conv = cand_list[0][0] if cand_list else 0
+        top_sym = cand_list[0][1] if cand_list else primary_sym
+        radio = f"🎧 {pace_mode} | Left Rs.{remaining:,.0f} (SL -Rs.{max_loss:,.0f}) | Top {top_sym} {top_conv}/100"
+        self.f1_telemetry = {
+            "enabled": True,
+            "pace_mode": pace_mode,
+            "radio_call": radio,
+            "car1_status": c1_st,
+            "car2_status": c2_st,
+            "combined_unrel": round(u1 + u2, 2),
+            "car1_unrel": u1,
+            "car2_unrel": u2,
+        }
+        self.agent_phase = f"🏁 F1 TEAM [{pace_mode}] | Car1: {c1_st} | Car2: {c2_st}"
+
     def _maybe_auto_switch_symbol_locked(self, cur_sym: str) -> str:
         """Skill #3: Switch to other index only on clear High-Conviction (>=80 vs +15 edge) breakout."""
         cfg = self.state.get("config", {})
@@ -3173,10 +3450,18 @@ class PaperTradeEngine:
                         }
                     )
                 try:
-                    self._update_open_position_locked(chain, symbol)
-                    active_sym = self._maybe_auto_switch_symbol_locked(symbol)
-                    active_chain = self.latest_chains.get(active_sym) or chain
-                    self._evaluate_auto_signal_locked(active_sym, active_chain)
+                    for sk in ("open_position", "open_position_2"):
+                        op = self.state.get(sk)
+                        if op:
+                            ch_slot = self.latest_chains.get(op["symbol"]) or (chain if op["symbol"] == symbol else None)
+                            if ch_slot:
+                                self._update_open_position_locked(ch_slot, op["symbol"], slot_key=sk)
+                    if self.state["config"].get("f1_team_enabled") and self.state.get("strategy_mode") == "AGY_QUANT":
+                        self._evaluate_f1_team_locked(symbol)
+                    else:
+                        active_sym = self._maybe_auto_switch_symbol_locked(symbol)
+                        active_chain = self.latest_chains.get(active_sym) or chain
+                        self._evaluate_auto_signal_locked(active_sym, active_chain)
                 except Exception as exc:
                     self._log_signal_locked(f"SAFE SCAN GUARD ({type(exc).__name__}): {exc}")
             else:
@@ -3198,10 +3483,20 @@ class PaperTradeEngine:
                 self._refresh_mtf_async(symbol)
             if not demo and (time.time() - self.next_exp_ts.get(symbol, 0.0)) > 180.0:
                 self._refresh_next_expiry_async(symbol)
-            if not demo and (time.time() - self.secondary_chain_ts) > 12.0:
+            sec_iv = 4.0 if self.state["config"].get("f1_team_enabled") else 12.0
+            if not demo and (time.time() - self.secondary_chain_ts) > sec_iv:
                 self.secondary_chain_ts = time.time()
                 other_sym = "SENSEX" if symbol == "NIFTY" else "NIFTY"
                 self._refresh_secondary_chain_async(other_sym)
+            elif demo and self.state["config"].get("f1_team_enabled"):
+                other_sym = "SENSEX" if symbol == "NIFTY" else "NIFTY"
+                ch_o = self.demo_sim.next_snapshot(other_sym)
+                if ch_o and float(ch_o.get("spotLtp") or 0.0) > 0:
+                    sp_o = float(ch_o["spotLtp"])
+                    self.latest_chains[other_sym] = ch_o
+                    self._update_opening_range_locked(other_sym, sp_o, track=True)
+                    vw_o = self._update_session_vwap_locked(other_sym, sp_o, track_vwap=True)
+                    self.spot_histories[other_sym].append({"ts": int(time.time()), "time": ch_o.get("updatedAt", ""), "spot": sp_o, "vwap": vw_o, "pcr": float(ch_o.get("pcr") or 0.0)})
             if demo and chain:
                 if hasattr(self, "kotak_bridge"):
                     with self.kotak_bridge.lock:
@@ -3293,9 +3588,10 @@ class PaperTradeEngine:
             chosen_strike, ltp, qty, lots = pick
             return self._open_buy_position_locked(symbol, chosen_strike, opt, ltp, qty, lots, "Manual Test Buy", "MANUAL")
 
-    def exit_manual(self) -> Tuple[bool, str]:
+    def exit_manual(self, slot: int = 1) -> Tuple[bool, str]:
+        sk = "open_position_2" if int(slot) == 2 else "open_position"
         with self.lock:
-            return self._close_position_locked(exit_ltp=None, reason="MANUAL_EXIT")
+            return self._close_position_locked(exit_ltp=None, reason="MANUAL_EXIT", slot_key=sk)
 
     def set_controls(
         self,
@@ -3495,12 +3791,13 @@ class PaperTradeEngine:
         capital: float = 100000.0,
         gamma_pool: float = 25000.0,
         gamma_shot_budget: float = 6500.0,
-        daily_goal: float = 5000.0,
-        max_daily_loss: float = 5000.0,
+        daily_goal: float = 7500.0,
+        max_daily_loss: float = 15000.0,
         max_entries: int = 25,
         auto_index_switch: bool = True,
+        f1_team_enabled: bool = True,
     ) -> dict:
-        """Weekly Rs.1,00,000 Compounding Setup: Rs.75k Selling Core (1 Lot) + Rs.25k Gamma Blast + 3 Agent Skills."""
+        """Weekly Rs.1,00,000 F1 Multi-Agent Team: Car #1 Sell (75k) + Car #2 Buy/Gamma (25k) + Agent #3 Race Engineer."""
         cap = max(75000.0, round(float(capital), 2))
         g_pool = max(5000.0, min(cap * 0.5, round(float(gamma_pool), 2)))
         s_pool = round(cap - g_pool, 2)
@@ -3515,8 +3812,7 @@ class PaperTradeEngine:
                 self.state["cash"] = cap
             else:
                 realized = float(self.state.get("realized_pnl", 0.0))
-                open_pos = self.state.get("open_position")
-                locked_cost = float(open_pos["cost"]) if open_pos else 0.0
+                locked_cost = sum(float(self.state[k]["cost"]) for k in ("open_position", "open_position_2") if self.state.get(k))
                 self.state["cash"] = round(cap + realized - locked_cost, 2)
             self.state["starting_capital"] = cap
             self.state["strategy_mode"] = "AGY_QUANT"
@@ -3533,6 +3829,7 @@ class PaperTradeEngine:
             cfg["day_ratchet_floor_inr"] = 0.0
             cfg["day_ratchet_date"] = datetime.now().strftime("%Y-%m-%d")
             cfg["auto_index_switch"] = bool(auto_index_switch)
+            cfg["f1_team_enabled"] = bool(f1_team_enabled)
             cfg["trailing_lock_enabled"] = True
             cfg["trailing_lock_trigger_inr"] = 420.0
             cfg["trailing_lock_min_floor_inr"] = 220.0
@@ -3548,8 +3845,8 @@ class PaperTradeEngine:
             cfg["safe_75k_sl_inr"] = 950.0
             self.recalculate_compounding_locked()
             self._log_signal_locked(
-                f"WEEKLY 1L PRO -> Cap Rs.{cap:,.0f} (Selling Rs.{s_pool:,.0f} + Gamma Rs.{g_pool:,.0f}) | "
-                f"Goal +Rs.{cfg['daily_profit_goal']:,.0f} (DayRatchet+Rotate+AutoIdx={'ON' if cfg['auto_index_switch'] else 'OFF'}) | SL -Rs.{cfg['max_daily_loss']:,.0f}"
+                f"🏁 F1 1L PRO -> Cap Rs.{cap:,.0f} (Car1 Sell Rs.{s_pool:,.0f} + Car2 Buy/Gamma Rs.{g_pool:,.0f}) | "
+                f"Goal +Rs.{cfg['daily_profit_goal']:,.0f} | Max Loss -Rs.{cfg['max_daily_loss']:,.0f} | F1 Engineer={'ON' if f1_team_enabled else 'OFF'}"
             )
             self._save_state_locked()
             return self.get_snapshot_locked()
@@ -3700,8 +3997,12 @@ class PaperTradeEngine:
         wins = sum(1 for t in closed if float(t.get("pnl", 0.0)) > 0)
         win_rate = round((wins / len(closed)) * 100.0, 1) if closed else 0.0
         pos = self.state.get("open_position")
-        unrealized = float(pos.get("unrealized_pnl", 0.0)) if pos else 0.0
-        equity = round(float(self.state["cash"]) + (float(pos["cost"]) + unrealized if pos else 0.0), 2)
+        pos2 = self.state.get("open_position_2")
+        unrel1 = float(pos.get("unrealized_pnl", 0.0)) if pos else 0.0
+        unrel2 = float(pos2.get("unrealized_pnl", 0.0)) if pos2 else 0.0
+        unrealized = unrel1 + unrel2
+        locked_all = (float(pos["cost"]) if pos else 0.0) + (float(pos2["cost"]) if pos2 else 0.0)
+        equity = round(float(self.state["cash"]) + locked_all + unrealized, 2)
         daily_pnl = self._daily_realized_pnl_locked()
         goal = float(self.state["config"].get("daily_profit_goal", 6000.0))
 
@@ -3802,6 +4103,8 @@ class PaperTradeEngine:
             "kotak_ws": self.kotak_bridge.get_status(demo_mode=bool(self.state.get("demo_mode", False))) if hasattr(self, "kotak_bridge") else {},
             "config": self.state["config"],
             "open_position": pos,
+            "open_position_2": pos2,
+            "f1_telemetry": self.f1_telemetry,
             "closed_trades": closed[:25],
             "signal_logs": self.state.get("signal_logs", [])[:15],
             "chain": self.latest_chains.get(sym),

@@ -231,6 +231,7 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
     )
     return (
         f"📊 AGENT LIVE STATUS ({'ON' if ag['running'] else 'PAUSED'})\n"
+        f"🏁 {snap.get('f1_telemetry', {}).get('pace_mode', 'F1')}: {snap.get('f1_telemetry', {}).get('radio_call', '--')}\n"
         f"Symbol: {snap['active_symbol']} | Mode: {snap['strategy_mode']} ({'DEMO' if snap['demo_mode'] else 'LIVE'})\n"
         f"⚡ Conviction: {snap.get('quant_regime', {}).get('conviction_score', 0)}/100 ({snap.get('quant_regime', {}).get('conviction_verdict', '--')}) | VWAP: {snap.get('vwap', '--')} ({snap.get('vwap_bias', '--')})\n"
         f"Phase: {ag['phase']}\n"
@@ -427,10 +428,11 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                     capital=float(data.get("capital", 100000.0) or 100000.0),
                     gamma_pool=float(data.get("gamma_pool", 25000.0) or 25000.0),
                     gamma_shot_budget=float(data.get("gamma_shot_budget", 6500.0) or 6500.0),
-                    daily_goal=float(data.get("daily_goal", 5000.0) or 5000.0),
-                    max_daily_loss=float(data.get("max_daily_loss", 5000.0) or 5000.0),
+                    daily_goal=float(data.get("daily_goal", 7500.0) or 7500.0),
+                    max_daily_loss=float(data.get("max_daily_loss", 15000.0) or 15000.0),
                     max_entries=int(data.get("max_entries", 25) or 25),
                     auto_index_switch=bool(data.get("auto_index_switch", True)),
+                    f1_team_enabled=bool(data.get("f1_team_enabled", True)),
                 )
                 self._send_json(200, snap)
                 return
@@ -488,7 +490,8 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                 return
 
             if self.path == "/api/exit":
-                ok, msg = engine.exit_manual()
+                slot = int(data.get("slot", 1) or 1)
+                ok, msg = engine.exit_manual(slot=slot)
                 self._send_json(200, {"ok": ok, "message": msg, "state": engine.get_snapshot()})
                 return
 
