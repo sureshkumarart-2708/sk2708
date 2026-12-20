@@ -690,8 +690,8 @@
       await refreshState();
     }
     async function applyOneLakhPro() {
-      if (!confirm("Switch Weekly Compounding Setup to ₹1,00,000 (₹75k Selling + ₹25k Gamma Blast)?")) return;
-      await api("/api/one_lakh", { reset_trades: true, capital: 100000, gamma_pool: 25000, gamma_shot_budget: 6500, daily_goal: 5000, max_daily_loss: 5000, max_entries: 18 });
+      if (!confirm("Switch Weekly Compounding Setup to ₹1,00,000 (Goal ₹5,000 | Rotate Brain ON | Sell ₹75k + Gamma ₹25k)?")) return;
+      await api("/api/one_lakh", { reset_trades: true, capital: 100000, gamma_pool: 25000, gamma_shot_budget: 6500, daily_goal: 5000, max_daily_loss: 5000, max_entries: 25 });
       await refreshState();
     }
     async function applyTwoLakhLab() {
@@ -920,7 +920,8 @@
       const goal = Number(w.daily_profit_goal || 6000);
       const dgEl = document.getElementById("stDailyGoal");
       const maxLoss = Number(s.config?.max_daily_loss || 2250);
-      document.getElementById("lblGoalTitle").textContent = `Today P&L vs ₹${goal.toLocaleString("en-IN")} Goal (SL -₹${maxLoss.toLocaleString("en-IN")})`;
+      const remGoal = Number(s.compounding?.remaining_goal_inr ?? Math.max(0, goal - dPnl));
+      document.getElementById("lblGoalTitle").textContent = `Today P&L vs ₹${goal.toLocaleString("en-IN")} (Left: ₹${remGoal.toLocaleString("en-IN")} | SL -₹${maxLoss.toLocaleString("en-IN")})`;
       dgEl.textContent = `${fmtInr(dPnl)} / ₹${goal.toLocaleString("en-IN")}`;
       dgEl.className = "stat-val " + (dPnl > 0 ? "pos" : (dPnl < 0 ? "neg" : ""));
       document.getElementById("goalFill").style.width = Math.min(100, Math.max(0, (dPnl / goal) * 100)) + "%";
@@ -949,9 +950,10 @@
       icG.className = "mini-badge " + (gs.blocked ? "warn" : "on");
       const opPos = s.open_position;
       const icT = document.getElementById("icTrail");
+      const rotTag = (s.strategy_mode === "AGY_QUANT" && s.config?.goal_rotation_enabled !== false) ? " + Rotate" : "";
       icT.textContent = opPos && opPos.trailing_lock_active
         ? `🔒 Trail: +₹${Number(opPos.trailing_floor_inr || 0).toFixed(0)} LOCK`
-        : "🔒 Trail Lock: ON";
+        : `🔒 Trail${rotTag}: ON`;
       icT.className = "mini-badge " + (s.config?.trailing_lock_enabled !== false ? "on" : "");
       const icS = document.getElementById("icStore");
       icS.textContent = ps.volume_mounted ? "💾 Store: Cloud Vol" : "💾 Store: Local";

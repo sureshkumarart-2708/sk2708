@@ -302,6 +302,11 @@ class PaperTradeEngine:
                 "trailing_lock_trigger_inr": 900.0,
                 "trailing_lock_min_floor_inr": 350.0,
                 "trailing_lock_keep_pct": 0.45,
+                "goal_rotation_enabled": True,
+                "stall_exit_sec": 720.0,
+                "stall_idle_sec": 240.0,
+                "stall_min_profit_inr": 260.0,
+                "fast_rotate_cooldown_sec": 5.0,
                 "gap_shield_enabled": True,
                 "gap_shield_pct": 0.8,
                 "realistic_execution_match": True,
@@ -537,6 +542,10 @@ class PaperTradeEngine:
         tier_floor = float(mult * 75000.0)
         prog = round(min(100.0, max(0.0, ((eq - tier_floor) / 75000.0) * 100.0)), 1) if eq >= tier_floor else 0.0
         daily_pnl = self._daily_realized_pnl_locked()
+        daily_goal = float(cfg.get("daily_profit_goal", 3750.0))
+        open_pos = self.state.get("open_position")
+        unrel = float(open_pos.get("unrealized_pnl", 0.0)) if open_pos else 0.0
+        remaining_goal = round(max(0.0, daily_goal - daily_pnl), 2)
         return {
             "enabled": bool(cfg.get("auto_compounding", True)),
             "equity": eq,
@@ -546,8 +555,11 @@ class PaperTradeEngine:
             "next_milestone": next_ms,
             "to_next_lot_inr": round(max(0.0, next_ms - eq), 2),
             "milestone_progress_pct": prog,
-            "daily_goal": float(cfg.get("daily_profit_goal", 3750.0)),
+            "daily_goal": daily_goal,
             "daily_risk_lock": float(cfg.get("max_daily_loss", 2250.0)),
+            "remaining_goal_inr": remaining_goal,
+            "projected_day_pnl": round(daily_pnl + unrel, 2),
+            "goal_rotation_enabled": bool(cfg.get("goal_rotation_enabled", True)),
             "selling_pool_inr": float(cfg.get("selling_pool_inr", 75000.0)),
             "gamma_pool_inr": float(cfg.get("gamma_pool_inr", 25000.0)),
             "gamma_shot_budget_inr": float(cfg.get("gamma_budget_inr", 5500.0)),
@@ -633,6 +645,61 @@ class PaperTradeEngine:
                     self._save_state_locked()
         if pos.get("trailing_lock_active") and float(unrealized_pnl) <= float(pos.get("trailing_floor_inr", 0.0)):
             return "TRAILING_PROFIT_LOCK"
+        return None
+
+    def _check_quantum_goal_and_rotation_locked(
+        self, pos: dict, symbol: str, chain: dict, unrealized_pnl: float
+    ) -> Optional[str]:
+        """Goal-Aware Rotation Brain: hits remaining daily goal, harvests stalled trades, and cuts early VWAP flips."""
+        cfg = self.state.get("config", {})
+        if self.state.get("strategy_mode") != "AGY_QUANT" or not cfg.get("goal_rotation_enabled", True):
+            return None
+        now_ts = time.time()
+        entry_ts = float(pos.setdefault("entry_ts", now_ts))
+        old_peak = float(pos.get("peak_pnl", 0.0))
+        if float(unrealized_pnl) > old_peak + 15.0 or "peak_pnl_ts" not in pos:
+            pos["peak_pnl_ts"] = now_ts
+        pos["peak_pnl"] = round(max(old_peak, float(unrealized_pnl)), 2)
+
+        daily_goal = float(cfg.get("daily_profit_goal", 5000.0))
+        daily_realized = self._daily_realized_pnl_locked()
+        remaining = max(0.0, daily_goal - daily_realized)
+
+        # 1. Goal Sniper Exit: bank immediately when open trade + realized crosses daily target (+charge buffer)
+        charge_buf = 90.0 if pos.get("kind") != "GAMMA_BLAST" else 120.0
+        if remaining > 0.0 and float(unrealized_pnl) >= (remaining + charge_buf):
+            return "GOAL_SNIPER_EXIT"
+
+        # Let GAMMA_BLAST breathe for 2x-5x rocket runs (handled by its own 15m time stop & rocket trail)
+        if pos.get("kind") == "GAMMA_BLAST":
+            return None
+
+        # 2. Stagnation Profit Harvester: free stuck capital & rotate fast when momentum stalls in green
+        held_sec = now_ts - entry_ts
+        stall_sec = now_ts - float(pos.get("peak_pnl_ts", entry_ts))
+        req_held = float(cfg.get("stall_exit_sec", 720.0))
+        req_idle = float(cfg.get("stall_idle_sec", 240.0))
+        min_prof = float(cfg.get("stall_min_profit_inr", 260.0)) * max(1, int(pos.get("lots", 1)))
+        if 0.0 < remaining <= 1500.0:
+            req_held = min(req_held, 480.0)
+            req_idle = min(req_idle, 150.0)
+            min_prof = min(min_prof, max(180.0, round(remaining * 0.45, 2)))
+        if held_sec >= req_held and stall_sec >= req_idle and float(unrealized_pnl) >= min_prof:
+            return "STALL_PROFIT_HARVEST"
+
+        # 3. Early VWAP-Flip Protection for DEBIT_SPREAD & BUY_OPTION (cut losers early before full SL)
+        if pos.get("kind") in ("DEBIT_SPREAD", "BUY_OPTION"):
+            spot_now = float(chain.get("spotLtp") or 0.0)
+            vwap_now = float(self.vwap_acc[symbol]["val"] or spot_now)
+            opt_t = str(pos.get("opt_type", ""))
+            flip_buf = 18.0 if symbol == "NIFTY" else 55.0
+            if spot_now > 0 and vwap_now > 0 and opt_t in ("CE", "PE"):
+                flipped = (opt_t == "CE" and spot_now <= vwap_now - flip_buf) or (
+                    opt_t == "PE" and spot_now >= vwap_now + flip_buf
+                )
+                pos["vwap_flip_count"] = int(pos.get("vwap_flip_count", 0)) + 1 if flipped else 0
+                if pos["vwap_flip_count"] >= 3 and float(unrealized_pnl) <= -220.0:
+                    return "EARLY_VWAP_FLIP"
         return None
 
     def _evaluate_gap_expiry_shield_locked(
@@ -1751,6 +1818,8 @@ class PaperTradeEngine:
                 exit_reason = "STOP_LOSS"
             elif (trail_exit := self._check_trailing_profit_lock_locked(pos, pnl)):
                 exit_reason = trail_exit
+            elif (rot_exit := self._check_quantum_goal_and_rotation_locked(pos, symbol, chain, pnl)):
+                exit_reason = rot_exit
             elif pos.get("kind") == "IRON_CONDOR" and spot_now > 0 and (spot_now > float(pos.get("orh", spot_now)) + brk_buf or spot_now < float(pos.get("orl", spot_now)) - brk_buf):
                 if self._try_adjust_iron_condor_locked(pos, chain, symbol, spot_now, brk_buf):
                     return
@@ -1788,6 +1857,8 @@ class PaperTradeEngine:
                 exit_reason = "TRAILING_SL" if pos.get("trail_active") else "STOP_LOSS"
             elif (trail_exit := self._check_trailing_profit_lock_locked(pos, pnl)):
                 exit_reason = trail_exit
+            elif (rot_exit := self._check_quantum_goal_and_rotation_locked(pos, symbol, chain, pnl)):
+                exit_reason = rot_exit
             elif not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") >= str(self.state["config"].get("square_off_hhmm", "15:15")):
                 exit_reason = f"TIME_EXIT_{self.state['config']['square_off_hhmm']}"
             if exit_reason:
@@ -1897,6 +1968,8 @@ class PaperTradeEngine:
                 exit_reason = "TRAILING_SL" if pos.get("trail_active") else "STOP_LOSS"
             elif (trail_exit := self._check_trailing_profit_lock_locked(pos, pnl)):
                 exit_reason = trail_exit
+            elif (rot_exit := self._check_quantum_goal_and_rotation_locked(pos, symbol, chain, pnl)):
+                exit_reason = rot_exit
             elif vwap_flip_exit:
                 exit_reason = "VWAP_FLIP_EXIT"
             elif not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") >= str(self.state["config"].get("square_off_hhmm", "15:15")):
@@ -1947,6 +2020,8 @@ class PaperTradeEngine:
             held_sec = time.time() - float(pos.get("entry_ts", time.time()))
             if live_ltp <= float(pos["sl_ltp"]):
                 exit_reason = f"ROCKET_TRAIL_{peak_mult:.1f}x" if pos.get("trail_active") else "GAMMA_MICRO_SL"
+            elif (rot_exit := self._check_quantum_goal_and_rotation_locked(pos, symbol, chain, pnl)):
+                exit_reason = rot_exit
             elif held_sec >= 900.0 and live_ltp < (entry_ltp * 0.85) and peak_mult < 1.25:
                 exit_reason = "THETA_TIME_STOP_15M"
             elif not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") >= "15:24":
@@ -2032,6 +2107,8 @@ class PaperTradeEngine:
             exit_reason = "TRAILING_SL" if pos.get("trail_active") else "STOP_LOSS"
         elif (trail_exit := self._check_trailing_profit_lock_locked(pos, pnl)):
             exit_reason = trail_exit
+        elif (rot_exit := self._check_quantum_goal_and_rotation_locked(pos, symbol, chain, pnl)):
+            exit_reason = rot_exit
         elif not self.state.get("demo_mode"):
             now_hhmm = datetime.now().strftime("%H:%M")
             sq_hhmm = str(self.state["config"].get("square_off_hhmm", "15:15"))
@@ -2116,6 +2193,7 @@ class PaperTradeEngine:
         del self.state["closed_trades"][100:]
         self.state["open_position"] = None
         self.last_exit_ts = time.time()
+        self.last_exit_reason = reason
         m = self.state.setdefault("metrics", {})
         if "TARGET_2" in reason:
             m["t2_hits"] = int(m.get("t2_hits", 0)) + 1
@@ -2451,6 +2529,9 @@ class PaperTradeEngine:
             return
 
         cooldown = float(cfg.get("demo_cooldown_sec", 10) if self.state.get("demo_mode") else cfg.get("live_cooldown_sec", 180))
+        fast_reasons = ("STALL_PROFIT_HARVEST", "EARLY_VWAP_FLIP", "TRAILING_PROFIT_LOCK", "TARGET_2_HIT", "VWAP_FLIP_EXIT")
+        if self.state.get("strategy_mode") == "AGY_QUANT" and getattr(self, "last_exit_reason", "") in fast_reasons:
+            cooldown = min(cooldown, float(cfg.get("fast_rotate_cooldown_sec", 5.0)))
         if self.last_exit_ts and (time.time() - self.last_exit_ts) < cooldown:
             rem = int(cooldown - (time.time() - self.last_exit_ts))
             self.agent_phase = f"Cooldown ({rem}s remaining before next scan)"
@@ -3256,9 +3337,9 @@ class PaperTradeEngine:
         gamma_shot_budget: float = 6500.0,
         daily_goal: float = 5000.0,
         max_daily_loss: float = 5000.0,
-        max_entries: int = 18,
+        max_entries: int = 25,
     ) -> dict:
-        """Weekly Rs.1,00,000 Compounding Setup: Rs.75k Selling Core (1 Lot) + Rs.25k Gamma Blast Pool + All 11 Strategies."""
+        """Weekly Rs.1,00,000 Compounding Setup: Rs.75k Selling Core (1 Lot) + Rs.25k Gamma Blast + Goal-Aware Quantum Rotation."""
         cap = max(75000.0, round(float(capital), 2))
         g_pool = max(5000.0, min(cap * 0.5, round(float(gamma_pool), 2)))
         s_pool = round(cap - g_pool, 2)
@@ -3285,18 +3366,24 @@ class PaperTradeEngine:
             cfg["gamma_sl_pct"] = 32.0
             cfg["gamma_blast_enabled"] = True
             cfg["auto_compounding"] = True
+            cfg["goal_rotation_enabled"] = True
+            cfg["trailing_lock_enabled"] = True
+            cfg["trailing_lock_trigger_inr"] = 420.0
+            cfg["trailing_lock_min_floor_inr"] = 220.0
+            cfg["trailing_lock_keep_pct"] = 0.55
             cfg["custom_goal_lock"] = True
             cfg["daily_profit_goal"] = round(float(daily_goal), 2)
             cfg["max_daily_loss"] = round(float(max_daily_loss), 2)
             cfg["max_auto_trades_per_day"] = entries
             cfg["quant_max_entries"] = entries
             cfg["live_cooldown_sec"] = 45
+            cfg["fast_rotate_cooldown_sec"] = 5.0
             cfg["safe_75k_tp_inr"] = 1250.0
             cfg["safe_75k_sl_inr"] = 950.0
             self.recalculate_compounding_locked()
             self._log_signal_locked(
                 f"WEEKLY 1L PRO -> Cap Rs.{cap:,.0f} (Selling Rs.{s_pool:,.0f} [1L] + Gamma Rs.{g_pool:,.0f} [Rs.{g_shot:,.0f}/shot]) | "
-                f"AGY_QUANT + GAMMA_BLAST ON | Goal +Rs.{cfg['daily_profit_goal']:,.0f} / SL -Rs.{cfg['max_daily_loss']:,.0f}"
+                f"Goal +Rs.{cfg['daily_profit_goal']:,.0f} (Rotate Brain ON | Trail Rs.420+) | SL -Rs.{cfg['max_daily_loss']:,.0f}"
             )
             self._save_state_locked()
             return self.get_snapshot_locked()

@@ -1132,10 +1132,68 @@ def test_one_lakh_pro_split_profile() -> None:
                     assert res["wallet"]["starting_capital"] == 100000.0
                     assert res["config"]["gamma_pool_inr"] == 25000.0
                 reply = paper_server.handle_telegram_command(eng, "https://cloud.test", "/1l")
-                assert "1 LAKH PRO" in reply and "Gamma Rs.25,000" in reply
+                assert "1 LAKH PRO" in reply and "Gamma Rs.25,000" in reply and "Goal-Aware Rotate Brain" in reply
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+            # Verify Goal-Aware Quantum Rotation Brain: STALL_PROFIT_HARVEST, EARLY_VWAP_FLIP, GOAL_SNIPER_EXIT & 5s Rotate
+            import time as _time
+            s1 = eng.configure_one_lakh_pro(reset_trades=True, daily_goal=5000.0, max_entries=25)
+            assert s1["config"]["trailing_lock_trigger_inr"] == 420.0
+            assert s1["config"]["max_auto_trades_per_day"] == 25
+            assert s1["compounding"]["remaining_goal_inr"] == 5000.0
+
+            with eng.lock:
+                # 1) Stagnation Profit Harvest on held DEBIT_SPREAD after 12m idle in green (+Rs.325)
+                ok_ds, _ = eng._open_debit_spread_position_locked(
+                    "NIFTY",
+                    {"direction": "BULL_CALL", "opt_type": "CE", "buy_strike": 25700, "sell_strike": 25800, "buy_ltp": 90.0, "sell_ltp": 45.0, "net_debit": 45.0, "qty": 65, "cost": 2925.0},
+                    "Unit Stall Harvest",
+                    "AUTO",
+                )
+                assert ok_ds
+                eng.state["open_position"]["entry_ts"] = _time.time() - 760.0
+                eng.state["open_position"]["peak_pnl_ts"] = _time.time() - 260.0
+                eng.state["open_position"]["peak_pnl"] = 325.0
+                ch_stall = {"spotLtp": 25740.0, "strikes": [{"strike": 25700, "callLtp": 95.0}, {"strike": 25800, "callLtp": 45.0}]}
+                eng._update_open_position_locked(ch_stall, "NIFTY")
+                assert eng.state["open_position"] is None
+                assert eng.state["closed_trades"][0]["exit_reason"] == "STALL_PROFIT_HARVEST"
+                assert eng.last_exit_reason == "STALL_PROFIT_HARVEST"
+
+                # 2) Early VWAP-Flip Cut on DEBIT_SPREAD before hitting full -35% SL
+                ok_fl, _ = eng._open_debit_spread_position_locked(
+                    "NIFTY",
+                    {"direction": "BULL_CALL", "opt_type": "CE", "buy_strike": 25700, "sell_strike": 25800, "buy_ltp": 90.0, "sell_ltp": 45.0, "net_debit": 45.0, "qty": 65, "cost": 2925.0},
+                    "Unit Early Flip",
+                    "AUTO",
+                )
+                assert ok_fl
+                eng.vwap_acc["NIFTY"] = {"num": 25800.0, "den": 1.0, "last_spot": 25770.0, "val": 25800.0}
+                ch_flip_ds = {"spotLtp": 25770.0, "strikes": [{"strike": 25700, "callLtp": 85.0}, {"strike": 25800, "callLtp": 44.0}]}  # cur=41 (-260)
+                for _ in range(3):
+                    eng._update_open_position_locked(ch_flip_ds, "NIFTY")
+                assert eng.state["open_position"] is None
+                assert eng.state["closed_trades"][0]["exit_reason"] == "EARLY_VWAP_FLIP"
+
+                # 3) Goal Sniper Exit when prior trades made +4,300 & open trade crosses remaining (+700 + 90 buf)
+                today_s = eng.state["last_trade_date"]
+                eng.state["closed_trades"] = [{"id": "G-PREV", "date": today_s, "symbol": "NIFTY", "contract": "NIFTY PREV", "qty": 65, "entry_ltp": 50.0, "exit_ltp": 116.15, "gross_pnl": 4300.0, "charges": 0.0, "pnl": 4300.0, "exit_reason": "TARGET_2_HIT", "mode": "AUTO"}]
+                eng._append_trade_csv = lambda row: None
+                # Reset realized cache via direct trade with realized_pnl sync
+                ok_gs, _ = eng._open_debit_spread_position_locked(
+                    "NIFTY",
+                    {"direction": "BULL_CALL", "opt_type": "CE", "buy_strike": 25700, "sell_strike": 25800, "buy_ltp": 90.0, "sell_ltp": 45.0, "net_debit": 45.0, "qty": 65, "cost": 2925.0},
+                    "Unit Goal Sniper",
+                    "AUTO",
+                )
+                assert ok_gs
+                # cur spread 57.5 => (57.5 - 45) * 65 = +812.50 >= (700 + 90)
+                ch_goal = {"spotLtp": 25820.0, "strikes": [{"strike": 25700, "callLtp": 107.5}, {"strike": 25800, "callLtp": 50.0}]}
+                eng._update_open_position_locked(ch_goal, "NIFTY")
+                assert eng.state["open_position"] is None
+                assert eng.state["closed_trades"][0]["exit_reason"] == "GOAL_SNIPER_EXIT"
     finally:
         paper_engine.STATE_FILE = orig_state
         paper_engine.TRADES_CSV = orig_csv

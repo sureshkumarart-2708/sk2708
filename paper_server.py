@@ -165,8 +165,9 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
             f"💼 1 LAKH PRO WEEKLY SETUP ACTIVE!\n"
             f"Capital: Rs.{s1l['wallet']['starting_capital']:,.0f} (Cash Rs.{s1l['wallet']['cash']:,.2f})\n"
             f"Split: Selling Rs.{s1l['config']['selling_pool_inr']:,.0f} (1 Lot) + Gamma Rs.{s1l['config']['gamma_pool_inr']:,.0f} (Rs.{s1l['config']['gamma_budget_inr']:,.0f}/shot)\n"
-            f"Mode: AGY_QUANT + GAMMA_BLAST ON | Goal +Rs.{s1l['config']['daily_profit_goal']:,.0f} | SL -Rs.{s1l['config']['max_daily_loss']:,.0f}"
-            + (f"\n🌐 Dashboard: {mobile_url}" if mobile_url else "")
+            f"Goal-Aware Rotate Brain: ON (Trail Rs.420+ | 12m Stall Harvest | 5s Rotate)\n"
+            f"Goal +Rs.{s1l['config']['daily_profit_goal']:,.0f} | SL -Rs.{s1l['config']['max_daily_loss']:,.0f} | Max {s1l['config']['max_auto_trades_per_day']}/day"
+            + (f"\n🌐 Cloud Dashboard: {mobile_url}" if mobile_url else "")
         )
 
     if cmd in ("/scorecard",):
@@ -236,7 +237,7 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
         f"Scans: {ag['scans_total']} | Signals: {ag['signals_detected']} | Executed: {ag['entries_executed']} | Skipped: {ag['skipped_signals']}\n"
         f"T1 Hits: {ag['t1_hits']} | T2 Hits: {ag['t2_hits']} | SL Hits: {ag['sl_hits']}\n"
         f"{pos_line}\n"
-        f"💰 Today P&L: Rs.{w['daily_realized_pnl']:+,.2f} / Goal Rs.{w['daily_profit_goal']:,.0f} | Equity: Rs.{w['equity']:,.2f}"
+        f"💰 Today P&L: Rs.{w['daily_realized_pnl']:+,.2f} / Goal Rs.{w['daily_profit_goal']:,.0f} (Left: Rs.{snap.get('compounding', {}).get('remaining_goal_inr', w['daily_profit_goal']):,.0f}) | Equity: Rs.{w['equity']:,.2f}"
         + (f"\n🌐 Cloud Dashboard: {mobile_url}" if mobile_url else "")
     )
 
@@ -417,7 +418,7 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                     gamma_shot_budget=float(data.get("gamma_shot_budget", 6500.0) or 6500.0),
                     daily_goal=float(data.get("daily_goal", 5000.0) or 5000.0),
                     max_daily_loss=float(data.get("max_daily_loss", 5000.0) or 5000.0),
-                    max_entries=int(data.get("max_entries", 18) or 18),
+                    max_entries=int(data.get("max_entries", 25) or 25),
                 )
                 self._send_json(200, snap)
                 return
