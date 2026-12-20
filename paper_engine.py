@@ -237,15 +237,17 @@ class PaperTradeEngine:
         self._next_exp_fetching: bool = False
         self._briefing_fetching: bool = False
         self.last_exit_ts: float = 0.0
+        self._kotak_backoff_until: float = 0.0
+        self._last_idx_switch_ts: float = 0.0
         self.started_ts: float = time.time()
         self.last_scan_at: str = "--"
         self.agent_phase: str = "Initializing"
         self.last_decision: str = "Initializing feed..."
         self.feed_status: str = "Starting..."
 
+        self.kotak_bridge = KotakLiveSessionBridge()
         self.state = self._load_or_init_state(demo_mode=demo_mode)
         self._ensure_csv_header()
-        self.kotak_bridge = KotakLiveSessionBridge()
         if not self.state.get("demo_mode", False) and self.kotak_bridge.get_totp_mode() == "BASE32_READY":
             self.kotak_bridge.connect_async()
 
@@ -307,6 +309,11 @@ class PaperTradeEngine:
                 "stall_idle_sec": 240.0,
                 "stall_min_profit_inr": 260.0,
                 "fast_rotate_cooldown_sec": 5.0,
+                "day_ratchet_enabled": True,
+                "day_profit_peak_inr": 0.0,
+                "day_ratchet_floor_inr": 0.0,
+                "day_ratchet_date": "",
+                "auto_index_switch": False,
                 "gap_shield_enabled": True,
                 "gap_shield_pct": 0.8,
                 "realistic_execution_match": True,
@@ -350,6 +357,16 @@ class PaperTradeEngine:
                 pass
         fresh = self._default_state(demo_mode=demo_mode)
         STATE_FILE.write_text(json.dumps(fresh, indent=2), encoding="utf-8")
+        if os.getenv("DEFAULT_PROFILE", "").strip().upper() == "1L_PRO" and not demo_mode:
+            self.state = fresh
+            self.configure_one_lakh_pro(
+                reset_trades=True,
+                auto_index_switch=(os.getenv("AUTO_INDEX_SWITCH", "1").strip() in ("1", "true", "True")),
+            )
+            if os.getenv("AUTO_TRADE_ON_BOOT", "1").strip() in ("1", "true", "True"):
+                self.state["auto_trade_enabled"] = True
+                self._save_state_locked()
+            return self.state
         return fresh
 
     def _save_state_locked(self) -> None:
@@ -560,6 +577,10 @@ class PaperTradeEngine:
             "remaining_goal_inr": remaining_goal,
             "projected_day_pnl": round(daily_pnl + unrel, 2),
             "goal_rotation_enabled": bool(cfg.get("goal_rotation_enabled", True)),
+            "day_ratchet_enabled": bool(cfg.get("day_ratchet_enabled", True)),
+            "day_profit_peak_inr": float(cfg.get("day_profit_peak_inr", 0.0)),
+            "day_ratchet_floor_inr": float(cfg.get("day_ratchet_floor_inr", 0.0)),
+            "auto_index_switch": bool(cfg.get("auto_index_switch", False)),
             "selling_pool_inr": float(cfg.get("selling_pool_inr", 75000.0)),
             "gamma_pool_inr": float(cfg.get("gamma_pool_inr", 25000.0)),
             "gamma_shot_budget_inr": float(cfg.get("gamma_budget_inr", 5500.0)),
@@ -647,10 +668,36 @@ class PaperTradeEngine:
             return "TRAILING_PROFIT_LOCK"
         return None
 
+    def _update_day_ratchet_locked(self) -> Tuple[float, float]:
+        """Update and return (daily_realized_pnl, guaranteed_green_day_floor_inr)."""
+        cfg = self.state.setdefault("config", {})
+        today = datetime.now().strftime("%Y-%m-%d")
+        daily_pnl = self._daily_realized_pnl_locked()
+        if cfg.get("day_ratchet_date") != today:
+            cfg["day_ratchet_date"] = today
+            cfg["day_profit_peak_inr"] = round(max(0.0, daily_pnl), 2)
+            cfg["day_ratchet_floor_inr"] = 0.0
+        if not cfg.get("day_ratchet_enabled", True):
+            return daily_pnl, 0.0
+        goal = max(1000.0, float(cfg.get("daily_profit_goal", 5000.0)))
+        peak = max(float(cfg.get("day_profit_peak_inr", 0.0)), daily_pnl)
+        cfg["day_profit_peak_inr"] = round(peak, 2)
+        old_floor = float(cfg.get("day_ratchet_floor_inr", 0.0))
+        new_floor = old_floor
+        if peak >= goal * 0.80:
+            new_floor = max(new_floor, round(goal * 0.60, 2))
+        elif peak >= goal * 0.60:
+            new_floor = max(new_floor, round(goal * 0.42, 2))
+        if new_floor > old_floor:
+            cfg["day_ratchet_floor_inr"] = new_floor
+            self._log_signal_locked(f"🛡️ DAY PROFIT RATCHET LOCKED: Peak +Rs.{peak:,.0f} -> Guaranteed Floor +Rs.{new_floor:,.0f}")
+            self._save_state_locked()
+        return daily_pnl, float(cfg.get("day_ratchet_floor_inr", 0.0))
+
     def _check_quantum_goal_and_rotation_locked(
         self, pos: dict, symbol: str, chain: dict, unrealized_pnl: float
     ) -> Optional[str]:
-        """Goal-Aware Rotation Brain: hits remaining daily goal, harvests stalled trades, and cuts early VWAP flips."""
+        """Goal-Aware Rotation Brain: hits remaining daily goal, protects day profit floor, harvests stalled trades."""
         cfg = self.state.get("config", {})
         if self.state.get("strategy_mode") != "AGY_QUANT" or not cfg.get("goal_rotation_enabled", True):
             return None
@@ -662,8 +709,12 @@ class PaperTradeEngine:
         pos["peak_pnl"] = round(max(old_peak, float(unrealized_pnl)), 2)
 
         daily_goal = float(cfg.get("daily_profit_goal", 5000.0))
-        daily_realized = self._daily_realized_pnl_locked()
+        daily_realized, day_floor = self._update_day_ratchet_locked()
         remaining = max(0.0, daily_goal - daily_realized)
+
+        # 0. Day Ratchet Shield: never let an open loss drag a locked green day below its profit floor
+        if day_floor > 0.0 and daily_realized > day_floor and (daily_realized + float(unrealized_pnl)) <= (day_floor - 100.0):
+            return "DAY_RATCHET_LOCK"
 
         # 1. Goal Sniper Exit: bank immediately when open trade + realized crosses daily target (+charge buffer)
         charge_buf = 90.0 if pos.get("kind") != "GAMMA_BLAST" else 120.0
@@ -2550,10 +2601,13 @@ class PaperTradeEngine:
 
         cfg = self.state["config"]
         m = self.state.setdefault("metrics", {})
-        daily_pnl = self._daily_realized_pnl_locked()
+        daily_pnl, day_floor = self._update_day_ratchet_locked()
         goal = float(cfg.get("daily_profit_goal", 6000.0))
         if daily_pnl >= goal:
             self._record_skip_locked(f"GOAL COMPLETE: Today's profit Rs.{daily_pnl:+,.2f} >= Rs.{goal:,.0f}")
+            return
+        if day_floor > 0.0 and daily_pnl <= day_floor:
+            self._record_skip_locked(f"GREEN DAY LOCKED: Locked +Rs.{daily_pnl:+,.2f} <= Day Floor +Rs.{day_floor:,.0f}")
             return
 
         if daily_pnl <= -float(cfg.get("max_daily_loss", 1500.0)):
@@ -3012,6 +3066,43 @@ class PaperTradeEngine:
         self.agent_phase = f"Scanning {symbol} [{strat}] | Spot {spot_now} ({vwap_pos} VWAP {vwap}) | d={spot_chg:+.1f} | PCR {pcr}"
         self._log_signal_locked(f"SCAN {symbol} [{strat}]: Spot {spot_now} ({vwap_pos} VWAP {vwap}, d={spot_chg:+.1f}), PCR {pcr}")
 
+    def _maybe_auto_switch_symbol_locked(self, cur_sym: str) -> str:
+        """Skill #3: Switch to other index only on clear High-Conviction (>=80 vs +15 edge) breakout."""
+        cfg = self.state.get("config", {})
+        if (
+            self.state.get("demo_mode")
+            or not self.state.get("auto_trade_enabled")
+            or self.state.get("open_position") is not None
+            or self.state.get("strategy_mode") != "AGY_QUANT"
+            or not cfg.get("auto_index_switch", False)
+            or (time.time() - getattr(self, "_last_idx_switch_ts", 0.0)) < 20.0
+        ):
+            return cur_sym
+        other_sym = "SENSEX" if cur_sym == "NIFTY" else "NIFTY"
+        ch_cur = self.latest_chains.get(cur_sym)
+        ch_oth = self.latest_chains.get(other_sym)
+        if not ch_cur or not ch_oth or not ch_oth.get("strikes") or len(self.spot_histories[other_sym]) < 3:
+            return cur_sym
+        sp_c = float(ch_cur.get("spotLtp") or 0.0)
+        vw_c = float(self.vwap_acc[cur_sym]["val"] or sp_c)
+        c_cur = self._compute_quant_conviction_locked(
+            cur_sym, ch_cur, sp_c, vw_c, self._compute_spot_zscore_locked(cur_sym, sp_c, vw_c),
+            self._evaluate_institutional_secrets_locked(cur_sym, ch_cur),
+        )["score"]
+        sp_o = float(ch_oth.get("spotLtp") or 0.0)
+        vw_o = float(self.vwap_acc[other_sym]["val"] or sp_o)
+        c_oth = self._compute_quant_conviction_locked(
+            other_sym, ch_oth, sp_o, vw_o, self._compute_spot_zscore_locked(other_sym, sp_o, vw_o),
+            self._evaluate_institutional_secrets_locked(other_sym, ch_oth),
+        )["score"]
+        if c_oth >= 80 and c_oth >= c_cur + 15:
+            self.state["active_symbol"] = other_sym
+            self._last_idx_switch_ts = time.time()
+            self._log_signal_locked(f"🔄 AUTO INDEX SWITCH -> {other_sym} (Conv {c_oth}/100 vs {cur_sym} {c_cur}/100)")
+            self._save_state_locked()
+            return other_sym
+        return cur_sym
+
     def poll_once(self) -> Optional[dict]:
         """Fetch latest Option Chain (Live or Demo), update open MTM/T1/T2/SL, and run signal logic."""
         with self.lock:
@@ -3021,17 +3112,26 @@ class PaperTradeEngine:
         chain: Optional[dict] = None
         status_msg = "DEMO SIM"
         if not demo and self.consumer_key:
-            try:
-                from kotak_footprint_live import fetch_option_chain_oi
+            if time.time() < getattr(self, "_kotak_backoff_until", 0.0):
+                with self.lock:
+                    chain = self.latest_chains.get(symbol)
+                status_msg = f"LIVE KOTAK NEO ({symbol} · 429 Cooldown)"
+            else:
+                try:
+                    from kotak_footprint_live import fetch_option_chain_oi
 
-                chain = fetch_option_chain_oi(self.consumer_key, symbol)
-                if chain and chain.get("spotLtp", 0) > 0:
-                    chain["source"] = "LIVE"
-                    status_msg = f"LIVE KOTAK NEO ({symbol})"
-                else:
-                    status_msg = "LIVE API EMPTY (Enable Demo Mode to test)"
-            except Exception as exc:
-                status_msg = f"OFFLINE ({type(exc).__name__}) - Switch to Demo Mode"
+                    chain = fetch_option_chain_oi(self.consumer_key, symbol)
+                    if chain and chain.get("spotLtp", 0) > 0:
+                        chain["source"] = "LIVE"
+                        status_msg = f"LIVE KOTAK NEO ({symbol})"
+                    else:
+                        status_msg = "LIVE API EMPTY (Enable Demo Mode to test)"
+                except Exception as exc:
+                    if "429" in str(exc) or "Rate" in str(exc):
+                        self._kotak_backoff_until = time.time() + 4.0
+                    with self.lock:
+                        chain = self.latest_chains.get(symbol)
+                    status_msg = f"SAFE RETRY ({type(exc).__name__})"
         elif demo:
             chain = self.demo_sim.next_snapshot(symbol)
 
@@ -3072,8 +3172,13 @@ class PaperTradeEngine:
                             "pcr": float(chain.get("pcr") or 0.0),
                         }
                     )
-                self._update_open_position_locked(chain, symbol)
-                self._evaluate_auto_signal_locked(symbol, chain)
+                try:
+                    self._update_open_position_locked(chain, symbol)
+                    active_sym = self._maybe_auto_switch_symbol_locked(symbol)
+                    active_chain = self.latest_chains.get(active_sym) or chain
+                    self._evaluate_auto_signal_locked(active_sym, active_chain)
+                except Exception as exc:
+                    self._log_signal_locked(f"SAFE SCAN GUARD ({type(exc).__name__}): {exc}")
             else:
                 self.agent_phase = f"Waiting for {symbol} feed ({status_msg})"
             if chain and float(chain.get("spotLtp") or 0) > 0:
@@ -3393,8 +3498,9 @@ class PaperTradeEngine:
         daily_goal: float = 5000.0,
         max_daily_loss: float = 5000.0,
         max_entries: int = 25,
+        auto_index_switch: bool = True,
     ) -> dict:
-        """Weekly Rs.1,00,000 Compounding Setup: Rs.75k Selling Core (1 Lot) + Rs.25k Gamma Blast + Goal-Aware Quantum Rotation."""
+        """Weekly Rs.1,00,000 Compounding Setup: Rs.75k Selling Core (1 Lot) + Rs.25k Gamma Blast + 3 Agent Skills."""
         cap = max(75000.0, round(float(capital), 2))
         g_pool = max(5000.0, min(cap * 0.5, round(float(gamma_pool), 2)))
         s_pool = round(cap - g_pool, 2)
@@ -3422,6 +3528,11 @@ class PaperTradeEngine:
             cfg["gamma_blast_enabled"] = True
             cfg["auto_compounding"] = True
             cfg["goal_rotation_enabled"] = True
+            cfg["day_ratchet_enabled"] = True
+            cfg["day_profit_peak_inr"] = 0.0
+            cfg["day_ratchet_floor_inr"] = 0.0
+            cfg["day_ratchet_date"] = datetime.now().strftime("%Y-%m-%d")
+            cfg["auto_index_switch"] = bool(auto_index_switch)
             cfg["trailing_lock_enabled"] = True
             cfg["trailing_lock_trigger_inr"] = 420.0
             cfg["trailing_lock_min_floor_inr"] = 220.0
@@ -3437,8 +3548,8 @@ class PaperTradeEngine:
             cfg["safe_75k_sl_inr"] = 950.0
             self.recalculate_compounding_locked()
             self._log_signal_locked(
-                f"WEEKLY 1L PRO -> Cap Rs.{cap:,.0f} (Selling Rs.{s_pool:,.0f} [1L] + Gamma Rs.{g_pool:,.0f} [Rs.{g_shot:,.0f}/shot]) | "
-                f"Goal +Rs.{cfg['daily_profit_goal']:,.0f} (Rotate Brain ON | Trail Rs.420+) | SL -Rs.{cfg['max_daily_loss']:,.0f}"
+                f"WEEKLY 1L PRO -> Cap Rs.{cap:,.0f} (Selling Rs.{s_pool:,.0f} + Gamma Rs.{g_pool:,.0f}) | "
+                f"Goal +Rs.{cfg['daily_profit_goal']:,.0f} (DayRatchet+Rotate+AutoIdx={'ON' if cfg['auto_index_switch'] else 'OFF'}) | SL -Rs.{cfg['max_daily_loss']:,.0f}"
             )
             self._save_state_locked()
             return self.get_snapshot_locked()
@@ -3688,7 +3799,7 @@ class PaperTradeEngine:
             },
             "realistic_execution_match": bool(self.state.get("config", {}).get("realistic_execution_match", True)),
             "latest_backtest": self.latest_backtest.get(sym),
-            "kotak_ws": self.kotak_bridge.get_status(demo_mode=bool(self.state.get("demo_mode", False))),
+            "kotak_ws": self.kotak_bridge.get_status(demo_mode=bool(self.state.get("demo_mode", False))) if hasattr(self, "kotak_bridge") else {},
             "config": self.state["config"],
             "open_position": pos,
             "closed_trades": closed[:25],

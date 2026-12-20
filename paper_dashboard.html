@@ -188,6 +188,8 @@
     <!-- Uniform Small Feature Status Icons (Daily Check & Quick Toggles) -->
     <div class="feature-strip">
       <span id="icTrail" class="mini-badge on" title="Trailing Profit Lock: Peak +₹900 -> locks rising profit floor">🔒 Trail Lock: ON</span>
+      <span id="icRatchet" class="mini-badge on" title="Day Profit Ratchet Lock: Peak +₹3k locks +₹1.8k floor; +₹4k locks +₹2.8k green day!">🛡️ Day Floor: ₹0</span>
+      <span id="icAutoIdx" class="mini-badge" onclick="toggleAutoIndex()" title="Click to toggle Auto NIFTY↔SENSEX High-Conviction Opportunity Switcher">🔄 Auto Index: OFF</span>
       <span id="icCompound" class="mini-badge on" onclick="toggleCompounding()" title="Click to toggle Auto-Compounding or view daily tier">📈 Compound: ON (1 Lot)</span>
       <span id="icGap" class="mini-badge on" title="Big Gap (>=0.8%) & Expiry Morning Shield (09:15-09:30)">🛡️ Gap Shield: CLEAR</span>
       <span id="icEod" class="mini-badge" onclick="sendSummaryTelegram()" title="Click to send Daily Strategy Leaderboard Summary to Telegram">📊 EOD 15:20: Ready</span>
@@ -695,6 +697,10 @@
       await api("/api/one_lakh", { reset_trades: true, capital: 100000, gamma_pool: 25000, gamma_shot_budget: 6500, daily_goal: 5000, max_daily_loss: 5000, max_entries: 25 });
       await refreshState();
     }
+    async function toggleAutoIndex() {
+      await api("/api/auto_index", {});
+      await refreshState();
+    }
     async function applyTwoLakhLab() {
       await api("/api/quant", { reset_trades: false, max_entries: 30, daily_goal: 25000, max_daily_loss: 25000, capital: 200000 });
       await refreshState();
@@ -959,6 +965,18 @@
         ? `🔒 Trail: +₹${Number(opPos.trailing_floor_inr || 0).toFixed(0)} LOCK`
         : `🔒 Trail${rotTag}: ON`;
       icT.className = "mini-badge " + (s.config?.trailing_lock_enabled !== false ? "on" : "");
+      const df = Number(cp.day_ratchet_floor_inr || 0);
+      const icR = document.getElementById("icRatchet");
+      if (icR) {
+        icR.textContent = df > 0 ? `🛡️ Day Floor: +₹${df.toFixed(0)}` : `🛡️ Day Floor: Armed`;
+        icR.className = "mini-badge " + (df > 0 ? "on" : "");
+      }
+      const icAx = document.getElementById("icAutoIdx");
+      if (icAx) {
+        const axOn = !!cp.auto_index_switch;
+        icAx.textContent = axOn ? "🔄 Auto Index: ON" : "🔄 Auto Index: OFF";
+        icAx.className = "mini-badge " + (axOn ? "on" : "");
+      }
       const icS = document.getElementById("icStore");
       icS.textContent = ps.volume_mounted ? "💾 Store: Cloud Vol" : "💾 Store: Local";
       icS.className = "mini-badge " + (ps.volume_mounted ? "on" : "");

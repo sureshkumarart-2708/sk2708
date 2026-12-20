@@ -237,7 +237,7 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
         f"Scans: {ag['scans_total']} | Signals: {ag['signals_detected']} | Executed: {ag['entries_executed']} | Skipped: {ag['skipped_signals']}\n"
         f"T1 Hits: {ag['t1_hits']} | T2 Hits: {ag['t2_hits']} | SL Hits: {ag['sl_hits']}\n"
         f"{pos_line}\n"
-        f"💰 Today P&L: Rs.{w['daily_realized_pnl']:+,.2f} / Goal Rs.{w['daily_profit_goal']:,.0f} (Left: Rs.{snap.get('compounding', {}).get('remaining_goal_inr', w['daily_profit_goal']):,.0f}) | Equity: Rs.{w['equity']:,.2f}"
+        f"💰 Today P&L: Rs.{w['daily_realized_pnl']:+,.2f} / Goal Rs.{w['daily_profit_goal']:,.0f} (Left: Rs.{snap.get('compounding', {}).get('remaining_goal_inr', w['daily_profit_goal']):,.0f} | Floor: Rs.{snap.get('compounding', {}).get('day_ratchet_floor_inr', 0):,.0f}) | Equity: Rs.{w['equity']:,.2f}"
         + (f"\n🌐 Cloud Dashboard: {mobile_url}" if mobile_url else "")
     )
 
@@ -410,6 +410,17 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                 self._send_json(200, snap)
                 return
 
+            if self.path == "/api/auto_index":
+                with engine.lock:
+                    cur = bool(engine.state["config"].get("auto_index_switch", False))
+                    new_val = bool(data["enabled"]) if "enabled" in data else (not cur)
+                    engine.state["config"]["auto_index_switch"] = new_val
+                    engine._log_signal_locked(f"🔄 AUTO INDEX SCANNER -> {'ON (NIFTY↔SENSEX)' if new_val else 'OFF'}")
+                    engine._save_state_locked()
+                    snap = engine.get_snapshot_locked()
+                self._send_json(200, snap)
+                return
+
             if self.path == "/api/one_lakh":
                 snap = engine.configure_one_lakh_pro(
                     reset_trades=bool(data.get("reset_trades", True)),
@@ -419,6 +430,7 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                     daily_goal=float(data.get("daily_goal", 5000.0) or 5000.0),
                     max_daily_loss=float(data.get("max_daily_loss", 5000.0) or 5000.0),
                     max_entries=int(data.get("max_entries", 25) or 25),
+                    auto_index_switch=bool(data.get("auto_index_switch", True)),
                 )
                 self._send_json(200, snap)
                 return

@@ -1230,6 +1230,79 @@ def test_one_lakh_pro_split_profile() -> None:
         paper_engine.TRADES_CSV = orig_csv
 
 
+def test_three_agent_profit_safety_skills() -> None:
+    """Verify Skill #1 Day Ratchet Floor, Skill #2 DEFAULT_PROFILE=1L_PRO Recovery & Skill #3 Auto Index Switch."""
+    orig_state, orig_csv = paper_engine.STATE_FILE, paper_engine.TRADES_CSV
+    orig_def, orig_ax, orig_ab = os.environ.get("DEFAULT_PROFILE"), os.environ.get("AUTO_INDEX_SWITCH"), os.environ.get("AUTO_TRADE_ON_BOOT")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            paper_engine.STATE_FILE = Path(tmp) / "state_skills.json"
+            paper_engine.TRADES_CSV = Path(tmp) / "trades_skills.csv"
+
+            # Skill #2: Boot from fresh container with DEFAULT_PROFILE=1L_PRO -> auto-restores 1L + Auto-Trade ON
+            os.environ["DEFAULT_PROFILE"] = "1L_PRO"
+            os.environ["AUTO_INDEX_SWITCH"] = "1"
+            os.environ["AUTO_TRADE_ON_BOOT"] = "1"
+            eng = paper_engine.PaperTradeEngine(demo_mode=False)
+            assert eng.state["starting_capital"] == 100000.0
+            assert eng.state["strategy_mode"] == "AGY_QUANT"
+            assert eng.state["auto_trade_enabled"] is True
+            assert eng.state["config"]["auto_index_switch"] is True
+            assert eng.state["config"]["gamma_pool_inr"] == 25000.0
+
+            with eng.lock:
+                eng._append_trade_csv = lambda row: None
+                # Skill #1: Day Ratchet Lock arms +2,100 floor when realized crosses +3,000 (>= 60% of 5k goal)
+                td = eng.state["last_trade_date"]
+                eng.state["closed_trades"] = [
+                    {"id": "R-1", "date": td, "symbol": "NIFTY", "contract": "NIFTY WIN", "qty": 65, "entry_ltp": 50.0, "exit_ltp": 96.15, "pnl": 3000.0, "exit_reason": "TARGET_2_HIT", "mode": "AUTO"}
+                ]
+                dp, fl = eng._update_day_ratchet_locked()
+                assert dp == 3000.0 and fl == 2100.0
+                # Open trade drops day profit to <= floor - 100 (1992.5 <= 2000) before SL (29.25) -> DAY_RATCHET_LOCK closes immediately!
+                ok_d, _ = eng._open_debit_spread_position_locked(
+                    "NIFTY",
+                    {"direction": "BULL_CALL", "opt_type": "CE", "buy_strike": 25700, "sell_strike": 25800, "buy_ltp": 90.0, "sell_ltp": 45.0, "net_debit": 45.0, "qty": 65, "cost": 2925.0},
+                    "Unit Ratchet Test",
+                    "AUTO",
+                )
+                assert ok_d
+                # spread cur = 29.5 (> sl_ltp 29.25) => (29.5 - 45) * 65 = -1007.5 => 3000 - 1007.5 = 1992.5 <= 2000 -> DAY_RATCHET_LOCK!
+                ch_drop = {"spotLtp": 25720.0, "strikes": [{"strike": 25700, "callLtp": 68.5}, {"strike": 25800, "callLtp": 39.0}]}
+                eng._update_open_position_locked(ch_drop, "NIFTY")
+                assert eng.state["open_position"] is None
+                assert eng.state["closed_trades"][0]["exit_reason"] == "DAY_RATCHET_LOCK"
+
+                # Skill #3: Smart NIFTY <-> SENSEX Auto-Opportunity Switcher
+                eng.state["active_symbol"] = "NIFTY"
+                eng.state["closed_trades"] = []
+                eng._last_idx_switch_ts = 0.0
+                eng.vwap_acc["NIFTY"] = {"num": 25750.0, "den": 1.0, "last_spot": 25752.0, "val": 25750.0}
+                eng.vwap_acc["SENSEX"] = {"num": 83500.0, "den": 1.0, "last_spot": 83820.0, "val": 83500.0}
+                eng.mtf_trends["SENSEX"] = {"alignment": "STRONG_BULL"}
+                eng.spot_histories["NIFTY"].clear()
+                eng.spot_histories["SENSEX"].clear()
+                for spn, sps in [(25750.0, 83520.0), (25751.0, 83610.0), (25750.0, 83710.0), (25752.0, 83820.0)]:
+                    eng.spot_histories["NIFTY"].append({"ts": 1, "time": "10:15", "spot": spn, "vwap": 25750.0, "pcr": 1.0})
+                    eng.spot_histories["SENSEX"].append({"ts": 1, "time": "10:15", "spot": sps, "vwap": 83500.0, "pcr": 1.2})
+                eng.latest_chains["NIFTY"] = {"spotLtp": 25752.0, "pcr": 1.0, "strikes": [{"strike": 25750, "callLtp": 100.0, "putLtp": 100.0}]}
+                eng.latest_chains["SENSEX"] = {
+                    "spotLtp": 83820.0,
+                    "pcr": 1.25,
+                    "strikes": [{"strike": 83800, "callLtp": 250.0, "putLtp": 210.0, "callOiChg": -250000, "putOiChg": 450000}],
+                }
+                switched = eng._maybe_auto_switch_symbol_locked("NIFTY")
+                assert switched == "SENSEX" and eng.state["active_symbol"] == "SENSEX"
+    finally:
+        paper_engine.STATE_FILE = orig_state
+        paper_engine.TRADES_CSV = orig_csv
+        for k, v in (("DEFAULT_PROFILE", orig_def), ("AUTO_INDEX_SWITCH", orig_ax), ("AUTO_TRADE_ON_BOOT", orig_ab)):
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 if __name__ == "__main__":
     test_healthcheck_and_lot_sizes()
     test_t1_t2_daily_goal_and_telegram_alerts()
@@ -1244,4 +1317,5 @@ if __name__ == "__main__":
     test_compounding_trailing_gap_summary_and_minimal_ui()
     test_gamma_blast_squeeze_and_rocket_trail()
     test_one_lakh_pro_split_profile()
+    test_three_agent_profit_safety_skills()
     print("ALL TESTS PASSED")
