@@ -165,6 +165,7 @@
       <button id="btnSensex" onclick="setSymbol('SENSEX')">SENSEX (20)</button>
       <button id="btnStratGamma" onclick="applyGammaBlast()" title="World-Best Volatility Squeeze + OI Short-Covering Gamma Blast Hunter (₹5.5k Fixed Budget/Shot -> 2x-5x Rocket Trail, Zero Fakeout Guard)">⚡ GAMMA BLAST</button>
       <button id="btnStratQuant" onclick="applyAgyQuant()" title="Antigravity Mathematical Regime Engine: VWAP Z-Score + 5m/15m MTF + VIX Compression routing Condor / Iron Fly / Debit Spread under Rs.75k safety lock">⚛️ AGY QUANT</button>
+      <button id="btnStrat1L" onclick="applyOneLakhPro()" title="Weekly ₹1,00,000 Compounding Setup: ₹75,000 Selling Core (1 Lot) + ₹25,000 Gamma Blast Pool (₹6.5k/shot) + All 11 Strategies">💼 1L+25k Gamma</button>
       <button id="btnStrat2L" onclick="applyTwoLakhLab()" title="₹2,00,000 Paper Lab: Max 30 Entries/Day | Target +₹25,000 | Risk Lock -₹25,000 (1-Click Reset ₹75k anytime)">🧪 2L Lab (30Tr/±25k)</button>
       <button id="btnStratSafe75k" onclick="applySafe75k()" title="Rs.75,000 Safe Option Selling: 1-Lot Iron Condor / Spread, Max 6 Entries/Day, 3% Daily Risk Lock & Kotak Charges">🛡️ SAFE 75K</button>
       <button id="btnStratFly" onclick="setStrategy('IRON_FLY')" title="4-Leg ATM Iron Butterfly for Expiry & Low VIX">🦋 IRON FLY</button>
@@ -688,6 +689,11 @@
       await api("/api/quant", { reset_trades: false, max_entries: 25, daily_goal: 5000 });
       await refreshState();
     }
+    async function applyOneLakhPro() {
+      if (!confirm("Switch Weekly Compounding Setup to ₹1,00,000 (₹75k Selling + ₹25k Gamma Blast)?")) return;
+      await api("/api/one_lakh", { reset_trades: true, capital: 100000, gamma_pool: 25000, gamma_shot_budget: 6500, daily_goal: 5000, max_daily_loss: 5000, max_entries: 18 });
+      await refreshState();
+    }
     async function applyTwoLakhLab() {
       await api("/api/quant", { reset_trades: false, max_entries: 30, daily_goal: 25000, max_daily_loss: 25000, capital: 200000 });
       await refreshState();
@@ -821,8 +827,11 @@
       }
       document.getElementById("btnStratGamma").className = (s.strategy_mode === "GAMMA_BLAST" || s.gamma_blast_enabled) ? "active" : "";
       document.getElementById("btnStratQuant").className = s.strategy_mode === "AGY_QUANT" ? "active" : "";
+      const btn1l = document.getElementById("btnStrat1L");
+      const capNow = Number(s.wallet?.starting_capital || 0);
+      if (btn1l) btn1l.className = (s.strategy_mode === "AGY_QUANT" && capNow >= 95000 && capNow <= 125000) ? "active" : "";
       const btn2l = document.getElementById("btnStrat2L");
-      if (btn2l) btn2l.className = (s.strategy_mode === "AGY_QUANT" && Number(s.wallet?.starting_capital || 0) >= 190000) ? "active" : "";
+      if (btn2l) btn2l.className = (s.strategy_mode === "AGY_QUANT" && capNow >= 190000) ? "active" : "";
       document.getElementById("btnStratSafe75k").className = s.strategy_mode === "SAFE_75K" ? "active" : "";
       document.getElementById("btnStratFly").className = s.strategy_mode === "IRON_FLY" ? "active" : "";
       document.getElementById("btnStratDebit").className = s.strategy_mode === "DEBIT_SPREAD" ? "active" : "";
@@ -927,7 +936,11 @@
       const gs = s.gap_shield || {};
       const ps = s.persistence || {};
       document.getElementById("stCompoundVal").textContent = `${cp.lot_multiplier || 1} Lot (${cp.enabled ? "AUTO" : "FIXED"})`;
-      document.getElementById("stCompoundSub").textContent = `Next ${Number(cp.lot_multiplier || 1) + 1}L @ ${fmtInr(cp.next_milestone || 150000)} (${cp.milestone_progress_pct || 0}%) | SL -${fmtInr(cp.daily_risk_lock || 2250)}`;
+      const gp = Number(cp.gamma_pool_inr || 25000), sp = Number(cp.selling_pool_inr || 75000), gs_b = Number(cp.gamma_shot_budget_inr || 5500);
+      const splitInfo = (Number(w.starting_capital || 0) >= 95000 && Number(w.starting_capital || 0) <= 125000)
+        ? ` | Split: Sell ₹${(sp/1000).toFixed(0)}k + Gamma ₹${(gp/1000).toFixed(0)}k (₹${(gs_b/1000).toFixed(1)}k/sh)`
+        : "";
+      document.getElementById("stCompoundSub").textContent = `Next ${Number(cp.lot_multiplier || 1) + 1}L @ ${fmtInr(cp.next_milestone || 150000)} (${cp.milestone_progress_pct || 0}%) | SL -${fmtInr(cp.daily_risk_lock || 2250)}${splitInfo}`;
       const icC = document.getElementById("icCompound");
       icC.textContent = `📈 Compound: ${cp.enabled ? "ON" : "OFF"} (${cp.lot_multiplier || 1}L)`;
       icC.className = "mini-badge " + (cp.enabled ? "on" : "");

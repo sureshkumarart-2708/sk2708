@@ -62,8 +62,8 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
             "/health - System Health Check\n"
             "/auto_on | /auto_off - Toggle Auto Engine\n"
             "/demo_on | /demo_off - Toggle Demo Sim\n"
-            "/exit - Exit Current Open Position\n"
-            f"📱 Mobile Wi-Fi Link: {mobile_url}"
+            "/exit - Exit Current Open Position"
+            + (f"\n🌐 Cloud Dashboard: {mobile_url}" if mobile_url else "")
         )
 
     if cmd in ("/morning", "/levels", "/prep"):
@@ -159,6 +159,16 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
             f"Max Loss Lock: -Rs.{s75['config']['max_daily_loss']:,.0f} (3%) | Goal: Rs.{s75['config']['daily_profit_goal']:,.0f} (5%) | Max Entries: {s75['config']['max_auto_trades_per_day']}/day"
         )
 
+    if cmd in ("/1l", "/1lakh", "/onelakh"):
+        s1l = engine.configure_one_lakh_pro(reset_trades=True)
+        return (
+            f"💼 1 LAKH PRO WEEKLY SETUP ACTIVE!\n"
+            f"Capital: Rs.{s1l['wallet']['starting_capital']:,.0f} (Cash Rs.{s1l['wallet']['cash']:,.2f})\n"
+            f"Split: Selling Rs.{s1l['config']['selling_pool_inr']:,.0f} (1 Lot) + Gamma Rs.{s1l['config']['gamma_pool_inr']:,.0f} (Rs.{s1l['config']['gamma_budget_inr']:,.0f}/shot)\n"
+            f"Mode: AGY_QUANT + GAMMA_BLAST ON | Goal +Rs.{s1l['config']['daily_profit_goal']:,.0f} | SL -Rs.{s1l['config']['max_daily_loss']:,.0f}"
+            + (f"\n🌐 Dashboard: {mobile_url}" if mobile_url else "")
+        )
+
     if cmd in ("/scorecard",):
         sc = snap.get("scorecard", {})
         wk = sc.get("weekly", {})
@@ -226,8 +236,8 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
         f"Scans: {ag['scans_total']} | Signals: {ag['signals_detected']} | Executed: {ag['entries_executed']} | Skipped: {ag['skipped_signals']}\n"
         f"T1 Hits: {ag['t1_hits']} | T2 Hits: {ag['t2_hits']} | SL Hits: {ag['sl_hits']}\n"
         f"{pos_line}\n"
-        f"💰 Today P&L: Rs.{w['daily_realized_pnl']:+,.2f} / Goal Rs.{w['daily_profit_goal']:,.0f} | Equity: Rs.{w['equity']:,.2f}\n"
-        f"📱 Phone Link (Same Wi-Fi): {mobile_url}"
+        f"💰 Today P&L: Rs.{w['daily_realized_pnl']:+,.2f} / Goal Rs.{w['daily_profit_goal']:,.0f} | Equity: Rs.{w['equity']:,.2f}"
+        + (f"\n🌐 Cloud Dashboard: {mobile_url}" if mobile_url else "")
     )
 
 
@@ -399,6 +409,19 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                 self._send_json(200, snap)
                 return
 
+            if self.path == "/api/one_lakh":
+                snap = engine.configure_one_lakh_pro(
+                    reset_trades=bool(data.get("reset_trades", True)),
+                    capital=float(data.get("capital", 100000.0) or 100000.0),
+                    gamma_pool=float(data.get("gamma_pool", 25000.0) or 25000.0),
+                    gamma_shot_budget=float(data.get("gamma_shot_budget", 6500.0) or 6500.0),
+                    daily_goal=float(data.get("daily_goal", 5000.0) or 5000.0),
+                    max_daily_loss=float(data.get("max_daily_loss", 5000.0) or 5000.0),
+                    max_entries=int(data.get("max_entries", 18) or 18),
+                )
+                self._send_json(200, snap)
+                return
+
             if self.path == "/api/compounding":
                 en = data.get("enabled") if "enabled" in data else None
                 snap = engine.configure_compounding(enabled=en)
@@ -497,6 +520,7 @@ def main() -> int:
     parser.add_argument("--demo", action="store_true", help="Start in Demo Simulation Mode")
     parser.add_argument("--auto-trade", action="store_true", help="Enable Auto Paper Trading on boot")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open browser")
+    parser.add_argument("--no-telegram", action="store_true", help="Disable Telegram polling/startup ping (Cloud handles Telegram)")
     args = parser.parse_args()
 
     print("=== Running Startup Self-Check ===")
@@ -519,19 +543,26 @@ def main() -> int:
 
     stop_event = threading.Event()
     start_polling_loop(engine, stop_event)
-    engine.notifier.start_command_listener(lambda txt: handle_telegram_command(engine, mobile_url, txt), stop_event)
+    tg_url = public_url if public_url else ""
+    disable_tg = bool(args.no_telegram or os.getenv("DISABLE_TELEGRAM", "").strip().lower() in ("1", "true", "yes"))
+    if not disable_tg:
+        engine.notifier.start_command_listener(lambda txt: handle_telegram_command(engine, tg_url, txt), stop_event)
+    else:
+        print("Telegram Listener    : DISABLED locally (24/7 Cloud handles @nifty_sk_bot)")
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(engine, urls))
     print(f"PC Dashboard Link    : {pc_url}")
-    print(f"Phone Wi-Fi Web Link : {mobile_url}")
+    print(f"Cloud / Web Link     : {mobile_url}")
     print("Tip: Reply /status anytime to @nifty_sk_bot on Telegram (Ctrl+C to stop)")
 
-    engine.notifier.send_async(
-        f"🟢 Paper-Trade Agent Online!\n"
-        f"Health: {health['overall']} | Capital: Rs.{engine.state['starting_capital']:,.0f} | Goal: Rs.{engine.state['config']['daily_profit_goal']:,.0f}\n"
-        f"📱 Phone Link (Same Wi-Fi): {mobile_url}\n"
-        f"💬 Send /status or /trades here anytime for live updates!"
-    )
+    if not disable_tg:
+        cloud_line = f"\n🌐 Cloud Dashboard: {public_url}" if public_url else ""
+        engine.notifier.send_async(
+            f"🟢 Paper-Trade Agent Online!\n"
+            f"Health: {health['overall']} | Capital: Rs.{engine.state['starting_capital']:,.0f} | Goal: Rs.{engine.state['config']['daily_profit_goal']:,.0f}"
+            f"{cloud_line}\n"
+            f"💬 Send /status or /trades here anytime for live updates!"
+        )
 
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(pc_url)).start()

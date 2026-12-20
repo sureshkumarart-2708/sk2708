@@ -1055,6 +1055,27 @@ def test_gamma_blast_squeeze_and_rocket_trail() -> None:
                 assert eng.state["open_position"] is not None
                 assert eng.state["open_position"]["kind"] == "GAMMA_BLAST"
 
+                # 4B. Mini-Squeeze Flag Unlock: prior rally makes comp_rng > 155, but last 5 ticks form tight flag <= 70 -> Mini-Flag Blast!
+                eng.state["open_position"] = None
+                eng.last_exit_ts = 0.0
+                eng.spot_histories["SENSEX"].clear()
+                for s_pt in (83320.0, 83420.0, 83530.0, 83545.0, 83555.0, 83550.0, 83560.0):
+                    eng.spot_histories["SENSEX"].append({"ts": 1, "time": "11:30", "spot": s_pt, "vwap": 83500.0, "pcr": 1.15})
+                eng._evaluate_auto_signal_locked("SENSEX", ch)
+                p_mini = eng.state["open_position"]
+                assert p_mini is not None and p_mini["kind"] == "GAMMA_BLAST" and "Mini-Flag" in p_mini["reason"], p_mini
+
+                # 4C. DEBIT_SPREAD scales to 2 Lots automatically on Rs.2L capital!
+                eng.state["open_position"] = None
+                ok_ds, msg_ds = eng._open_debit_spread_position_locked(
+                    "SENSEX",
+                    {"direction": "BULL_CALL", "opt_type": "CE", "buy_strike": 83500, "sell_strike": 83700, "buy_ltp": 95.0, "sell_ltp": 45.0, "net_debit": 50.0, "qty": 20, "cost": 1000.0},
+                    "Unit Test 2-Lot Debit",
+                    "AUTO",
+                )
+                assert ok_ds, msg_ds
+                assert eng.state["open_position"]["lots"] == 2 and eng.state["open_position"]["qty"] == 40
+
             # 5. Offline deterministic backtest check for GAMMA_BLAST
             bars = backtest_engine.fetch_yahoo_ohlc("NIFTY", range_str="60d", interval="15m") if False else [
                 {"date": "2026-12-01", "open": 25000, "high": 25020, "low": 24990, "close": 25010} for _ in range(10)
@@ -1062,6 +1083,59 @@ def test_gamma_blast_squeeze_and_rocket_trail() -> None:
             d_bars = [{"date": "2026-11-30", "open": 24900, "high": 25050, "low": 24850, "close": 25000}, {"date": "2026-12-01", "open": 25000, "high": 25200, "low": 24980, "close": 25150}]
             bt_g = backtest_engine.run_safe75k_backtest("NIFTY", bars_15m=bars, daily_bars=d_bars, strategy="GAMMA_BLAST")
             assert bt_g["strategy"] == "GAMMA_BLAST" and bt_g["days_tested"] == 1
+    finally:
+        paper_engine.STATE_FILE = orig_state
+        paper_engine.TRADES_CSV = orig_csv
+
+
+def test_one_lakh_pro_split_profile() -> None:
+    """Verify Weekly Rs.1,00,000 Compounding + Rs.25,000 Gamma Blast Split & /api/one_lakh."""
+    orig_state, orig_csv = paper_engine.STATE_FILE, paper_engine.TRADES_CSV
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            paper_engine.STATE_FILE = Path(tmp) / "state_1l.json"
+            paper_engine.TRADES_CSV = Path(tmp) / "trades_1l.csv"
+            eng = paper_engine.PaperTradeEngine(demo_mode=True)
+            eng.state["realized_pnl"] = -5000.0
+            eng.state["cash"] = 70000.0
+            s1l = eng.configure_one_lakh_pro(reset_trades=True)
+            assert s1l["wallet"]["starting_capital"] == 100000.0
+            assert s1l["wallet"]["cash"] == 100000.0
+            assert s1l["wallet"]["equity"] == 100000.0
+            assert s1l["wallet"]["realized_pnl"] == 0.0
+            assert s1l["strategy_mode"] == "AGY_QUANT"
+            assert s1l["gamma_blast_enabled"] is True
+            assert s1l["config"]["selling_pool_inr"] == 75000.0
+            assert s1l["config"]["gamma_pool_inr"] == 25000.0
+            assert s1l["config"]["gamma_budget_inr"] == 6500.0
+            assert s1l["config"]["daily_profit_goal"] == 5000.0
+            assert s1l["config"]["max_daily_loss"] == 5000.0
+            assert s1l["compounding"]["lot_multiplier"] == 1
+            assert s1l["compounding"]["gamma_pool_inr"] == 25000.0
+            assert s1l["compounding"]["selling_pool_inr"] == 75000.0
+
+            # HTTP /api/one_lakh & Telegram /1l smoke test
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), paper_server.make_handler(eng, {"pc": "http://127.0.0.1", "mobile": "http://127.0.0.1"}))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/one_lakh",
+                    data=json.dumps({"reset_trades": True, "capital": 100000, "gamma_pool": 25000}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with opener.open(req, timeout=5) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                    assert res["wallet"]["starting_capital"] == 100000.0
+                    assert res["config"]["gamma_pool_inr"] == 25000.0
+                reply = paper_server.handle_telegram_command(eng, "https://cloud.test", "/1l")
+                assert "1 LAKH PRO" in reply and "Gamma Rs.25,000" in reply
+            finally:
+                srv.shutdown()
+                srv.server_close()
     finally:
         paper_engine.STATE_FILE = orig_state
         paper_engine.TRADES_CSV = orig_csv
@@ -1080,4 +1154,5 @@ if __name__ == "__main__":
     test_institutional_secrets_and_25_entry_quant()
     test_compounding_trailing_gap_summary_and_minimal_ui()
     test_gamma_blast_squeeze_and_rocket_trail()
+    test_one_lakh_pro_split_profile()
     print("ALL TESTS PASSED")
