@@ -1194,6 +1194,37 @@ def test_one_lakh_pro_split_profile() -> None:
                 eng._update_open_position_locked(ch_goal, "NIFTY")
                 assert eng.state["open_position"] is None
                 assert eng.state["closed_trades"][0]["exit_reason"] == "GOAL_SNIPER_EXIT"
+
+            # 4) Fast Conviction Extraction >= 75 unlocks BUY_OPTION cleanly even after DEBIT_SPREAD
+            eng.configure_one_lakh_pro(reset_trades=True)
+            eng.set_controls(active_symbol="NIFTY", auto_trade=True)
+            with eng.lock:
+                eng.state["config"]["gamma_blast_enabled"] = False
+                eng.state["closed_trades"] = [{"id": "DS-OLD", "date": eng.state["last_trade_date"], "symbol": "NIFTY", "contract": "NIFTY 25700/25800 CE DEBIT", "qty": 65, "entry_ltp": 45.0, "exit_ltp": 40.0, "pnl": -325.0, "exit_reason": "STOP_LOSS", "mode": "AUTO"}]
+                eng.last_exit_ts = 0.0
+                eng.opening_ranges["NIFTY"] = {"date": eng.state["last_trade_date"], "orh": 25900.0, "orl": 25700.0}
+                eng.vwap_acc["NIFTY"] = {"num": 25760.0, "den": 1.0, "last_spot": 25825.0, "val": 25760.0}
+                eng.mtf_trends["NIFTY"] = {"alignment": "STRONG_BULL"}
+                eng.spot_histories["NIFTY"].clear()
+                for sx in (25765.0, 25775.0, 25795.0, 25825.0):
+                    eng.spot_histories["NIFTY"].append({"ts": 1, "time": "10:10", "spot": sx, "vwap": 25760.0, "pcr": 1.15})
+                ch_fast = {
+                    "spotLtp": 25825.0,
+                    "pcr": 1.18,
+                    "maxPutOiStrike": 25600,
+                    "maxCallOiStrike": 26200,
+                    "strikes": [
+                        {"strike": 25800, "callLtp": 120.0, "putLtp": 95.0, "callOiChg": -180000, "putOiChg": 320000},
+                        {"strike": 25850, "callLtp": 92.0, "putLtp": 120.0, "callOiChg": -120000, "putOiChg": 240000},
+                    ],
+                }
+                eng.latest_chains["NIFTY"] = ch_fast
+                snap_v3 = eng.get_snapshot_locked()
+                assert snap_v3["quant_regime"]["conviction_score"] >= 75, snap_v3["quant_regime"]
+                eng._evaluate_auto_signal_locked("NIFTY", ch_fast)
+                assert eng.state["open_position"] is not None
+                assert eng.state["open_position"]["kind"] == "BUY_OPTION"
+                assert "FAST-TRACK" in eng.state["open_position"]["reason"]
     finally:
         paper_engine.STATE_FILE = orig_state
         paper_engine.TRADES_CSV = orig_csv

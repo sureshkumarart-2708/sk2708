@@ -235,6 +235,7 @@
           <span id="agentPhase" style="color:var(--cyan); margin-left:6px; font-weight:600;">Initializing...</span>
         </div>
         <div style="color:var(--muted); font-size:11.5px;">
+          Conviction: <strong id="agConv" style="color:var(--cyan);">--/100</strong> &nbsp;|&nbsp;
           Last Scan: <strong id="agScanTime">--</strong> &nbsp;|&nbsp; Uptime: <strong id="agUptime">0m</strong>
         </div>
       </div>
@@ -902,6 +903,9 @@
       document.getElementById("agentDot").className = ag.running ? "dot" : "dot paused";
       document.getElementById("agentPhase").textContent = ag.phase || "--";
       document.getElementById("agScanTime").textContent = ag.last_scan_at || "--";
+      const qrTop = s.quant_regime || {};
+      const convEl = document.getElementById("agConv");
+      if (convEl) convEl.textContent = `${qrTop.conviction_score ?? "--"}/100 (${qrTop.conviction_verdict || "--"})`;
       document.getElementById("agUptime").textContent = fmtUptime(ag.uptime_sec);
       document.getElementById("mScans").textContent = ag.scans_total || 0;
       document.getElementById("mSignals").textContent = ag.signals_detected || 0;
@@ -990,7 +994,7 @@
       const qr = s.quant_regime || {};
       const mtfBadge = document.getElementById("mtfBadge");
       const al = mtf.alignment || "--";
-      mtfBadge.textContent = `${al} | Z:${Number(qr.z_score || 0).toFixed(2)}`;
+      mtfBadge.textContent = `${al} | Z:${Number(qr.z_score || 0).toFixed(2)} | Conv:${qr.conviction_score ?? 0}`;
       mtfBadge.className = "pill " + (al === "STRONG_BULL" ? "pass" : (al === "STRONG_BEAR" ? "fail" : "warn"));
       const tf5 = mtf.tf5m || mtf.tf_5m || {}, tf15 = mtf.tf15m || mtf.tf_15m || {};
       document.getElementById("mtf5m").textContent = tf5.bias ? `${tf5.bias} (RSI ${tf5.rsi ?? "--"})` : "--";

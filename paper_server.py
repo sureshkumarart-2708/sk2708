@@ -232,7 +232,7 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
     return (
         f"📊 AGENT LIVE STATUS ({'ON' if ag['running'] else 'PAUSED'})\n"
         f"Symbol: {snap['active_symbol']} | Mode: {snap['strategy_mode']} ({'DEMO' if snap['demo_mode'] else 'LIVE'})\n"
-        f"VWAP: {snap.get('vwap', '--')} ({snap.get('vwap_bias', '--')})\n"
+        f"⚡ Conviction: {snap.get('quant_regime', {}).get('conviction_score', 0)}/100 ({snap.get('quant_regime', {}).get('conviction_verdict', '--')}) | VWAP: {snap.get('vwap', '--')} ({snap.get('vwap_bias', '--')})\n"
         f"Phase: {ag['phase']}\n"
         f"Scans: {ag['scans_total']} | Signals: {ag['signals_detected']} | Executed: {ag['entries_executed']} | Skipped: {ag['skipped_signals']}\n"
         f"T1 Hits: {ag['t1_hits']} | T2 Hits: {ag['t2_hits']} | SL Hits: {ag['sl_hits']}\n"
@@ -505,7 +505,9 @@ def start_polling_loop(engine: PaperTradeEngine, stop_event: threading.Event) ->
     def loop() -> None:
         while not stop_event.is_set():
             engine.poll_once()
-            interval = 2.0
+            # 1.0s Fast Execution Scan when Market Live Open, Open Trade active, or Demo Sim; 3.0s idle off-hours
+            fast = bool(engine.state.get("demo_mode") or engine.state.get("open_position") is not None or engine.is_live_market_open())
+            interval = 1.0 if fast else 3.0
             stop_event.wait(interval)
 
     t = threading.Thread(target=loop, daemon=True)

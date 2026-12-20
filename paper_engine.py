@@ -702,6 +702,44 @@ class PaperTradeEngine:
                     return "EARLY_VWAP_FLIP"
         return None
 
+    def _compute_quant_conviction_locked(
+        self, symbol: str, chain: Optional[dict], spot_now: float, vwap_val: float, z_sc: float, inst: dict
+    ) -> Dict[str, Any]:
+        """Extract 5-factor Quant Conviction (0-100) from Z-Score, Tick Velocity, OI Imbalance, MTF & Cross-Index."""
+        hist = list(self.spot_histories[symbol])
+        vel_1 = round(spot_now - float(hist[-2]["spot"]), 2) if len(hist) >= 2 and spot_now > 0 else 0.0
+        vel_3 = round(spot_now - float(hist[-4]["spot"]), 2) if len(hist) >= 4 and spot_now > 0 else vel_1
+        min_mv = float(SYMBOL_SPECS[symbol]["min_move_pts"])
+        vel_pts = min(
+            25,
+            int(round((abs(vel_1) / max(1.0, min_mv * 0.45)) * 12.5 + (abs(vel_3) / max(1.0, min_mv)) * 12.5)),
+        )
+        z_pts = min(30, int(round(abs(z_sc) * 15.0)))
+        ce_chg = int(inst.get("ce_oi_chg", 0))
+        pe_chg = int(inst.get("pe_oi_chg", 0))
+        oi_diff = pe_chg - ce_chg
+        bull_dir = z_sc > 0.05 or (z_sc >= -0.05 and vel_3 >= 0)
+        oi_aligned = (bull_dir and oi_diff > 0) or ((not bull_dir) and oi_diff < 0)
+        oi_pts = min(20, 10 + int(abs(oi_diff) > 50000) * 10) if oi_aligned else 0
+        mtf = self.mtf_trends.get(symbol) or {}
+        al = str(mtf.get("alignment", "MIXED_SIDEWAYS"))
+        mtf_pts = 15 if ((bull_dir and al == "STRONG_BULL") or ((not bull_dir) and al == "STRONG_BEAR")) else (6 if al == "MIXED_SIDEWAYS" else 0)
+        cross_ok = (bull_dir and not inst.get("div_bull")) or ((not bull_dir) and not inst.get("div_bear"))
+        cross_pts = (
+            10
+            if (cross_ok and (abs(float(inst.get("bn_pct", 0))) >= 0.08 or abs(float(inst.get("rel_pct", 0))) >= 0.08))
+            else (5 if cross_ok else 0)
+        )
+        score = max(0, min(100, z_pts + vel_pts + oi_pts + mtf_pts + cross_pts))
+        verdict = f"{'BULL' if bull_dir else 'BEAR'} {'FAST-TRACK' if score >= 75 else ('ACTIVE' if score >= 50 else 'CHOP')}"
+        return {
+            "score": score,
+            "direction": "BULL" if bull_dir else "BEAR",
+            "velocity_1t": vel_1,
+            "velocity_3t": vel_3,
+            "verdict": verdict,
+        }
+
     def _evaluate_gap_expiry_shield_locked(
         self, symbol: str, now_hhmm: Optional[str] = None, weekday_override: Optional[int] = None
     ) -> Dict[str, Any]:
@@ -2530,8 +2568,17 @@ class PaperTradeEngine:
 
         cooldown = float(cfg.get("demo_cooldown_sec", 10) if self.state.get("demo_mode") else cfg.get("live_cooldown_sec", 180))
         fast_reasons = ("STALL_PROFIT_HARVEST", "EARLY_VWAP_FLIP", "TRAILING_PROFIT_LOCK", "TARGET_2_HIT", "VWAP_FLIP_EXIT")
-        if self.state.get("strategy_mode") == "AGY_QUANT" and getattr(self, "last_exit_reason", "") in fast_reasons:
-            cooldown = min(cooldown, float(cfg.get("fast_rotate_cooldown_sec", 5.0)))
+        if self.state.get("strategy_mode") == "AGY_QUANT":
+            if getattr(self, "last_exit_reason", "") in fast_reasons:
+                cooldown = min(cooldown, float(cfg.get("fast_rotate_cooldown_sec", 5.0)))
+            elif self.last_exit_ts and (time.time() - self.last_exit_ts) >= 10.0:
+                sp_now = float(chain.get("spotLtp") or 0.0)
+                vw_now = float(self.vwap_acc[symbol]["val"] or sp_now)
+                z_fast = self._compute_spot_zscore_locked(symbol, sp_now, vw_now)
+                inst_fast = self._evaluate_institutional_secrets_locked(symbol, chain)
+                conv_fast = self._compute_quant_conviction_locked(symbol, chain, sp_now, vw_now, z_fast, inst_fast)
+                if conv_fast["score"] >= 75:
+                    cooldown = min(cooldown, 10.0)
         if self.last_exit_ts and (time.time() - self.last_exit_ts) < cooldown:
             rem = int(cooldown - (time.time() - self.last_exit_ts))
             self.agent_phase = f"Cooldown ({rem}s remaining before next scan)"
@@ -2583,15 +2630,6 @@ class PaperTradeEngine:
             if len(auto_closed) >= consec_lim and all(float(t.get("pnl", 0)) < 0 for t in auto_closed[:consec_lim]):
                 self._record_skip_locked(f"AGY_QUANT GUARD: Paused after {consec_lim} consecutive losses to protect capital")
                 return
-            if not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") < "09:30":
-                self.agent_phase = "AGY_QUANT Shield: Calibrating 09:15-09:30 ORH/ORL & Z-Score"
-                return
-            if cfg.get("gamma_blast_enabled", False):
-                if self._try_gamma_blast_signal_locked(
-                    symbol, chain, hist, spot_now, spot_prev, above_vwap, below_vwap, vwap, cfg, m, standalone=False
-                ):
-                    return
-
             z_sc = self._compute_spot_zscore_locked(symbol, spot_now, vwap)
             vix_val = float((self.market_ticker.get("VIX") or {}).get("ltp") or 14.85)
             orb = self.opening_ranges[symbol]
@@ -2601,13 +2639,25 @@ class PaperTradeEngine:
             mtf = self.mtf_trends.get(symbol)
             al = mtf.get("alignment", "MIXED_SIDEWAYS") if mtf else "MIXED_SIDEWAYS"
             inst = self._evaluate_institutional_secrets_locked(symbol, chain)
+            conv = self._compute_quant_conviction_locked(symbol, chain, spot_now, vwap, z_sc, inst)
+            conv_sc = int(conv["score"])
 
-            # Directional Breakouts (Blocked cleanly by 4 Institutional Secrets if Trap / Midday Chop / Divergence / IV Crush)
+            if not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") < "09:30":
+                if not (datetime.now().strftime("%H:%M") >= "09:22" and conv_sc >= 80):
+                    self.agent_phase = f"AGY_QUANT Shield: Calibrating 09:15-09:30 (Conv {conv_sc}/100)"
+                    return
+            if cfg.get("gamma_blast_enabled", False):
+                if self._try_gamma_blast_signal_locked(
+                    symbol, chain, hist, spot_now, spot_prev, above_vwap, below_vwap, vwap, cfg, m, standalone=False
+                ):
+                    return
+
+            # Directional Breakouts (Blocked cleanly by 4 Institutional Secrets unless Conviction >= 78 Fast-Track)
             vwap_buf = 12.0 if symbol == "NIFTY" else 35.0
             want_bull = spot_now > (orh + brk_pts) and spot_now >= (vwap + vwap_buf)
             want_bear = spot_now < (orl - brk_pts) and spot_now <= (vwap - vwap_buf)
 
-            if (want_bull or want_bear) and inst["midday_chop"] and max_e < 20:
+            if (want_bull or want_bear) and inst["midday_chop"] and max_e < 20 and conv_sc < 78:
                 self._record_skip_locked("SKIP MIDDAY CHOP SHIELD (11:45-13:15): Breakout blocked; Sideways Condor/Fly preferred")
                 return
             if want_bull and inst["bull_trap"]:
@@ -2631,7 +2681,7 @@ class PaperTradeEngine:
                     ds = self._pick_debit_spread(symbol, chain, "BULL_CALL", float(self.state["cash"]))
                     if ds and float(ds["net_debit"]) >= 32.0:
                         m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
-                        self._open_debit_spread_position_locked(symbol, ds, f"AGY_QUANT BULL_CALL (Z={z_sc:+.2f}, OI={inst['oi_verdict']})", "AUTO")
+                        self._open_debit_spread_position_locked(symbol, ds, f"AGY_QUANT BULL_CALL (Z={z_sc:+.2f}, Conv={conv_sc}, OI={inst['oi_verdict']})", "AUTO")
                         return
             if want_bear and z_sc <= -1.90 and al != "STRONG_BULL":
                 if inst["high_iv"]:
@@ -2640,11 +2690,15 @@ class PaperTradeEngine:
                     ds = self._pick_debit_spread(symbol, chain, "BEAR_PUT", float(self.state["cash"]))
                     if ds and float(ds["net_debit"]) >= 32.0:
                         m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
-                        self._open_debit_spread_position_locked(symbol, ds, f"AGY_QUANT BEAR_PUT (Z={z_sc:+.2f}, OI={inst['oi_verdict']})", "AUTO")
+                        self._open_debit_spread_position_locked(symbol, ds, f"AGY_QUANT BEAR_PUT (Z={z_sc:+.2f}, Conv={conv_sc}, OI={inst['oi_verdict']})", "AUTO")
                         return
 
-            # Controlled Trend Breakout / Momentum -> Balance Option BUYING (1-Lot) + SMART CREDIT SPREAD
-            last_auto_buy = any("CE" in str(t.get("contract", "")) or "PE" in str(t.get("contract", "")) for t in auto_closed[:1] if "SPREAD" not in str(t.get("contract", "")))
+            # Controlled Trend Breakout / Momentum -> True Naked Buy Loss Penalty Only (Never blocks after Spreads/Wins!)
+            def _is_naked_loss(t: dict) -> bool:
+                c = str(t.get("contract", "")).upper()
+                naked = ("DEBIT" not in c and "SPREAD" not in c and "GAMMA" not in c and "CONDOR" not in c and "FLY" not in c)
+                return naked and float(t.get("pnl", 0.0)) <= 0.0
+            last_auto_buy = any(_is_naked_loss(t) for t in auto_closed[:1]) and conv_sc < 75
             if want_bull and al != "STRONG_BEAR":
                 m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
                 if not inst["high_iv"] and not last_auto_buy:
@@ -2652,7 +2706,7 @@ class PaperTradeEngine:
                     if pick:
                         strike, ltp, qty, _ = pick
                         l_mult = self._active_lot_multiplier_locked(ltp * self.lot_sizes[symbol])
-                        self._open_buy_position_locked(symbol, strike, "CE", ltp, self.lot_sizes[symbol] * l_mult, l_mult, f"AGY_QUANT Momentum BUY CE (Z={z_sc:+.2f}, IV={inst['atm_iv_pct']}%)", "AUTO")
+                        self._open_buy_position_locked(symbol, strike, "CE", ltp, self.lot_sizes[symbol] * l_mult, l_mult, f"AGY_QUANT Momentum BUY CE (Z={z_sc:+.2f}, Conv={conv_sc}/100)", "AUTO")
                         return
                 sp = self._pick_credit_spread(symbol, chain, "BULL_PUT", float(self.state["cash"]), min_credit=18.0)
                 if sp:
@@ -2665,41 +2719,42 @@ class PaperTradeEngine:
                     if pick:
                         strike, ltp, qty, _ = pick
                         l_mult = self._active_lot_multiplier_locked(ltp * self.lot_sizes[symbol])
-                        self._open_buy_position_locked(symbol, strike, "PE", ltp, self.lot_sizes[symbol] * l_mult, l_mult, f"AGY_QUANT Momentum BUY PE (Z={z_sc:+.2f}, IV={inst['atm_iv_pct']}%)", "AUTO")
+                        self._open_buy_position_locked(symbol, strike, "PE", ltp, self.lot_sizes[symbol] * l_mult, l_mult, f"AGY_QUANT Momentum BUY PE (Z={z_sc:+.2f}, Conv={conv_sc}/100)", "AUTO")
                         return
                 sp = self._pick_credit_spread(symbol, chain, "BEAR_CALL", float(self.state["cash"]), min_credit=18.0)
                 if sp:
                     self._open_spread_position_locked(symbol, sp, f"AGY_QUANT BEAR_CALL (Z={z_sc:+.2f}, {inst['cross_verdict']})", "AUTO", smart=True)
                     return
 
-            # Moderate VWAP Trend Impulse (|Z| >= 0.65, or >= 0.40 in 30-entry lab) -> BUY_OPTION or SMART CREDIT SPREAD
-            z_trig = 0.40 if max_e >= 20 else 0.65
+            # Fast-Track Conviction >= 75 OR Moderate VWAP Trend Impulse
+            z_trig = 0.35 if conv_sc >= 75 else (0.40 if max_e >= 20 else 0.65)
+            fast_tag = "FAST-TRACK" if conv_sc >= 75 else "VWAP"
             if not want_bull and not want_bear:
-                if (z_sc >= z_trig or spot_chg >= min_move) and above_vwap and al != "STRONG_BEAR" and not inst["bull_trap"]:
+                if (z_sc >= z_trig or spot_chg >= min_move or conv_sc >= 75 and conv["direction"] == "BULL") and above_vwap and al != "STRONG_BEAR" and not inst["bull_trap"]:
                     m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
                     if not inst["high_iv"] and not last_auto_buy:
                         pick = self._pick_buy_strike_and_lots(symbol, chain, "CE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
                         if pick:
                             strike, ltp, qty, _ = pick
                             l_mult = self._active_lot_multiplier_locked(ltp * self.lot_sizes[symbol])
-                            self._open_buy_position_locked(symbol, strike, "CE", ltp, self.lot_sizes[symbol] * l_mult, l_mult, f"AGY_QUANT VWAP BUY CE (Z={z_sc:+.2f}, d={spot_chg:+.1f})", "AUTO")
+                            self._open_buy_position_locked(symbol, strike, "CE", ltp, self.lot_sizes[symbol] * l_mult, l_mult, f"AGY_QUANT {fast_tag} BUY CE (Z={z_sc:+.2f}, Conv={conv_sc}/100, d={spot_chg:+.1f})", "AUTO")
                             return
                     sp = self._pick_credit_spread(symbol, chain, "BULL_PUT", float(self.state["cash"]), min_credit=18.0)
                     if sp:
-                        self._open_spread_position_locked(symbol, sp, f"AGY_QUANT Trend BULL_PUT (Z={z_sc:+.2f}, d={spot_chg:+.1f})", "AUTO", smart=True)
+                        self._open_spread_position_locked(symbol, sp, f"AGY_QUANT {fast_tag} BULL_PUT (Z={z_sc:+.2f}, Conv={conv_sc}/100)", "AUTO", smart=True)
                         return
-                if (z_sc <= -z_trig or spot_chg <= -min_move) and below_vwap and al != "STRONG_BULL" and not inst["bear_trap"]:
+                if (z_sc <= -z_trig or spot_chg <= -min_move or conv_sc >= 75 and conv["direction"] == "BEAR") and below_vwap and al != "STRONG_BULL" and not inst["bear_trap"]:
                     m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
                     if not inst["high_iv"] and not last_auto_buy:
                         pick = self._pick_buy_strike_and_lots(symbol, chain, "PE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
                         if pick:
                             strike, ltp, qty, _ = pick
                             l_mult = self._active_lot_multiplier_locked(ltp * self.lot_sizes[symbol])
-                            self._open_buy_position_locked(symbol, strike, "PE", ltp, self.lot_sizes[symbol] * l_mult, l_mult, f"AGY_QUANT VWAP BUY PE (Z={z_sc:+.2f}, d={spot_chg:+.1f})", "AUTO")
+                            self._open_buy_position_locked(symbol, strike, "PE", ltp, self.lot_sizes[symbol] * l_mult, l_mult, f"AGY_QUANT {fast_tag} BUY PE (Z={z_sc:+.2f}, Conv={conv_sc}/100, d={spot_chg:+.1f})", "AUTO")
                             return
                     sp = self._pick_credit_spread(symbol, chain, "BEAR_CALL", float(self.state["cash"]), min_credit=18.0)
                     if sp:
-                        self._open_spread_position_locked(symbol, sp, f"AGY_QUANT Trend BEAR_CALL (Z={z_sc:+.2f}, d={spot_chg:+.1f})", "AUTO", smart=True)
+                        self._open_spread_position_locked(symbol, sp, f"AGY_QUANT {fast_tag} BEAR_CALL (Z={z_sc:+.2f}, Conv={conv_sc}/100)", "AUTO", smart=True)
                         return
 
             # True Sideways Equilibrium ONLY (max 2 Condors/day; skip early morning / Gap Days >= 0.70%)
@@ -2720,7 +2775,7 @@ class PaperTradeEngine:
                         self._open_iron_condor_position_locked(symbol, ic, f"AGY_QUANT Wide IRON_CONDOR ({inst['iv_verdict']}, Z={z_sc:+.2f})", "AUTO")
                         return
 
-            self.agent_phase = f"AGY_QUANT ({symbol}) | Z={z_sc:+.2f} | {inst['oi_verdict']} | {inst['time_window']}"
+            self.agent_phase = f"AGY_QUANT ({symbol}) | Z={z_sc:+.2f} | Conv {conv_sc}/100 ({conv['verdict']}) | {inst['oi_verdict']}"
             self._log_signal_locked(f"QUANT SCAN {symbol}: Z={z_sc:+.2f}, {inst['oi_verdict']}, {inst['cross_verdict']}, IV={inst['atm_iv_pct']}%")
             return
 
@@ -3032,9 +3087,9 @@ class PaperTradeEngine:
             if demo and not self.market_ticker.get("VIX"):
                 self.market_ticker["VIX"] = {"ltp": 14.85, "prev_close": 14.52, "chg": 0.33, "pct": 2.27}
                 self.market_ticker["vix_mood"] = "NORMAL (14-18)"
-            if not demo and (time.time() - self.market_ticker_ts) > 15.0:
+            if not demo and (time.time() - self.market_ticker_ts) > 8.0:
                 self._refresh_market_ticker_async()
-            if not demo and (time.time() - self.mtf_ts.get(symbol, 0.0)) > 180.0:
+            if not demo and (time.time() - self.mtf_ts.get(symbol, 0.0)) > 45.0:
                 self._refresh_mtf_async(symbol)
             if not demo and (time.time() - self.next_exp_ts.get(symbol, 0.0)) > 180.0:
                 self._refresh_next_expiry_async(symbol)
@@ -3595,12 +3650,20 @@ class PaperTradeEngine:
             "market_ticker": self.market_ticker,
             "mtf_trend": self.mtf_trends.get(sym),
             "institutional_secrets": (inst := self._evaluate_institutional_secrets_locked(sym, chain)),
-            "quant_regime": {
-                "z_score": self._compute_spot_zscore_locked(sym, spot_now, vwap_val),
-                "vix": float((self.market_ticker.get("VIX") or {}).get("ltp") or 0.0),
-                "next_expiry": (self.next_expiry_chains.get(sym) or {}).get("expiry"),
-                "open_pop_pct": self._compute_pop_pct(sym, chain, pos, float(inst.get("atm_iv_pct") or 1.1)) if pos else 0.0,
-            },
+            "quant_regime": (
+                lambda z_now: (
+                    lambda conv_now: {
+                        "z_score": z_now,
+                        "conviction_score": conv_now["score"],
+                        "conviction_verdict": conv_now["verdict"],
+                        "velocity_1t": conv_now["velocity_1t"],
+                        "velocity_3t": conv_now["velocity_3t"],
+                        "vix": float((self.market_ticker.get("VIX") or {}).get("ltp") or 0.0),
+                        "next_expiry": (self.next_expiry_chains.get(sym) or {}).get("expiry"),
+                        "open_pop_pct": self._compute_pop_pct(sym, chain, pos, float(inst.get("atm_iv_pct") or 1.1)) if pos else 0.0,
+                    }
+                )(self._compute_quant_conviction_locked(sym, chain, spot_now, vwap_val, z_now, inst))
+            )(self._compute_spot_zscore_locked(sym, spot_now, vwap_val)),
             "chains_summary": {
                 k: {
                     "spotLtp": float((self.latest_chains.get(k) or {}).get("spotLtp") or 0.0),
