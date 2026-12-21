@@ -327,6 +327,7 @@ class PaperTradeEngine:
                 "day_profit_peak_inr": 0.0,
                 "day_ratchet_floor_inr": 0.0,
                 "day_ratchet_date": "",
+                "day_milestone_tier": 0,
                 "auto_index_switch": False,
                 "f1_team_enabled": False,
                 "gap_shield_enabled": True,
@@ -377,11 +378,15 @@ class PaperTradeEngine:
             else:
                 g_shot_env = float(os.getenv("GAMMA_SHOT_BUDGET", "6500") or 6500.0)
                 max_e_env = int(os.getenv("MAX_ENTRIES", "25") or 25)
+                goal_env = float(os.getenv("DAILY_GOAL", "7500") or 7500.0)
+                loss_env = float(os.getenv("MAX_DAILY_LOSS", "15000") or 15000.0)
                 g_nifty_env = os.getenv("GAMMA_NIFTY_ONLY", "0").strip() in ("1", "true", "True")
                 sq_env = os.getenv("SQUARE_OFF_HHMM", "15:24").strip() or "15:24"
                 self.configure_one_lakh_pro(
                     reset_trades=True,
                     gamma_shot_budget=g_shot_env,
+                    daily_goal=goal_env,
+                    max_daily_loss=loss_env,
                     max_entries=max_e_env,
                     auto_index_switch=(os.getenv("AUTO_INDEX_SWITCH", "1").strip() in ("1", "true", "True")),
                     gamma_nifty_only=g_nifty_env,
@@ -733,20 +738,49 @@ class PaperTradeEngine:
             cfg["day_ratchet_date"] = today
             cfg["day_profit_peak_inr"] = round(max(0.0, daily_pnl), 2)
             cfg["day_ratchet_floor_inr"] = 0.0
+            cfg["day_milestone_tier"] = 0
         if not cfg.get("day_ratchet_enabled", True):
             return daily_pnl, 0.0
         goal = max(1000.0, float(cfg.get("daily_profit_goal", 5000.0)))
         peak = max(float(cfg.get("day_profit_peak_inr", 0.0)), daily_pnl)
         cfg["day_profit_peak_inr"] = round(peak, 2)
         old_floor = float(cfg.get("day_ratchet_floor_inr", 0.0))
+        old_tier = int(cfg.get("day_milestone_tier", 0) or 0)
         new_floor = old_floor
-        if peak >= goal * 0.80:
-            new_floor = max(new_floor, round(goal * 0.60, 2))
-        elif peak >= goal * 0.60:
-            new_floor = max(new_floor, round(goal * 0.42, 2))
-        if new_floor > old_floor:
+        new_tier = old_tier
+        if goal >= 15000.0:
+            # 4-Tier Progressive Milestone Ladder for Rs.15k-25k+ targets (keeps >= Rs.5k cushion above floor!)
+            if peak >= goal * 0.80:
+                new_floor = max(new_floor, round(goal * 0.60, 2))
+                new_tier = max(new_tier, 4)
+            elif peak >= goal * 0.65:
+                new_floor = max(new_floor, round(goal * 0.42, 2))
+                new_tier = max(new_tier, 3)
+            elif peak >= goal * 0.50:
+                new_floor = max(new_floor, round(goal * 0.26, 2))
+                new_tier = max(new_tier, 2)
+            elif peak >= goal * 0.30:
+                new_floor = max(new_floor, round(goal * 0.10, 2))
+                new_tier = max(new_tier, 1)
+        else:
+            if peak >= goal * 0.80:
+                new_floor = max(new_floor, round(goal * 0.60, 2))
+                new_tier = max(new_tier, 2)
+            elif peak >= goal * 0.60:
+                new_floor = max(new_floor, round(goal * 0.42, 2))
+                new_tier = max(new_tier, 1)
+        if new_floor > old_floor or new_tier > old_tier:
             cfg["day_ratchet_floor_inr"] = new_floor
-            self._log_signal_locked(f"🛡️ DAY PROFIT RATCHET LOCKED: Peak +Rs.{peak:,.0f} -> Guaranteed Floor +Rs.{new_floor:,.0f}")
+            cfg["day_milestone_tier"] = new_tier
+            msg = (
+                f"🏁 MILESTONE {new_tier} HIT! Peak +Rs.{peak:,.0f} / Rs.{goal:,.0f} "
+                f"-> Guaranteed Green Floor LOCKED at +Rs.{new_floor:,.0f}"
+                if goal >= 15000.0
+                else f"🛡️ DAY PROFIT RATCHET LOCKED: Peak +Rs.{peak:,.0f} -> Guaranteed Floor +Rs.{new_floor:,.0f}"
+            )
+            self._log_signal_locked(msg)
+            if goal >= 15000.0 and new_tier > old_tier and not self.state.get("demo_mode"):
+                self._notify(msg)
             self._save_state_locked()
         return daily_pnl, float(cfg.get("day_ratchet_floor_inr", 0.0))
 
@@ -860,7 +894,8 @@ class PaperTradeEngine:
         now_dt = datetime.now()
         hhmm = now_hhmm if now_hhmm is not None else now_dt.strftime("%H:%M")
         wd = weekday_override if weekday_override is not None else now_dt.weekday()
-        is_expiry = (symbol == "NIFTY" and wd == 3) or (symbol == "SENSEX" and wd in (1, 4))
+        # NIFTY weekly expiry moved to Tuesday (wd==1); retain Thursday (wd==3) guard as well
+        is_expiry = (symbol == "NIFTY" and wd in (1, 3)) or (symbol == "SENSEX" and wd in (1, 3, 4))
         in_open_window = ("09:15" <= hhmm < "09:30")
         live_mode = (not self.state.get("demo_mode", False)) or (now_hhmm is not None)
         blocked = bool(enabled and live_mode and in_open_window and (gap_pct >= thr_pct or is_expiry))
@@ -1164,6 +1199,103 @@ class PaperTradeEngine:
                 best = (st, round(ltp, 2), qty, lots)
         return best
 
+    def _recent_loss_streak_locked(self) -> int:
+        """Count consecutive losing FINAL exits today (ignoring GAMMA_T1_PARTIAL scale-outs)."""
+        streak = 0
+        for t in self._trades_today_locked():
+            if str(t.get("exit_reason", "")) == "GAMMA_T1_PARTIAL":
+                continue
+            if float(t.get("pnl", 0.0)) < 0.0:
+                streak += 1
+            else:
+                break
+        return streak
+
+    def _evaluate_f1_driver_iq_locked(
+        self, symbol: str, chain: dict, spot_now: float, vwap_val: float, z_sc: float, inst: dict, conv: dict
+    ) -> Dict[str, Any]:
+        """F1 Racecraft Intelligence: OI Wall Brake, Climax Brake, Supply/Demand+CVD Check & Chop Detection."""
+        min_room = float(SYMBOL_SPECS[symbol]["min_room_pts"])
+        oi_res = float(chain.get("maxCallOiStrike") or 0.0)
+        oi_sup = float(chain.get("maxPutOiStrike") or 0.0)
+        strikes = chain.get("strikes") or []
+        res_row = next((r for r in strikes if int(r.get("strike") or 0) == int(round(oi_res))), {}) if oi_res else {}
+        sup_row = next((r for r in strikes if int(r.get("strike") or 0) == int(round(oi_sup))), {}) if oi_sup else {}
+        res_ce_chg = int(res_row.get("callOiChg") or 0)
+        sup_pe_chg = int(sup_row.get("putOiChg") or 0)
+
+        # Skill A: OI Wall / Traffic-Ahead Brake (don't slam into defended resistance/support unless unwinding!)
+        room_up = round(oi_res - spot_now, 1) if oi_res > spot_now else 9999.0
+        room_dn = round(spot_now - oi_sup, 1) if (0 < oi_sup < spot_now) else 9999.0
+        ce_unwinding = (res_ce_chg < 0) or (int(inst.get("ce_oi_chg", 0)) < -5000)
+        pe_unwinding = (sup_pe_chg < 0) or (int(inst.get("pe_oi_chg", 0)) < -5000)
+        wall_block_bull = bool(oi_res > spot_now and room_up < min_room and not ce_unwinding)
+        wall_block_bear = bool(0 < oi_sup < spot_now and room_dn < min_room and not pe_unwinding)
+
+        # Skill B: Climax / Overextension Brake (brake ONLY when NO short-covering; let true short-covering squeezes run!)
+        abs_z = abs(float(z_sc))
+        dist_vwap = abs(float(spot_now) - float(vwap_val)) if vwap_val > 0 else 0.0
+        climax_pts = 65.0 if symbol == "NIFTY" else 200.0
+        climax_bull = bool(z_sc > 2.30 and dist_vwap >= climax_pts and not (z_sc <= 5.0 and ce_unwinding))
+        climax_bear = bool(z_sc < -2.30 and dist_vwap >= climax_pts and not (z_sc >= -5.0 and pe_unwinding))
+
+        # Skill C: Same-day Supply/Demand Zone + CVD Alignment (NIFTY, auto-populated every 30 mins)
+        cvd_warn_bull = False
+        cvd_warn_bear = False
+        cvd_note = "CVD_WAIT"
+        snap_cvd = getattr(self, "last_cvd_snapshot", None) or {}
+        today = datetime.now().strftime("%Y-%m-%d")
+        if symbol == "NIFTY" and snap_cvd and str(snap_cvd.get("generated_at", ""))[:10] == today:
+            bias = str(snap_cvd.get("cvd_bias") or "").upper()
+            try:
+                sup_lo, sup_hi = (float(x) for x in str(snap_cvd.get("supply_zone", "")).split("-"))
+                if (sup_lo - 15.0) <= spot_now <= (sup_hi + 10.0) and bias == "BEARISH" and not ce_unwinding:
+                    cvd_warn_bull = True
+                    cvd_note = "SUPPLY+BEAR_CVD"
+            except Exception:
+                pass
+            try:
+                dem_lo, dem_hi = (float(x) for x in str(snap_cvd.get("demand_zone", "")).split("-"))
+                if (dem_lo - 10.0) <= spot_now <= (dem_hi + 15.0) and bias == "BULLISH" and not pe_unwinding:
+                    cvd_warn_bear = True
+                    cvd_note = "DEMAND+BULL_CVD"
+            except Exception:
+                pass
+            if cvd_note == "CVD_WAIT" and bias:
+                if (conv.get("direction") == "BULL" and bias == "BULLISH") or (conv.get("direction") == "BEAR" and bias == "BEARISH"):
+                    cvd_note = f"CVD_ALIGNED_{bias}"
+                else:
+                    cvd_note = f"CVD_{bias}"
+
+        mtf = self.mtf_trends.get(symbol) or {}
+        al = str(mtf.get("alignment", "MIXED_SIDEWAYS"))
+        is_bull = conv.get("direction") == "BULL"
+        chop_zone = (al == "MIXED_SIDEWAYS" and abs_z < 0.45)
+        if chop_zone:
+            traffic = "CHOP_ZONE"
+        elif (is_bull and wall_block_bull) or ((not is_bull) and wall_block_bear):
+            traffic = "TRAFFIC_WALL"
+        elif (is_bull and climax_bull) or ((not is_bull) and climax_bear):
+            traffic = "CLIMAX_OVEREXTENDED"
+        elif (is_bull and ce_unwinding and room_up < min_room) or ((not is_bull) and pe_unwinding and room_dn < min_room):
+            traffic = "OPEN_TRACK_BREAKOUT"
+        else:
+            traffic = "OPEN_TRACK"
+
+        return {
+            "traffic": traffic,
+            "wall_block_bull": wall_block_bull,
+            "wall_block_bear": wall_block_bear,
+            "climax_bull": climax_bull,
+            "climax_bear": climax_bear,
+            "cvd_warn_bull": cvd_warn_bull,
+            "cvd_warn_bear": cvd_warn_bear,
+            "cvd_note": cvd_note,
+            "chop_zone": chop_zone,
+            "room_up": room_up if room_up < 9999.0 else None,
+            "room_dn": room_dn if room_dn < 9999.0 else None,
+        }
+
     def _try_gamma_blast_signal_locked(
         self,
         symbol: str,
@@ -1178,6 +1310,8 @@ class PaperTradeEngine:
         m: dict,
         standalone: bool = True,
         slot_key: str = "open_position",
+        allow_mini_flag: bool = True,
+        iq_ctx: Optional[dict] = None,
     ) -> bool:
         """Attempt Squeeze + VWAP + OI Short-Covering Gamma Blast Buy entry. Returns True if entered."""
         if cfg.get("gamma_nifty_only") and symbol != "NIFTY":
@@ -1214,9 +1348,11 @@ class PaperTradeEngine:
         if not demo and now_hhmm < "10:00" and comp_rng > (comp_lim * 0.65):
             macro_sq = False
 
-        # Mini-Squeeze Continuation Flag: >= 45s calm compression in live mode (allows 50 shots across sideways/volatile expiry)
+        # Mini-Squeeze Continuation Flag: >= 45s calm compression in live mode (gated by Driver IQ during chop/loss streak!)
         mini_rng = (max(mini_win) - min(mini_win)) if len(mini_win) >= 4 else 9999.0
-        if symbol == "SENSEX":
+        if not allow_mini_flag:
+            mini_sq = False
+        elif symbol == "SENSEX":
             mini_sq = len(mini_win) >= 4 and mini_span_sec >= 45.0 and mini_rng <= (70.0 * vix_scale) and abs(spot_now - vwap) >= 30.0
         else:
             mini_sq = len(mini_win) >= 4 and mini_span_sec >= 45.0 and mini_rng <= (28.0 * vix_scale) and (demo or now_hhmm >= "09:45")
@@ -1278,10 +1414,18 @@ class PaperTradeEngine:
             return False
         trig_tag = "Macro-Squeeze" if macro_sq else "Mini-Flag"
         rng_show = comp_rng if macro_sq else mini_rng
+        iq = iq_ctx or self._evaluate_f1_driver_iq_locked(
+            symbol, chain, spot_now, vwap, z_sc, inst, {"direction": "BULL" if bull_brk else "BEAR"}
+        )
         if bull_brk:
             if inst["bull_trap"] or al == "STRONG_BEAR":
                 if standalone:
                     self._record_skip_locked(f"SKIP GAMMA CE TRAP: {inst['oi_verdict']} / MTF={al}")
+                return False
+            if (iq.get("wall_block_bull") or iq.get("climax_bull") or iq.get("cvd_warn_bull")) and not demo:
+                why = "OI_WALL" if iq.get("wall_block_bull") else ("CLIMAX_Z" if iq.get("climax_bull") else iq.get("cvd_note", "CVD"))
+                if standalone:
+                    self._record_skip_locked(f"SKIP GAMMA CE BRAKE ({why}): Waiting for clear track")
                 return False
             m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
             pick = self._pick_gamma_blast_strike(symbol, chain, "CE", float(self.state["cash"]), budget=gamma_budget, z_score=z_sc)
@@ -1300,6 +1444,11 @@ class PaperTradeEngine:
             if inst["bear_trap"] or al == "STRONG_BULL":
                 if standalone:
                     self._record_skip_locked(f"SKIP GAMMA PE TRAP: {inst['oi_verdict']} / MTF={al}")
+                return False
+            if (iq.get("wall_block_bear") or iq.get("climax_bear") or iq.get("cvd_warn_bear")) and not demo:
+                why = "OI_WALL" if iq.get("wall_block_bear") else ("CLIMAX_Z" if iq.get("climax_bear") else iq.get("cvd_note", "CVD"))
+                if standalone:
+                    self._record_skip_locked(f"SKIP GAMMA PE BRAKE ({why}): Waiting for clear track")
                 return False
             m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
             pick = self._pick_gamma_blast_strike(symbol, chain, "PE", float(self.state["cash"]), budget=gamma_budget, z_score=z_sc)
@@ -3471,9 +3620,6 @@ class PaperTradeEngine:
             self.agent_phase = "Market Closed / Pre-Market Wait (Auto-entries start 09:16 IST)"
             return
 
-        pace_mode = "PUSH_FULL" if remaining > goal * 0.60 else ("PRECISION_CRUISE" if remaining > goal * 0.20 else "FINISH_SNIPER")
-        buy_conv_req = 68 if pace_mode == "PUSH_FULL" else 74
-
         trades_today = self._trades_today_locked()
         auto_entries = {t["id"].split("-T1")[0] for t in trades_today if t.get("mode") == "AUTO"}
         max_e = int(cfg.get("max_auto_trades_per_day", 25))
@@ -3488,8 +3634,8 @@ class PaperTradeEngine:
         sell_cap = float(cfg.get("selling_pool_inr", 75000.0))
         gamma_cap = float(cfg.get("gamma_pool_inr", 25000.0))
 
-        # Rank both NIFTY & SENSEX setups
-        cand_list: List[Tuple[int, str, dict, float, float, dict, dict, dict]] = []
+        # Rank both NIFTY & SENSEX setups + compute F1 Racecraft Traffic/IQ per index
+        cand_list: List[Tuple[int, str, dict, float, float, dict, dict, dict, dict]] = []
         for s in scan_syms:
             ch_s = self.latest_chains.get(s)
             if not ch_s or not ch_s.get("strikes") or len(self.spot_histories[s]) < 4:
@@ -3502,33 +3648,78 @@ class PaperTradeEngine:
             z = self._compute_spot_zscore_locked(s, sp, vw)
             inst = self._evaluate_institutional_secrets_locked(s, ch_s)
             conv = self._compute_quant_conviction_locked(s, ch_s, sp, vw, z, inst)
-            cand_list.append((int(conv["score"]), s, ch_s, sp, vw, {"z": z}, inst, conv))
+            iq = self._evaluate_f1_driver_iq_locked(s, ch_s, sp, vw, z, inst, conv)
+            cand_list.append((int(conv["score"]), s, ch_s, sp, vw, {"z": z}, inst, conv, iq))
         cand_list.sort(key=lambda x: x[0], reverse=True)
 
-        # Car #1: SELL_DRIVER (Slot 1: open_position, Budget <= Rs.75k Pool)
-        sell_cool = 5.0 if getattr(self, "last_exit_reason", "") in ("STALL_PROFIT_HARVEST", "TRAILING_PROFIT_LOCK", "TARGET_2_HIT", "VWAP_FLIP_EXIT") else 15.0
+        # Smart F1 Driver Pacing (NO blind PUSH_FULL into chop, OI walls, climax spikes, or tilt streaks!)
+        loss_streak = self._recent_loss_streak_locked()
+        top_iq = cand_list[0][8] if cand_list else {"traffic": "CHOP_ZONE", "chop_zone": True, "cvd_note": "CVD_WAIT"}
+        top_traffic = str(top_iq.get("traffic", "OPEN_TRACK"))
+        last_any_exit = max(
+            float(getattr(self, "last_exit_ts", 0.0) or 0.0),
+            float(getattr(self, "last_exit_ts_2", 0.0) or 0.0),
+            float(getattr(self, "last_gamma_exit_ts", 0.0) or 0.0),
+        )
+        pit_reset_active = (not self.state.get("demo_mode")) and loss_streak >= 3 and last_any_exit > 0.0 and (now_ts - last_any_exit) < 300.0
+        allow_mini_flag = True
+        if pit_reset_active:
+            rem_pit = int(max(1, 300.0 - (now_ts - last_any_exit)))
+            pace_mode = "PIT_STOP_RESET"
+            buy_conv_req, sell_conv_req, allow_mini_flag = 95, 80, False
+            self.f1_telemetry = {
+                "enabled": True,
+                "pace_mode": pace_mode,
+                "radio_call": f"🔧 PIT RESET ({loss_streak} losses): Cooling {rem_pit}s before next entry",
+                "car1_status": "PIT_RESET",
+                "car2_status": "PIT_RESET",
+                "combined_unrel": comb_unrel,
+                "car1_unrel": u1,
+                "car2_unrel": u2,
+                "driver_iq": {"traffic": top_traffic, "loss_streak": loss_streak, "allow_mini_flag": False, "cvd_note": top_iq.get("cvd_note", "")},
+            }
+            self.agent_phase = self.f1_telemetry["radio_call"]
+            return
+        if loss_streak >= 2 or (cand_list and top_traffic == "CHOP_ZONE"):
+            pace_mode = "YELLOW_FLAG_PATIENCE"
+            buy_conv_req, sell_conv_req, allow_mini_flag = 82, 62, False
+        elif cand_list and top_traffic in ("TRAFFIC_WALL", "CLIMAX_OVEREXTENDED"):
+            pace_mode = "TRAFFIC_STALK"
+            buy_conv_req, sell_conv_req, allow_mini_flag = 80, 60, False
+        elif remaining <= goal * 0.20:
+            pace_mode = "FINISH_SNIPER"
+            buy_conv_req, sell_conv_req = 80, 58
+        elif remaining <= goal * 0.60:
+            pace_mode = "PRECISION_CRUISE"
+            buy_conv_req, sell_conv_req = 74, 52
+        else:
+            pace_mode = "PUSH_FULL"
+            buy_conv_req, sell_conv_req = 68, 48
+
+        # Car #1: SELL_DRIVER (Slot 1: open_position, Budget <= Rs.75k Pool — respects OI Wall Brake & Race Pace!)
+        sell_cool = 5.0 if getattr(self, "last_exit_reason", "") in ("STALL_PROFIT_HARVEST", "TRAILING_PROFIT_LOCK", "TARGET_2_HIT", "VWAP_FLIP_EXIT") else (45.0 if loss_streak >= 2 else 15.0)
         if self.state.get("demo_mode"):
             sell_cool = min(sell_cool, float(cfg.get("demo_cooldown_sec", 10)))
         if self.state.get("open_position") is None and (not self.last_exit_ts or (now_ts - self.last_exit_ts) >= sell_cool):
             sell_avail = min(avail_cash, sell_cap)
-            for conv_sc, s, ch_s, sp, vw, zp, inst, conv in cand_list:
+            for conv_sc, s, ch_s, sp, vw, zp, inst, conv, iq in cand_list:
                 z = zp["z"]
                 mtf = self.mtf_trends.get(s)
                 al = mtf.get("alignment", "MIXED_SIDEWAYS") if mtf else "MIXED_SIDEWAYS"
-                # Trend-aligned Credit Sell (Bull Put / Bear Call)
-                if sp > vw and conv_sc >= 45 and al != "STRONG_BEAR" and not inst["bull_trap"]:
+                # Trend-aligned Credit Sell (Bull Put / Bear Call) with OI Wall Brake
+                if sp > vw and conv_sc >= sell_conv_req and al != "STRONG_BEAR" and not inst["bull_trap"] and not iq["wall_block_bull"]:
                     pick_sp = self._pick_credit_spread(s, ch_s, "BULL_PUT", sell_avail, min_credit=16.0)
                     if pick_sp:
                         m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
-                        self._open_spread_position_locked(s, pick_sp, f"F1 SELL BULL_PUT ({s} Z={z:+.2f}, Conv={conv_sc})", "AUTO", smart=True)
+                        self._open_spread_position_locked(s, pick_sp, f"F1 SELL BULL_PUT ({s} Z={z:+.2f}, Conv={conv_sc}, {pace_mode})", "AUTO", smart=True)
                         self.state["open_position"]["driver"] = "SELL_DRIVER"
                         avail_cash = float(self.state["cash"])
                         break
-                elif sp < vw and conv_sc >= 45 and al != "STRONG_BULL" and not inst["bear_trap"]:
+                elif sp < vw and conv_sc >= sell_conv_req and al != "STRONG_BULL" and not inst["bear_trap"] and not iq["wall_block_bear"]:
                     pick_sp = self._pick_credit_spread(s, ch_s, "BEAR_CALL", sell_avail, min_credit=16.0)
                     if pick_sp:
                         m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
-                        self._open_spread_position_locked(s, pick_sp, f"F1 SELL BEAR_CALL ({s} Z={z:+.2f}, Conv={conv_sc})", "AUTO", smart=True)
+                        self._open_spread_position_locked(s, pick_sp, f"F1 SELL BEAR_CALL ({s} Z={z:+.2f}, Conv={conv_sc}, {pace_mode})", "AUTO", smart=True)
                         self.state["open_position"]["driver"] = "SELL_DRIVER"
                         avail_cash = float(self.state["cash"])
                         break
@@ -3541,32 +3732,36 @@ class PaperTradeEngine:
                         avail_cash = float(self.state["cash"])
                         break
 
-        # Car #2: BUY_DRIVER (Slot 2: open_position_2, Dedicated Rs.25k Gamma/Buy Pool — Anti-Scalp Cooldown!)
+        # Car #2: BUY_DRIVER (Slot 2: open_position_2, Dedicated Rs.25k Gamma/Buy Pool — Anti-Scalp & Loss-Streak Cooldown!)
         last_r2 = str(getattr(self, "last_exit_reason_2", "") or "")
-        buy_cool = 5.0 if self.state.get("demo_mode") else (120.0 if ("SL" in last_r2 or "FLIP" in last_r2) else 45.0)
+        buy_cool = 5.0 if self.state.get("demo_mode") else (180.0 if loss_streak >= 2 else (120.0 if ("SL" in last_r2 or "FLIP" in last_r2) else 45.0))
         if self.state.get("open_position_2") is None and (not self.last_exit_ts_2 or (now_ts - self.last_exit_ts_2) >= buy_cool):
             buy_avail = min(avail_cash, gamma_cap)
             entered_car2 = False
-            # Pass 1: Gamma Blast Rocket across NIFTY & SENSEX
+            # Pass 1: Gamma Blast Rocket across NIFTY & SENSEX (respects OI Wall, Climax & Mini-Flag IQ!)
             if cfg.get("gamma_blast_enabled", True) and buy_avail >= 2000.0:
-                for _, s, ch_s, sp, vw, _, _, _ in cand_list:
+                for _, s, ch_s, sp, vw, _, _, _, iq in cand_list:
                     h_s = list(self.spot_histories[s])
                     sp_prev = float(h_s[-4]["spot"])
                     if self._try_gamma_blast_signal_locked(
-                        s, ch_s, h_s, sp, sp_prev, sp > vw, sp < vw, vw, cfg, m, standalone=False, slot_key="open_position_2"
+                        s, ch_s, h_s, sp, sp_prev, sp > vw, sp < vw, vw, cfg, m,
+                        standalone=False, slot_key="open_position_2",
+                        allow_mini_flag=allow_mini_flag, iq_ctx=iq,
                     ):
                         entered_car2 = True
                         break
-            # Pass 2: Conviction >= buy_conv_req (Call/Put Buy or Debit Spread) across NIFTY & SENSEX
+            # Pass 2: Conviction >= buy_conv_req (Call/Put Buy or Debit Spread) with Wall/Climax/CVD Brakes!
             if not entered_car2 and buy_avail >= 1200.0:
-                for conv_sc, s, ch_s, sp, vw, zp, inst, conv in cand_list:
+                for conv_sc, s, ch_s, sp, vw, zp, inst, conv, iq in cand_list:
                     if conv_sc < buy_conv_req:
                         continue
-                    z = zp["z"]
+                    eff_req = buy_conv_req + (8 if (iq.get("cvd_warn_bull") or iq.get("cvd_warn_bear")) else 0)
+                    if conv_sc < eff_req:
+                        continue
                     mtf = self.mtf_trends.get(s)
                     al = mtf.get("alignment", "MIXED_SIDEWAYS") if mtf else "MIXED_SIDEWAYS"
-                    want_ce = sp > vw and al != "STRONG_BEAR" and not inst["bull_trap"] and conv["direction"] == "BULL"
-                    want_pe = sp < vw and al != "STRONG_BULL" and not inst["bear_trap"] and conv["direction"] == "BEAR"
+                    want_ce = sp > vw and al != "STRONG_BEAR" and not inst["bull_trap"] and not iq["wall_block_bull"] and not iq["climax_bull"] and conv["direction"] == "BULL"
+                    want_pe = sp < vw and al != "STRONG_BULL" and not inst["bear_trap"] and not iq["wall_block_bear"] and not iq["climax_bear"] and conv["direction"] == "BEAR"
                     if want_ce or want_pe:
                         ot = "CE" if want_ce else "PE"
                         ds_dir = "BULL_CALL" if want_ce else "BEAR_PUT"
@@ -3576,24 +3771,24 @@ class PaperTradeEngine:
                             lot_q = self.lot_sizes[s]
                             if (ltp * lot_q) <= buy_avail:
                                 m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
-                                self._open_buy_position_locked(s, strike, ot, ltp, lot_q, 1, f"F1 BUY {ot} ({s} Conv={conv_sc}/100, {pace_mode})", "AUTO", slot_key="open_position_2", driver="BUY_DRIVER")
+                                self._open_buy_position_locked(s, strike, ot, ltp, lot_q, 1, f"F1 BUY {ot} ({s} Conv={conv_sc}/100, {pace_mode}, {iq['traffic']})", "AUTO", slot_key="open_position_2", driver="BUY_DRIVER")
                                 entered_car2 = True
                                 break
                         ds = self._pick_debit_spread(s, ch_s, ds_dir, buy_avail)
                         if ds and float(ds["net_debit"]) >= 32.0:
                             m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
-                            self._open_debit_spread_position_locked(s, ds, f"F1 BUY {ds_dir} ({s} Conv={conv_sc}/100)", "AUTO", slot_key="open_position_2", driver="BUY_DRIVER")
+                            self._open_debit_spread_position_locked(s, ds, f"F1 BUY {ds_dir} ({s} Conv={conv_sc}/100, {pace_mode})", "AUTO", slot_key="open_position_2", driver="BUY_DRIVER")
                             break
 
         p1 = self.state.get("open_position")
         p2 = self.state.get("open_position_2")
         u1 = float(p1.get("unrealized_pnl", 0.0)) if p1 else 0.0
         u2 = float(p2.get("unrealized_pnl", 0.0)) if p2 else 0.0
-        c1_st = f"{p1['contract']} ({u1:+.0f})" if p1 else "SCANNING SELL (75k)"
-        c2_st = f"{p2['contract']} ({u2:+.0f})" if p2 else f"SCANNING BUY/GAMMA (Conv>={buy_conv_req})"
+        c1_st = f"{p1['contract']} ({u1:+.0f})" if p1 else f"SCAN SELL (Conv>={sell_conv_req})"
+        c2_st = f"{p2['contract']} ({u2:+.0f})" if p2 else f"SCAN BUY/GAMMA (Conv>={buy_conv_req})"
         top_conv = cand_list[0][0] if cand_list else 0
         top_sym = cand_list[0][1] if cand_list else primary_sym
-        radio = f"🎧 {pace_mode} | Left Rs.{remaining:,.0f} (SL -Rs.{max_loss:,.0f}) | Top {top_sym} {top_conv}/100"
+        radio = f"🎧 {pace_mode} [{top_traffic}] | Left Rs.{remaining:,.0f} (Floor +Rs.{day_floor:,.0f} | LossStrk {loss_streak}) | Top {top_sym} {top_conv}/100"
         self.f1_telemetry = {
             "enabled": True,
             "pace_mode": pace_mode,
@@ -3603,8 +3798,18 @@ class PaperTradeEngine:
             "combined_unrel": round(u1 + u2, 2),
             "car1_unrel": u1,
             "car2_unrel": u2,
+            "driver_iq": {
+                "traffic": top_traffic,
+                "loss_streak": loss_streak,
+                "allow_mini_flag": allow_mini_flag,
+                "sell_conv_req": sell_conv_req,
+                "buy_conv_req": buy_conv_req,
+                "cvd_note": top_iq.get("cvd_note", ""),
+                "room_up": top_iq.get("room_up"),
+                "room_dn": top_iq.get("room_dn"),
+            },
         }
-        self.agent_phase = f"🏁 F1 TEAM [{pace_mode}] | Car1: {c1_st} | Car2: {c2_st}"
+        self.agent_phase = f"🏁 F1 TEAM [{pace_mode}/{top_traffic}] | Car1: {c1_st} | Car2: {c2_st}"
 
     def _maybe_auto_switch_symbol_locked(self, cur_sym: str) -> str:
         """Skill #3: Switch to other index only on clear High-Conviction (>=80 vs +15 edge) breakout."""
@@ -4157,6 +4362,7 @@ class PaperTradeEngine:
             cfg["day_ratchet_enabled"] = True
             cfg["day_profit_peak_inr"] = 0.0
             cfg["day_ratchet_floor_inr"] = 0.0
+            cfg["day_milestone_tier"] = 0
             cfg["day_ratchet_date"] = datetime.now().strftime("%Y-%m-%d")
             cfg["auto_index_switch"] = bool(auto_index_switch)
             cfg["f1_team_enabled"] = bool(f1_team_enabled)

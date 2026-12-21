@@ -1658,6 +1658,121 @@ def test_anti_machine_gun_quote_glitch_and_audit_ledger() -> None:
         paper_engine.TRADES_CSV = orig_csv
 
 
+def test_f1_racecraft_driver_iq_and_25k_milestones() -> None:
+    """Verify DAILY_GOAL=25000 persistence, 4-Tier Milestone Ratchet, OI Wall/Climax/CVD Brakes & Loss-Streak Pacing."""
+    import os
+    import time as _t
+    from datetime import datetime as _dt
+
+    orig_state, orig_csv = paper_engine.STATE_FILE, paper_engine.TRADES_CSV
+    env_keys = ("DEFAULT_PROFILE", "DAILY_GOAL", "MAX_DAILY_LOSS", "MAX_ENTRIES", "GAMMA_SHOT_BUDGET", "GAMMA_NIFTY_ONLY", "SQUARE_OFF_HHMM")
+    orig_env = {k: os.environ.get(k) for k in env_keys}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            paper_engine.STATE_FILE = Path(tmp) / "state_iq.json"
+            paper_engine.TRADES_CSV = Path(tmp) / "trades_iq.csv"
+            os.environ["DEFAULT_PROFILE"] = "1L_PRO"
+            os.environ["DAILY_GOAL"] = "25000"
+            os.environ["MAX_DAILY_LOSS"] = "15000"
+            os.environ["MAX_ENTRIES"] = "50"
+            os.environ["GAMMA_SHOT_BUDGET"] = "20000"
+            os.environ["GAMMA_NIFTY_ONLY"] = "1"
+            os.environ["SQUARE_OFF_HHMM"] = "15:25"
+            eng = paper_engine.PaperTradeEngine(demo_mode=False)
+            assert eng.state["config"]["daily_profit_goal"] == 25000.0
+            assert eng.state["config"]["max_daily_loss"] == 15000.0
+            assert eng.state["config"]["gamma_sl_pct"] == 18.0
+
+            with eng.lock:
+                eng._append_trade_csv = lambda row: None
+                eng.notifier._get_creds = lambda: ("", "")
+                td = eng.state["last_trade_date"]
+                # 1. 4-Tier Milestone Ratchet Ladder for Rs.25,000 target
+                for pnl_val, exp_tier, exp_floor in (
+                    (7500.0, 1, 2500.0),
+                    (12500.0, 2, 6500.0),
+                    (16250.0, 3, 10500.0),
+                    (20000.0, 4, 15000.0),
+                ):
+                    eng.state["closed_trades"] = [
+                        {"id": f"M-{exp_tier}", "date": td, "symbol": "NIFTY", "contract": "NIFTY WIN", "qty": 65, "entry_ltp": 50.0, "exit_ltp": 90.0, "pnl": pnl_val, "exit_reason": "ROCKET_TRAIL_2.0x", "mode": "AUTO"}
+                    ]
+                    dp, fl = eng._update_day_ratchet_locked()
+                    assert dp == pnl_val and fl == exp_floor and eng.state["config"]["day_milestone_tier"] == exp_tier, (pnl_val, fl, eng.state["config"]["day_milestone_tier"])
+
+                # 2. Tuesday NIFTY Expiry Guard (wd==1)
+                assert eng._evaluate_gap_expiry_shield_locked("NIFTY", now_hhmm="09:20", weekday_override=1)["blocked"] is True
+
+                # 3. OI Wall Traffic-Ahead Brake vs Unwinding Breakout
+                eng.mtf_trends["NIFTY"] = {"alignment": "STRONG_BULL"}
+                ch_wall = {
+                    "spotLtp": 25585.0,
+                    "maxCallOiStrike": 25600,
+                    "maxPutOiStrike": 25400,
+                    "strikes": [
+                        {"strike": 25600, "callLtp": 50.0, "putLtp": 60.0, "callOiChg": 90000, "putOiChg": 10000},
+                    ],
+                }
+                iq_wall = eng._evaluate_f1_driver_iq_locked("NIFTY", ch_wall, 25585.0, 25550.0, 0.9, {"ce_oi_chg": 90000, "pe_oi_chg": 10000}, {"direction": "BULL"})
+                assert iq_wall["wall_block_bull"] is True and iq_wall["traffic"] == "TRAFFIC_WALL"
+                ch_brk = {
+                    "spotLtp": 25585.0,
+                    "maxCallOiStrike": 25600,
+                    "maxPutOiStrike": 25400,
+                    "strikes": [
+                        {"strike": 25600, "callLtp": 55.0, "putLtp": 52.0, "callOiChg": -90000, "putOiChg": 50000},
+                    ],
+                }
+                iq_brk = eng._evaluate_f1_driver_iq_locked("NIFTY", ch_brk, 25585.0, 25550.0, 0.9, {"ce_oi_chg": -90000, "pe_oi_chg": 50000}, {"direction": "BULL"})
+                assert iq_brk["wall_block_bull"] is False and iq_brk["traffic"] == "OPEN_TRACK_BREAKOUT"
+
+                # 4. Climax / Overextension Brake (Z > 2.30 & stretched >= 65pts from VWAP without short covering)
+                ch_open = {**ch_wall, "maxCallOiStrike": 25900}
+                iq_clx = eng._evaluate_f1_driver_iq_locked("NIFTY", ch_open, 25585.0, 25510.0, 2.6, {"ce_oi_chg": 20000, "pe_oi_chg": 5000}, {"direction": "BULL"})
+                assert iq_clx["climax_bull"] is True and iq_clx["traffic"] == "CLIMAX_OVEREXTENDED"
+
+                # 5. Same-day Supply/Demand + CVD Alignment check
+                eng.last_cvd_snapshot = {
+                    "generated_at": _dt.now().strftime("%Y-%m-%d 10:30:00"),
+                    "spot": 25590.0,
+                    "cvd_value": -125000,
+                    "cvd_bias": "BEARISH",
+                    "supply_zone": "25580-25610",
+                    "demand_zone": "25450-25480",
+                }
+                iq_cvd = eng._evaluate_f1_driver_iq_locked("NIFTY", ch_open, 25595.0, 25550.0, 0.9, {"ce_oi_chg": 0, "pe_oi_chg": 0}, {"direction": "BULL"})
+                assert iq_cvd["cvd_warn_bull"] is True and iq_cvd["cvd_note"] == "SUPPLY+BEAR_CVD"
+
+                # 6. Loss-Streak Tilt Brake (2 losses -> YELLOW_FLAG_PATIENCE, 3 recent losses -> PIT_STOP_RESET)
+                eng.state["config"]["day_ratchet_floor_inr"] = 0.0
+                eng.state["config"]["day_profit_peak_inr"] = 0.0
+                eng.state["closed_trades"] = [
+                    {"id": "L-2", "date": td, "symbol": "NIFTY", "contract": "NIFTY PE", "qty": 65, "entry_ltp": 50.0, "exit_ltp": 41.0, "pnl": -600.0, "exit_reason": "GAMMA_MICRO_SL", "mode": "AUTO"},
+                    {"id": "L-1", "date": td, "symbol": "NIFTY", "contract": "NIFTY CE", "qty": 65, "entry_ltp": 50.0, "exit_ltp": 41.0, "pnl": -600.0, "exit_reason": "GAMMA_MICRO_SL", "mode": "AUTO"},
+                    {"id": "W-0", "date": td, "symbol": "NIFTY", "contract": "NIFTY CE", "qty": 65, "entry_ltp": 50.0, "exit_ltp": 70.0, "pnl": 1200.0, "exit_reason": "ROCKET_TRAIL_1.5x", "mode": "AUTO"},
+                ]
+                assert eng._recent_loss_streak_locked() == 2
+                eng.state["closed_trades"].insert(0, {"id": "L-3", "date": td, "symbol": "NIFTY", "contract": "NIFTY PE", "qty": 65, "entry_ltp": 50.0, "exit_ltp": 41.0, "pnl": -600.0, "exit_reason": "GAMMA_MICRO_SL", "mode": "AUTO"})
+                assert eng._recent_loss_streak_locked() == 3
+                # Simulate live open market window + recent exit -> PIT_STOP_RESET blocks re-entry!
+                eng.last_exit_ts = _t.time() - 30.0
+                orig_open = eng.is_live_market_open
+                eng.is_live_market_open = lambda *a, **kw: True
+                try:
+                    eng._evaluate_f1_team_locked("NIFTY")
+                    assert eng.f1_telemetry["pace_mode"] == "PIT_STOP_RESET"
+                finally:
+                    eng.is_live_market_open = orig_open
+    finally:
+        paper_engine.STATE_FILE = orig_state
+        paper_engine.TRADES_CSV = orig_csv
+        for k, v in orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 if __name__ == "__main__":
     test_healthcheck_and_lot_sizes()
     test_t1_t2_daily_goal_and_telegram_alerts()
@@ -1676,4 +1791,5 @@ if __name__ == "__main__":
     test_f1_three_agent_pitwall_team()
     test_nifty_cvd_chart_and_half_hourly_schedule()
     test_anti_machine_gun_quote_glitch_and_audit_ledger()
+    test_f1_racecraft_driver_iq_and_25k_milestones()
     print("ALL TESTS PASSED")
