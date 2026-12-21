@@ -410,11 +410,29 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                 return
 
             if self.path == "/api/gamma":
-                snap = engine.configure_gamma_blast(
-                    reset_trades=bool(data.get("reset_trades", False)),
-                    budget_inr=float(data.get("budget", 5500.0) or 5500.0),
-                    keep_quant=data.get("keep_quant") if "keep_quant" in data else None,
-                    enable=data.get("enable") if "enable" in data else None,
+                if data.get("expiry_25k"):
+                    snap = engine.configure_gamma_25k_expiry(
+                        reset_trades=bool(data.get("reset_trades", True)),
+                        capital=float(data.get("capital", 25000.0) or 25000.0),
+                        budget_inr=float(data.get("budget", 20000.0) or 20000.0),
+                        max_entries=int(data.get("max_entries", 50) or 50),
+                    )
+                else:
+                    snap = engine.configure_gamma_blast(
+                        reset_trades=bool(data.get("reset_trades", False)),
+                        budget_inr=float(data.get("budget", 20000.0) or 20000.0),
+                        keep_quant=data.get("keep_quant") if "keep_quant" in data else None,
+                        enable=data.get("enable") if "enable" in data else None,
+                    )
+                self._send_json(200, snap)
+                return
+
+            if self.path == "/api/gamma25k":
+                snap = engine.configure_gamma_25k_expiry(
+                    reset_trades=bool(data.get("reset_trades", True)),
+                    capital=float(data.get("capital", 25000.0) or 25000.0),
+                    budget_inr=float(data.get("budget", 20000.0) or 20000.0),
+                    max_entries=int(data.get("max_entries", 50) or 50),
                 )
                 self._send_json(200, snap)
                 return

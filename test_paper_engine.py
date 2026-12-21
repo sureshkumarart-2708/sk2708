@@ -8,6 +8,7 @@ import re
 import tempfile
 import threading
 import urllib.request
+from datetime import datetime
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -1046,6 +1047,7 @@ def test_gamma_blast_squeeze_and_rocket_trail() -> None:
             eng.set_controls(active_symbol="SENSEX", auto_trade=True)
             with eng.lock:
                 eng.last_exit_ts = 0.0
+                eng.last_gamma_exit_ts = 0.0
                 eng.opening_ranges["SENSEX"] = {"date": eng.state["last_trade_date"], "orh": 83530.0, "orl": 83480.0}
                 eng.vwap_acc["SENSEX"] = {"num": 83500.0, "den": 1.0, "last_spot": 83500.0, "val": 83500.0}
                 eng.spot_histories["SENSEX"].clear()
@@ -1058,6 +1060,7 @@ def test_gamma_blast_squeeze_and_rocket_trail() -> None:
                 # 4B. Mini-Squeeze Flag Unlock: prior rally makes comp_rng > 155, but last 5 ticks form tight flag <= 70 -> Mini-Flag Blast!
                 eng.state["open_position"] = None
                 eng.last_exit_ts = 0.0
+                eng.last_gamma_exit_ts = 0.0
                 eng.spot_histories["SENSEX"].clear()
                 for s_pt in (83320.0, 83420.0, 83530.0, 83545.0, 83555.0, 83550.0, 83560.0):
                     eng.spot_histories["SENSEX"].append({"ts": 1, "time": "11:30", "spot": s_pt, "vwap": 83500.0, "pcr": 1.15})
@@ -1163,7 +1166,7 @@ def test_one_lakh_pro_split_profile() -> None:
                 assert eng.state["closed_trades"][0]["exit_reason"] == "STALL_PROFIT_HARVEST"
                 assert eng.last_exit_reason == "STALL_PROFIT_HARVEST"
 
-                # 2) Early VWAP-Flip Cut on DEBIT_SPREAD before hitting full -35% SL
+                # 2) Early VWAP-Flip Cut on DEBIT_SPREAD requires >=75s held + 12 consecutive flip ticks (no 3-sec chop exit!)
                 ok_fl, _ = eng._open_debit_spread_position_locked(
                     "NIFTY",
                     {"direction": "BULL_CALL", "opt_type": "CE", "buy_strike": 25700, "sell_strike": 25800, "buy_ltp": 90.0, "sell_ltp": 45.0, "net_debit": 45.0, "qty": 65, "cost": 2925.0},
@@ -1174,6 +1177,10 @@ def test_one_lakh_pro_split_profile() -> None:
                 eng.vwap_acc["NIFTY"] = {"num": 25800.0, "den": 1.0, "last_spot": 25770.0, "val": 25800.0}
                 ch_flip_ds = {"spotLtp": 25770.0, "strikes": [{"strike": 25700, "callLtp": 85.0}, {"strike": 25800, "callLtp": 44.0}]}  # cur=41 (-260)
                 for _ in range(3):
+                    eng._update_open_position_locked(ch_flip_ds, "NIFTY")
+                assert eng.state["open_position"] is not None, "Must NOT exit on 3-sec flip noise right after entry"
+                eng.state["open_position"]["entry_ts"] = _time.time() - 85.0
+                for _ in range(12):
                     eng._update_open_position_locked(ch_flip_ds, "NIFTY")
                 assert eng.state["open_position"] is None
                 assert eng.state["closed_trades"][0]["exit_reason"] == "EARLY_VWAP_FLIP"
@@ -1473,6 +1480,149 @@ def test_nifty_cvd_chart_and_half_hourly_schedule() -> None:
         paper_engine.TRADES_CSV = orig_csv
 
 
+def test_anti_machine_gun_quote_glitch_and_audit_ledger() -> None:
+    import time as _t
+
+    orig_state, orig_csv = paper_engine.STATE_FILE, paper_engine.TRADES_CSV
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            paper_engine.STATE_FILE = Path(tmp) / "state.json"
+            paper_engine.TRADES_CSV = Path(tmp) / "trades.csv"
+
+            # 1) Quote Glitch Shield on SMART_SPREAD: 1-poll spike 28.45 -> 95.71 must NOT close!
+            eng = paper_engine.PaperTradeEngine(demo_mode=True)
+            eng.configure_one_lakh_pro(reset_trades=True)
+            with eng.lock:
+                ok_sp, _ = eng._open_spread_position_locked(
+                    "NIFTY",
+                    {"opt_type": "CE", "direction": "BEAR_CALL", "sell_strike": 25600, "buy_strike": 25700, "sell_ltp": 98.45, "buy_ltp": 70.0, "net_credit": 28.45, "qty": 65, "margin_blocked": 30000.0},
+                    "Glitch Guard Test",
+                    "AUTO",
+                    smart=True,
+                )
+                assert ok_sp
+                ch_glitch = {"spotLtp": 25610.0, "strikes": [{"strike": 25600, "callLtp": 96.0}, {"strike": 25700, "callLtp": 0.29}]}
+                eng._update_open_position_locked(ch_glitch, "NIFTY")
+                assert eng.state["open_position"] is not None, "Single-poll 95.71 glitch must be ignored"
+                assert eng.state["open_position"]["current_ltp"] == 28.45
+
+                # Normal real recovery after glitch resets counter cleanly
+                ch_norm = {"spotLtp": 25580.0, "strikes": [{"strike": 25600, "callLtp": 86.0}, {"strike": 25700, "callLtp": 58.0}]}
+                eng._update_open_position_locked(ch_norm, "NIFTY")
+                assert eng.state["open_position"] is not None and eng.state["open_position"]["sl_glitch_count"] == 0
+
+                # Real SL (< 1.85x entry, >= sl_ltp 36.99) triggers clean exit & preserves audit_trades across reset!
+                ch_real_sl = {"spotLtp": 25630.0, "strikes": [{"strike": 25600, "callLtp": 110.0}, {"strike": 25700, "callLtp": 71.0}]}
+                eng._update_open_position_locked(ch_real_sl, "NIFTY")
+                assert eng.state["open_position"] is None
+                assert eng.state["closed_trades"][0]["kind"] == "CREDIT_SPREAD"
+                assert eng.state["closed_trades"][0]["cost"] == 30000.0
+
+            # 2) Reset-Safe Audit Ledger survives reset_wallet & exports ALL_DAY_AUDIT in CSV!
+            eng.reset_wallet(100000.0)
+            assert len(eng.state["closed_trades"]) == 0
+            assert len(eng.state["audit_trades"]) == 1
+            csv_txt = eng.export_scorecard_csv()
+            assert "ALL_DAY_AUDIT" in csv_txt and "AUDIT_RESET_SAFE" in csv_txt
+
+            # 3) F1 Lock Guard: toggling GAMMA_BLAST keeps F1 Team ON instead of dropping back to standalone
+            eng.configure_one_lakh_pro(reset_trades=False)
+            snap_g = eng.configure_gamma_blast(reset_trades=False, budget_inr=6500.0, enable=True)
+            assert snap_g["config"]["f1_team_enabled"] is True
+            assert snap_g["strategy_mode"] == "AGY_QUANT"
+
+            # 4) Gamma Anti-Machine-Gun Guard: live epoch ticks spanning < 90s must NOT trigger fake Squeeze,
+            #    and Gamma cooldown + max 5 shots/day enforce discipline!
+            eng_live = paper_engine.PaperTradeEngine(demo_mode=False)
+            with eng_live.lock:
+                eng_live.state["demo_mode"] = False
+                eng_live.vwap_acc["NIFTY"] = {"num": 25650.0, "den": 1.0, "last_spot": 25580.0, "val": 25650.0}
+                now_ep = _t.time()
+                # Only 12 seconds of ticks -> must NOT pass real >=90s/120s compression window!
+                eng_live.spot_histories["NIFTY"].clear()
+                for k in range(10):
+                    eng_live.spot_histories["NIFTY"].append({"ts": now_ep - (10 - k), "time": "10:30", "spot": 25595.0, "vwap": 25650.0, "pcr": 0.9})
+                ch_bear = {
+                    "spotLtp": 25560.0, "pcr": 0.85, "maxPutOiStrike": 25500, "maxCallOiStrike": 25700,
+                    "strikes": [{"strike": 25500, "putLtp": 42.0, "callLtp": 120.0, "putOiChg": -30000, "callOiChg": 50000}],
+                }
+                fired_fast = eng_live._try_gamma_blast_signal_locked(
+                    "NIFTY", ch_bear, list(eng_live.spot_histories["NIFTY"]), 25560.0, 25595.0, False, True, 25650.0, eng_live.state["config"], eng_live.state["metrics"], standalone=True
+                )
+                assert fired_fast is False, "10-sec tick burst must NOT fire Gamma Blast"
+
+                # Cooldown blocks re-entry right after a Gamma exit even when squeezed
+                eng_live.spot_histories["NIFTY"].clear()
+                for k in range(8):
+                    eng_live.spot_histories["NIFTY"].append({"ts": now_ep - 300 + k * 35, "time": "10:30", "spot": 25590.0 + (k % 2) * 8.0, "vwap": 25650.0, "pcr": 0.9})
+                eng_live.last_gamma_exit_ts = now_ep - 20.0  # only 20s since last Gamma exit (< 180s)
+                fired_cd = eng_live._try_gamma_blast_signal_locked(
+                    "NIFTY", ch_bear, list(eng_live.spot_histories["NIFTY"]), 25560.0, 25590.0, False, True, 25650.0, eng_live.state["config"], eng_live.state["metrics"], standalone=True
+                )
+                assert fired_cd is False and "GAMMA COOLDOWN" in eng_live.state["metrics"]["last_skip_reason"]
+
+            # 5) Upgraded Gamma Profit Lock (1.35x -> 1.15x floor, 1.60x -> 1.32x floor, NEVER exits on STALL_PROFIT_HARVEST!)
+            eng_rl = paper_engine.PaperTradeEngine(demo_mode=True)
+            with eng_rl.lock:
+                eng_rl.state["open_position"] = {
+                    "id": "GB-TEST", "kind": "GAMMA_BLAST", "date": eng_rl.state["last_trade_date"], "symbol": "NIFTY",
+                    "contract": "NIFTY 25600 CE", "strike": 25600, "opt_type": "CE", "qty": 65, "lots": 1,
+                    "entry_time": "10:30:00", "entry_ltp": 100.0, "current_ltp": 100.0, "peak_ltp": 100.0,
+                    "sl_ltp": 75.0, "target1_ltp": 200.0, "target2_ltp": 400.0, "target_ltp": 400.0,
+                    "t1_hit": False, "trail_active": False, "cost": 6500.0, "entry_ts": _t.time() - 800.0,
+                    "peak_pnl": 3500.0, "peak_pnl_ts": _t.time() - 300.0, "mode": "AUTO", "reason": "ATM Single Lot",
+                }
+                # +60% surge -> locks >= +38% (138.0), does NOT scalp-exit on STALL!
+                eng_rl._update_open_position_locked({"spotLtp": 25650.0, "strikes": [{"strike": 25600, "callLtp": 160.0}]}, "NIFTY")
+                assert eng_rl.state["open_position"] is not None
+                assert eng_rl.state["open_position"]["sl_ltp"] >= 138.0
+                # Reversal to 137.0 exits at >= T1 Profit (+37%+)
+                eng_rl._update_open_position_locked({"spotLtp": 25620.0, "strikes": [{"strike": 25600, "callLtp": 137.0}]}, "NIFTY")
+                assert eng_rl.state["open_position"] is None
+                assert "ROCKET_TRAIL" in eng_rl.state["closed_trades"][0]["exit_reason"]
+                assert eng_rl.state["closed_trades"][0]["pnl"] > 2000.0
+
+            # 6) NIFTY Expiry GAMMA 25K Profile: Rs.25k Cap, Rs.20k Max Lots (ITM/ATM/OTM), 50 Entries, NIFTY Only, Till 15:25
+            eng_exp = paper_engine.PaperTradeEngine(demo_mode=False)
+            g25 = eng_exp.configure_gamma_25k_expiry(reset_trades=True)
+            assert g25["wallet"]["starting_capital"] == 25000.0
+            assert g25["active_symbol"] == "NIFTY"
+            assert g25["strategy_mode"] == "GAMMA_BLAST"
+            assert g25["config"]["gamma_budget_inr"] == 20000.0
+            assert g25["config"]["gamma_nifty_only"] is True
+            assert g25["config"]["max_auto_trades_per_day"] == 50
+            assert g25["config"]["square_off_hhmm"] == "15:25"
+            assert eng_exp.is_live_market_open(datetime(2026, 12, 22, 15, 21), end_hhmm="15:23") is True
+            assert eng_exp.is_live_market_open(datetime(2026, 12, 22, 15, 25), end_hhmm="15:23") is False
+
+            # Multi-lot scaling inside Rs.20,000 across ITM/ATM/OTM (e.g. Rs.50 option x 65 qty = Rs.3,250/lot -> 6 lots = Rs.19,500)
+            ch_exp = {
+                "spotLtp": 25600.0,
+                "strikes": [
+                    {"strike": 25550, "callLtp": 95.0, "putLtp": 38.0, "callOiChg": -10000, "putOiChg": 5000},
+                    {"strike": 25600, "callLtp": 50.0, "putLtp": 52.0, "callOiChg": -80000, "putOiChg": 20000},
+                    {"strike": 25650, "callLtp": 28.0, "putLtp": 85.0, "callOiChg": -40000, "putOiChg": 10000},
+                ],
+            }
+            pick_exp = eng_exp._pick_gamma_blast_strike("NIFTY", ch_exp, "CE", 25000.0, budget=20000.0, z_score=0.8)
+            assert pick_exp is not None and pick_exp[3] >= 3 and (pick_exp[1] * pick_exp[2]) <= 20000.0
+            # SENSEX strictly blocked when gamma_nifty_only=True
+            assert eng_exp._try_gamma_blast_signal_locked("SENSEX", ch_exp, [], 83500.0, 83480.0, True, False, 83450.0, eng_exp.state["config"], eng_exp.state["metrics"]) is False
+            # T1 Hit (1.30x) locks T1 Profit Floor (1.25x) so reversal exits AT T1 Profit!
+            with eng_exp.lock:
+                ok_g, _ = eng_exp._open_gamma_blast_position_locked("NIFTY", 25600, "CE", 50.0, 390, 6, "Test T1 Lock", "AUTO")
+                assert ok_g
+                eng_exp._update_open_position_locked({"spotLtp": 25635.0, "strikes": [{"strike": 25600, "callLtp": 65.5}]}, "NIFTY")
+                assert eng_exp.state["open_position"]["t1_hit"] is True
+                assert eng_exp.state["open_position"]["sl_ltp"] == 62.5  # 1.25x T1 Profit Locked!
+                eng_exp._update_open_position_locked({"spotLtp": 25615.0, "strikes": [{"strike": 25600, "callLtp": 62.0}]}, "NIFTY")
+                assert eng_exp.state["open_position"] is None
+                assert eng_exp.state["closed_trades"][0]["pnl"] > 4000.0
+    finally:
+        paper_engine.STATE_FILE = orig_state
+        paper_engine.TRADES_CSV = orig_csv
+
+
 if __name__ == "__main__":
     test_healthcheck_and_lot_sizes()
     test_t1_t2_daily_goal_and_telegram_alerts()
@@ -1490,4 +1640,5 @@ if __name__ == "__main__":
     test_three_agent_profit_safety_skills()
     test_f1_three_agent_pitwall_team()
     test_nifty_cvd_chart_and_half_hourly_schedule()
+    test_anti_machine_gun_quote_glitch_and_audit_ledger()
     print("ALL TESTS PASSED")

@@ -238,6 +238,7 @@ class PaperTradeEngine:
         self._briefing_fetching: bool = False
         self.last_exit_ts: float = 0.0
         self.last_exit_ts_2: float = 0.0
+        self.last_gamma_exit_ts: float = 0.0
         self.last_exit_reason: str = ""
         self.last_exit_reason_2: str = ""
         self._kotak_backoff_until: float = 0.0
@@ -333,15 +334,20 @@ class PaperTradeEngine:
                 "realistic_execution_match": True,
                 "condor_auto_adjust_enabled": True,
                 "chain_recorder_enabled": True,
-                "gamma_budget_inr": 5500.0,
+                "gamma_budget_inr": 20000.0,
                 "gamma_pool_inr": 25000.0,
                 "selling_pool_inr": 75000.0,
-                "gamma_sl_pct": 32.0,
+                "gamma_sl_pct": 25.0,
+                "gamma_max_shots_day": 50,
+                "gamma_cooldown_sec": 60.0,
+                "gamma_nifty_only": False,
+                "early_vwap_flip_ticks": 12,
                 "gamma_blast_enabled": False,
             },
             "open_position": None,
             "open_position_2": None,
             "closed_trades": [],
+            "audit_trades": [],
             "signal_logs": [],
             "last_trade_date": datetime.now().strftime("%Y-%m-%d"),
         }
@@ -361,25 +367,30 @@ class PaperTradeEngine:
         return data
 
     def _load_or_init_state(self, demo_mode: bool) -> Dict[str, Any]:
-        env_1l = os.getenv("DEFAULT_PROFILE", "").strip().upper() == "1L_PRO" and not demo_mode
+        def_prof = os.getenv("DEFAULT_PROFILE", "").strip().upper()
+        env_1l = def_prof == "1L_PRO" and not demo_mode
+        env_g25 = def_prof in ("GAMMA_25K", "GAMMA_BLAST") and not demo_mode
         if STATE_FILE.exists():
             try:
                 data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and "cash" in data and "config" in data:
                     norm = self._normalize_state(data, demo_mode=demo_mode)
-                    # If run_healthcheck created a blank SAFE_75K placeholder before boot, upgrade cleanly to 1L_PRO!
+                    # If run_healthcheck created a blank SAFE_75K placeholder before boot, upgrade cleanly!
                     is_blank_default = (
                         float(norm.get("starting_capital", 0)) == 75000.0
                         and norm.get("strategy_mode") == "SAFE_75K"
                         and not norm.get("closed_trades")
                         and not norm.get("open_position")
                     )
-                    if env_1l and is_blank_default:
+                    if (env_1l or env_g25) and is_blank_default:
                         self.state = norm
-                        self.configure_one_lakh_pro(
-                            reset_trades=True,
-                            auto_index_switch=(os.getenv("AUTO_INDEX_SWITCH", "1").strip() in ("1", "true", "True")),
-                        )
+                        if env_g25:
+                            self.configure_gamma_25k_expiry(reset_trades=True)
+                        else:
+                            self.configure_one_lakh_pro(
+                                reset_trades=True,
+                                auto_index_switch=(os.getenv("AUTO_INDEX_SWITCH", "1").strip() in ("1", "true", "True")),
+                            )
                         if os.getenv("AUTO_TRADE_ON_BOOT", "1").strip() in ("1", "true", "True"):
                             self.state["auto_trade_enabled"] = True
                             self._save_state_locked()
@@ -390,12 +401,15 @@ class PaperTradeEngine:
                 pass
         fresh = self._default_state(demo_mode=demo_mode)
         STATE_FILE.write_text(json.dumps(fresh, indent=2), encoding="utf-8")
-        if env_1l:
+        if env_1l or env_g25:
             self.state = fresh
-            self.configure_one_lakh_pro(
-                reset_trades=True,
-                auto_index_switch=(os.getenv("AUTO_INDEX_SWITCH", "1").strip() in ("1", "true", "True")),
-            )
+            if env_g25:
+                self.configure_gamma_25k_expiry(reset_trades=True)
+            else:
+                self.configure_one_lakh_pro(
+                    reset_trades=True,
+                    auto_index_switch=(os.getenv("AUTO_INDEX_SWITCH", "1").strip() in ("1", "true", "True")),
+                )
             if os.getenv("AUTO_TRADE_ON_BOOT", "1").strip() in ("1", "true", "True"):
                 self.state["auto_trade_enabled"] = True
                 self._save_state_locked()
@@ -657,7 +671,7 @@ class PaperTradeEngine:
                 self.state["cash"] = keep_cap
             cfg = self.state["config"]
             cfg["gamma_budget_inr"] = max(2000.0, min(15000.0, round(float(budget_inr), 2)))
-            cfg["gamma_sl_pct"] = 32.0
+            cfg["gamma_sl_pct"] = 25.0
             duo = (self.state.get("strategy_mode") == "AGY_QUANT") if keep_quant is None else bool(keep_quant)
             if duo:
                 self.state["strategy_mode"] = "AGY_QUANT"
@@ -670,11 +684,13 @@ class PaperTradeEngine:
             else:
                 self.state["strategy_mode"] = "GAMMA_BLAST"
                 cfg["gamma_blast_enabled"] = True
-                cfg["max_auto_trades_per_day"] = 12
-                cfg["live_cooldown_sec"] = 20
-                cfg["square_off_hhmm"] = "15:24"
+                cfg["gamma_max_shots_day"] = 50
+                cfg["max_auto_trades_per_day"] = 50
+                cfg["gamma_cooldown_sec"] = 60.0
+                cfg["live_cooldown_sec"] = 45
+                cfg["square_off_hhmm"] = "15:25"
                 self._log_signal_locked(
-                    f"PROFILE APPLIED -> ⚡ GAMMA_BLAST Standalone (Budget Rs.{cfg['gamma_budget_inr']:,.0f}/Shot | 2x-5x Rocket Trail)"
+                    f"PROFILE APPLIED -> ⚡ GAMMA_BLAST Standalone (Budget Rs.{cfg['gamma_budget_inr']:,.0f}/Shot | 50 Shots/Day | T1->T2 Profit Lock | Till 15:25)"
                 )
             self._save_state_locked()
             return self.get_snapshot_locked()
@@ -775,18 +791,19 @@ class PaperTradeEngine:
         if held_sec >= req_held and stall_sec >= req_idle and float(unrealized_pnl) >= min_prof:
             return "STALL_PROFIT_HARVEST"
 
-        # 3. Early VWAP-Flip Protection for DEBIT_SPREAD & BUY_OPTION (cut losers early before full SL)
+        # 3. Early VWAP-Flip Protection for DEBIT_SPREAD & BUY_OPTION (smooth confirmation prevents 3-sec chop exits)
         if pos.get("kind") in ("DEBIT_SPREAD", "BUY_OPTION"):
             spot_now = float(chain.get("spotLtp") or 0.0)
             vwap_now = float(self.vwap_acc[symbol]["val"] or spot_now)
             opt_t = str(pos.get("opt_type", ""))
             flip_buf = 18.0 if symbol == "NIFTY" else 55.0
+            req_ticks = max(3, int(cfg.get("early_vwap_flip_ticks", 12)))
             if spot_now > 0 and vwap_now > 0 and opt_t in ("CE", "PE"):
                 flipped = (opt_t == "CE" and spot_now <= vwap_now - flip_buf) or (
                     opt_t == "PE" and spot_now >= vwap_now + flip_buf
                 )
                 pos["vwap_flip_count"] = int(pos.get("vwap_flip_count", 0)) + 1 if flipped else 0
-                if pos["vwap_flip_count"] >= 3 and float(unrealized_pnl) <= -220.0:
+                if held_sec >= 75.0 and pos["vwap_flip_count"] >= req_ticks and float(unrealized_pnl) <= -220.0:
                     return "EARLY_VWAP_FLIP"
         return None
 
@@ -1097,43 +1114,49 @@ class PaperTradeEngine:
         return 55.0
 
     def _pick_gamma_blast_strike(
-        self, symbol: str, chain: dict, opt_type: str, avail_cash: float, budget: float = 5500.0
+        self, symbol: str, chain: dict, opt_type: str, avail_cash: float, budget: float = 20000.0, z_score: float = 0.0
     ) -> Optional[Tuple[int, float, int, int]]:
-        """Pick liquid OTM/ATM strike in Rs.4-Rs.155 range & pyramid lots strictly inside Rs.5.5k budget."""
+        """Pick optimal ITM/ATM/OTM strike & max affordable lots strictly inside Rs.20k budget for Gamma Blast."""
         strikes = chain.get("strikes") or []
         spot = float(chain.get("spotLtp") or 0.0)
         if not strikes or spot <= 0:
             return None
         lot_size = self.lot_sizes[symbol]
         ltp_key = "callLtp" if opt_type == "CE" else "putLtp"
+        oi_chg_key = "callOiChg" if opt_type == "CE" else "putOiChg"
+        step = SYMBOL_SPECS[symbol]["strike_step"]
         now_hhmm = datetime.now().strftime("%H:%M")
-        # Afternoon/Expiry prefers cheaper Rs.10-Rs.65 Hero/Gamma strikes; morning allows Rs.35-Rs.280 ATM/OTM
-        target_mid = 32.0 if (now_hhmm >= "12:15" or self.state.get("demo_mode")) else 95.0
-        eff_budget = min(float(budget), float(avail_cash) * 0.85)
+        # Allow ITM (-2 steps) through ATM to OTM (+4 steps) so engine picks best convexity + max lots inside 20k
+        low_lim = spot - (2 * step if opt_type == "CE" else 4 * step)
+        high_lim = spot + (4 * step if opt_type == "CE" else 2 * step)
+        max_ltp = 280.0 if symbol == "NIFTY" else 750.0
+        eff_budget = min(float(budget), float(avail_cash) * 0.96)
         if eff_budget < 500.0:
             return None
 
+        # Expiry target premium prefers Rs.30-95 (fits multi-lot inside 20k); strong |Z|>=1.1 favors ITM/ATM
+        target_mid = 36.0 if (now_hhmm >= "12:15" or self.state.get("demo_mode")) else (85.0 if abs(z_score) >= 1.1 else 58.0)
         best = None
-        best_score = 1e9
+        best_score = -1e9
         for row in strikes:
             st = int(row["strike"])
+            if st < low_lim or st > high_lim:
+                continue
             ltp = float(row.get(ltp_key) or 0.0)
-            if ltp < 4.0 or ltp > 280.0:
-                continue
-            # Only ATM or OTM strikes for maximum Gamma convexity (CE >= spot-step, PE <= spot+step)
-            step = SYMBOL_SPECS[symbol]["strike_step"]
-            if opt_type == "CE" and st < (spot - step):
-                continue
-            if opt_type == "PE" and st > (spot + step):
+            if ltp < 10.0 or ltp > max_ltp:
                 continue
             lots = int(eff_budget // (ltp * lot_size))
             if lots < 1:
                 continue
             qty = lots * lot_size
-            # Prefer affordable strikes close to target_mid and not too far OTM
-            dist_pen = abs(st - spot) / max(1.0, step)
-            score = abs(ltp - target_mid) + (dist_pen * 4.5)
-            if score < best_score:
+            # Score balances proximity to sweet-spot premium, ATM/1-step ITM delta when trending, and OI short covering
+            steps_dist = abs(st - spot) / max(1.0, step)
+            is_itm = (opt_type == "CE" and st < spot) or (opt_type == "PE" and st > spot)
+            oi_cover_bonus = 18.0 if int(row.get(oi_chg_key) or 0) < 0 else 0.0
+            itm_bonus = 12.0 if (is_itm and abs(z_score) >= 1.1 and steps_dist <= 1.5) else (-8.0 if (is_itm and steps_dist > 1.5) else 0.0)
+            atm_bonus = 10.0 if steps_dist <= 0.6 else 0.0
+            score = oi_cover_bonus + itm_bonus + atm_bonus + min(20.0, lots * 2.5) - abs(ltp - target_mid) * 0.35 - (steps_dist * 4.0)
+            if score > best_score:
                 best_score = score
                 best = (st, round(ltp, 2), qty, lots)
         return best
@@ -1154,28 +1177,47 @@ class PaperTradeEngine:
         slot_key: str = "open_position",
     ) -> bool:
         """Attempt Squeeze + VWAP + OI Short-Covering Gamma Blast Buy entry. Returns True if entered."""
+        if cfg.get("gamma_nifty_only") and symbol != "NIFTY":
+            return False
         now_hhmm = datetime.now().strftime("%H:%M")
         demo = bool(self.state.get("demo_mode"))
         if not demo and now_hhmm < "09:20":
             if standalone:
                 self.agent_phase = "⚡ GAMMA_BLAST Shield: Observing Opening Volatility before 09:20 IST"
             return False
-        spots_win = [float(x["spot"]) for x in hist[-15:-1]] or [spot_prev]
+
+        # VIX-Adaptive Compression & Real Time Window (no 1-sec noise, supports up to 50 expiry shots!)
+        vix_val = float((self.market_ticker.get("VIX") or {}).get("ltp") or 14.5)
+        vix_scale = max(0.80, min(1.50, vix_val / 14.5))
+        now_epoch = time.time()
+        last_ts_val = float(hist[-1].get("ts") or 0.0) if hist else 0.0
+        real_ts_mode = last_ts_val > 1_000_000_000.0
+        if real_ts_mode:
+            macro_pairs = [(float(x["ts"]), float(x["spot"])) for x in hist[:-1] if (now_epoch - float(x.get("ts") or 0.0)) <= 600.0]
+            spots_win = [p[1] for p in macro_pairs]
+            macro_span_sec = (macro_pairs[-1][0] - macro_pairs[0][0]) if len(macro_pairs) >= 2 else 0.0
+            mini_pairs = [(float(x["ts"]), float(x["spot"])) for x in hist[:-1] if (now_epoch - float(x.get("ts") or 0.0)) <= 240.0]
+            mini_win = [p[1] for p in mini_pairs]
+            mini_span_sec = (mini_pairs[-1][0] - mini_pairs[0][0]) if len(mini_pairs) >= 2 else 0.0
+        else:
+            spots_win = [float(x["spot"]) for x in hist[-15:-1]] or [spot_prev]
+            macro_span_sec = 300.0
+            mini_win = [float(x["spot"]) for x in hist[-5:-1]] if len(hist) >= 5 else []
+            mini_span_sec = 180.0
+
         comp_rng = (max(spots_win) - min(spots_win)) if len(spots_win) >= 3 else 0.0
-        comp_lim = 52.0 if symbol == "NIFTY" else 155.0
-        macro_sq = comp_rng <= comp_lim
-        # 15m Anti-Noise Guard: 09:20-10:15 allows only ultra-tight Macro Squeezes (blocks early chop)
-        if not demo and now_hhmm < "10:15" and comp_rng > (comp_lim * 0.60):
+        comp_lim = (52.0 if symbol == "NIFTY" else 155.0) * vix_scale
+        macro_sq = len(spots_win) >= 4 and macro_span_sec >= 90.0 and comp_rng <= comp_lim
+        if not demo and now_hhmm < "10:00" and comp_rng > (comp_lim * 0.65):
             macro_sq = False
 
-        # Mini-Squeeze Continuation Flag: tight 4-bar pause during an established trend (SENSEX +3x boost)
-        mini_win = [float(x["spot"]) for x in hist[-5:-1]] if len(hist) >= 5 else []
+        # Mini-Squeeze Continuation Flag: >= 45s calm compression in live mode (allows 50 shots across sideways/volatile expiry)
         mini_rng = (max(mini_win) - min(mini_win)) if len(mini_win) >= 4 else 9999.0
         if symbol == "SENSEX":
-            mini_sq = bool(mini_win) and mini_rng <= 70.0 and abs(spot_now - vwap) >= 35.0
+            mini_sq = len(mini_win) >= 4 and mini_span_sec >= 45.0 and mini_rng <= (70.0 * vix_scale) and abs(spot_now - vwap) >= 30.0
         else:
-            mini_sq = bool(mini_win) and mini_rng <= 22.0 and abs(spot_now - vwap) >= 18.0 and (demo or now_hhmm >= "10:15")
-        if not demo and now_hhmm < "10:15":
+            mini_sq = len(mini_win) >= 4 and mini_span_sec >= 45.0 and mini_rng <= (28.0 * vix_scale) and (demo or now_hhmm >= "09:45")
+        if not demo and now_hhmm < "09:45":
             mini_sq = False
 
         squeezed = macro_sq or mini_sq
@@ -1183,23 +1225,40 @@ class PaperTradeEngine:
         inst = self._evaluate_institutional_secrets_locked(symbol, chain)
         mtf = self.mtf_trends.get(symbol)
         al = mtf.get("alignment", "MIXED_SIDEWAYS") if mtf else "MIXED_SIDEWAYS"
-        brk_edge = 8.0 if symbol == "NIFTY" else 25.0
-        ref_win = mini_win if (mini_sq and not macro_sq) else spots_win
+        brk_edge = (6.0 if symbol == "NIFTY" else 22.0)
+        z_req = 0.70 if vix_val >= 17.5 else 0.50
+        ref_win = mini_win if (mini_sq and not macro_sq) else (spots_win or [spot_prev])
         hi_win = max(ref_win)
         lo_win = min(ref_win)
-        bull_brk = spot_now > (hi_win + brk_edge) and above_vwap and z_sc >= 0.70
-        bear_brk = spot_now < (lo_win - brk_edge) and below_vwap and z_sc <= -0.70
-        gamma_budget = float(cfg.get("gamma_budget_inr", 5500.0))
+        bull_brk = spot_now > (hi_win + brk_edge) and above_vwap and z_sc >= z_req
+        bear_brk = spot_now < (lo_win - brk_edge) and below_vwap and z_sc <= -z_req
         gamma_pool = float(cfg.get("gamma_pool_inr", 25000.0))
+        gamma_budget = min(float(self.state["cash"]), float(cfg.get("gamma_budget_inr", 20000.0)))
+        gamma_max_shots = max(1, int(cfg.get("gamma_max_shots_day", 50)))
         gamma_trades_today = [
             t for t in self._trades_today_locked()
-            if "GAMMA" in str(t.get("reason", "")).upper() or "GAMMA" in str(t.get("exit_reason", "")).upper()
+            if str(t.get("kind", "")).upper() == "GAMMA_BLAST"
+            or "GAMMA" in str(t.get("reason", "")).upper()
+            or "GAMMA" in str(t.get("exit_reason", "")).upper()
         ]
-        gamma_used_today = sum(float(t.get("cost", 0.0) or (float(t.get("entry_ltp", 0.0)) * float(t.get("qty", 0)))) for t in gamma_trades_today)
         gamma_pnl_today = sum(float(t.get("pnl", 0.0)) for t in gamma_trades_today)
-        if gamma_pool > 0 and (gamma_used_today >= gamma_pool or gamma_pnl_today <= -gamma_pool):
+        loss_cap = float(cfg.get("max_daily_loss", 12500.0)) if standalone else gamma_pool
+        if len(gamma_trades_today) >= gamma_max_shots or (loss_cap > 0 and gamma_pnl_today <= -loss_cap):
             if standalone:
-                self._record_skip_locked(f"GAMMA POOL COMPLETE: Deployed Rs.{gamma_used_today:,.0f} / Rs.{gamma_pool:,.0f} Pool")
+                self._record_skip_locked(
+                    f"GAMMA CAP COMPLETE: {len(gamma_trades_today)}/{gamma_max_shots} Shots | Net Rs.{gamma_pnl_today:+,.0f}"
+                )
+            return False
+
+        # Cooldown guard: prevent every-second spam (60s normal, 150s after 2 consecutive losses)
+        base_gamma_cd = 10.0 if demo else float(cfg.get("gamma_cooldown_sec", 60.0))
+        consec_losses = len(gamma_trades_today) >= 2 and all(float(t.get("pnl", 0.0)) < 0.0 for t in gamma_trades_today[:2])
+        eff_gamma_cd = max(base_gamma_cd, 150.0) if (not demo and consec_losses) else base_gamma_cd
+        last_g_ts = float(getattr(self, "last_gamma_exit_ts", 0.0) or 0.0)
+        if last_g_ts > 0.0 and (now_epoch - last_g_ts) < eff_gamma_cd:
+            if standalone:
+                rem_s = int(max(1, eff_gamma_cd - (now_epoch - last_g_ts)))
+                self._record_skip_locked(f"GAMMA COOLDOWN: Wait {rem_s}s before next Squeeze Shot")
             return False
 
         if not squeezed and (bull_brk or bear_brk):
@@ -1214,7 +1273,7 @@ class PaperTradeEngine:
                     self._record_skip_locked(f"SKIP GAMMA CE TRAP: {inst['oi_verdict']} / MTF={al}")
                 return False
             m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
-            pick = self._pick_gamma_blast_strike(symbol, chain, "CE", float(self.state["cash"]), budget=gamma_budget)
+            pick = self._pick_gamma_blast_strike(symbol, chain, "CE", float(self.state["cash"]), budget=gamma_budget, z_score=z_sc)
             if pick:
                 strike, ltp, qty, lots = pick
                 sc_tag = "🔥 CE SHORT-COVER" if inst["ce_oi_chg"] < 0 else f"Z={z_sc:+.2f}"
@@ -1224,7 +1283,7 @@ class PaperTradeEngine:
                 )
                 return True
             if standalone:
-                self._record_skip_locked("SKIP GAMMA CE: No liquid strike in Rs.4-280 / budget")
+                self._record_skip_locked("SKIP GAMMA CE: No liquid strike inside budget")
             return False
         if bear_brk:
             if inst["bear_trap"] or al == "STRONG_BULL":
@@ -1232,7 +1291,7 @@ class PaperTradeEngine:
                     self._record_skip_locked(f"SKIP GAMMA PE TRAP: {inst['oi_verdict']} / MTF={al}")
                 return False
             m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
-            pick = self._pick_gamma_blast_strike(symbol, chain, "PE", float(self.state["cash"]), budget=gamma_budget)
+            pick = self._pick_gamma_blast_strike(symbol, chain, "PE", float(self.state["cash"]), budget=gamma_budget, z_score=z_sc)
             if pick:
                 strike, ltp, qty, lots = pick
                 sc_tag = "🔥 PE SHORT-COVER" if inst["pe_oi_chg"] < 0 else f"Z={z_sc:+.2f}"
@@ -1242,7 +1301,7 @@ class PaperTradeEngine:
                 )
                 return True
             if standalone:
-                self._record_skip_locked("SKIP GAMMA PE: No liquid strike in Rs.4-280 / budget")
+                self._record_skip_locked("SKIP GAMMA PE: No liquid strike inside budget")
             return False
 
         if standalone:
@@ -1476,10 +1535,10 @@ class PaperTradeEngine:
         if cost > cash:
             return False, f"Insufficient virtual cash (need Rs.{cost:,.2f}, have Rs.{cash:,.2f})"
 
-        sl_pct = float(self.state["config"].get("gamma_sl_pct", 32.0))
+        sl_pct = float(self.state["config"].get("gamma_sl_pct", 25.0))
         sl_ltp = round(max(1.0, ltp * (1.0 - sl_pct / 100.0)), 2)
-        t1_ltp = round(ltp * 2.0, 2)   # 2x Double Milestone
-        t2_ltp = round(ltp * 4.0, 2)   # 4x Rocket Reference (Uncapped Trail)
+        t1_ltp = round(ltp * 1.30, 2)   # T1 (+30% -> locks T1 profit floor if reverses!)
+        t2_ltp = round(ltp * 2.00, 2)   # T2 (2x Milestone, rides unlimited beyond T2)
         now_t = datetime.now().strftime("%H:%M:%S")
         contract = f"{symbol} {strike} {opt_type} GAMMA"
 
@@ -1929,6 +1988,22 @@ class PaperTradeEngine:
         self._notify(f"💥 EVENT LONG STRADDLE ({mode})\n{contract} x{qty} | Comb Rs.{comb:.2f}\n🎯 T1 {t1_val} | 🏆 T2 {t2_val} | 🛑 SL {sl_val}")
         return True, "Long Straddle placed"
 
+    def _filter_spread_quote_outlier(self, pos: dict, raw_val: float, max_width: float) -> Tuple[bool, float]:
+        """Ignore single-poll REST option-chain glitches (e.g. 28.45 -> 95.71) until confirmed by 2nd poll."""
+        capped = round(min(raw_val, max_width), 2)
+        entry_c = float(pos.get("entry_ltp") or 0.0)
+        sl_c = float(pos.get("sl_ltp") or 0.0)
+        if sl_c > 0.0 and entry_c > 0.0 and capped >= sl_c and (capped >= entry_c * 1.85 or raw_val > max_width):
+            pos["sl_glitch_count"] = int(pos.get("sl_glitch_count", 0)) + 1
+            if pos["sl_glitch_count"] < 2:
+                self._log_signal_locked(
+                    f"🛡️ QUOTE GLITCH GUARD ({pos['contract']}): Ignored 1-poll spike Rs.{raw_val:.2f} (Entry {entry_c:.2f} | SL {sl_c:.2f})"
+                )
+                return True, float(pos.get("current_ltp") or entry_c)
+        else:
+            pos["sl_glitch_count"] = 0
+        return False, capped
+
     def _update_open_position_locked(self, chain: dict, symbol: str, slot_key: str = "open_position") -> None:
         pos = self.state.get(slot_key)
         if not pos or pos["symbol"] != symbol:
@@ -1942,6 +2017,10 @@ class PaperTradeEngine:
             if None in (s_ce, b_ce, s_pe, b_pe):
                 return
             cur_val = round(max(0.10, (float(s_ce) - float(b_ce)) + (float(s_pe) - float(b_pe))), 2)
+            fly_w = max(50.0, float(abs(int(pos["buy_ce"]) - int(pos["sell_ce"]))) + float(abs(int(pos["sell_pe"]) - int(pos["buy_pe"]))))
+            is_glitch, cur_val = self._filter_spread_quote_outlier(pos, cur_val, fly_w)
+            if is_glitch:
+                return
             pos["current_ltp"] = cur_val
             pos["exit_buy_sum"] = round(float(s_ce) + float(s_pe), 2)
             pos["exit_sell_sum"] = round(float(b_ce) + float(b_pe), 2)
@@ -2070,6 +2149,12 @@ class PaperTradeEngine:
             if sell_ltp is None or buy_ltp is None:
                 return
             cur_val = round(max(0.05, sell_ltp - buy_ltp), 2)
+            sp_w = max(25.0, float(abs(int(pos["sell_strike"]) - int(pos["buy_strike"]))))
+            if buy_ltp <= 0.25 and sell_ltp > 15.0:
+                cur_val = max(cur_val, float(pos["sl_ltp"]) * 1.5)
+            is_glitch, cur_val = self._filter_spread_quote_outlier(pos, cur_val, sp_w)
+            if is_glitch:
+                return
             pos["current_ltp"] = cur_val
             entry_c = float(pos["entry_ltp"])
             pnl = round((entry_c - cur_val) * int(pos["qty"]), 2)
@@ -2137,20 +2222,26 @@ class PaperTradeEngine:
             pos["peak_ltp"] = peak_ltp
             peak_mult = (peak_ltp / entry_ltp) if entry_ltp > 0 else 1.0
 
-            # World-Best Asymmetric Rocket Trail (Never caps winners at T1/T2 — rides 2x to 5x+)
+            # Profit Run & T1/T2 Ladder: T1 (+30%) locks T1 Profit Floor (+25%), rides T1->T2 & Unlimited past T2!
             cur_sl = float(pos["sl_ltp"])
             if peak_mult >= 4.0:
-                new_sl = round(peak_ltp * 0.80, 2)
+                new_sl = max(round(entry_ltp * 3.20, 2), round(peak_ltp * 0.82, 2))
             elif peak_mult >= 3.0:
-                new_sl = round(peak_ltp * 0.72, 2)
+                new_sl = max(round(entry_ltp * 2.30, 2), round(peak_ltp * 0.78, 2))
             elif peak_mult >= 2.0:
-                new_sl = round(entry_ltp * 1.60, 2)
+                new_sl = max(round(entry_ltp * 1.65, 2), round(peak_ltp * 0.75, 2))
+                if not pos.get("t2_hit"):
+                    pos["t2_hit"] = True
+                    self.state["metrics"]["t2_hits"] = int(self.state["metrics"].get("t2_hits", 0)) + 1
+                    self._notify(f"🚀 GAMMA T2 (2X) HIT! {pos['contract']} @ Rs.{live_ltp:.2f} (+Rs.{pnl:,.0f}) | Trail Locked at Rs.{new_sl:.2f}")
+            elif peak_mult >= 1.60:
+                new_sl = max(round(entry_ltp * 1.38, 2), round(peak_ltp * 0.78, 2))
+            elif peak_mult >= 1.30:
+                new_sl = round(entry_ltp * 1.25, 2)
                 if not pos.get("t1_hit"):
                     pos["t1_hit"] = True
                     self.state["metrics"]["t1_hits"] = int(self.state["metrics"].get("t1_hits", 0)) + 1
-                    self._notify(f"🚀 GAMMA 2X HIT! {pos['contract']} @ Rs.{live_ltp:.2f} (+Rs.{pnl:,.0f}) | SL Locked at 1.6x (Rs.{new_sl:.2f})")
-            elif peak_mult >= 1.45:
-                new_sl = round(entry_ltp * 1.08, 2)
+                    self._notify(f"🎯 GAMMA T1 HIT! {pos['contract']} @ Rs.{live_ltp:.2f} (+Rs.{pnl:,.0f}) | T1 Profit Locked @ Rs.{new_sl:.2f} -> Chasing T2!")
             else:
                 new_sl = cur_sl
             if new_sl > cur_sl:
@@ -2161,14 +2252,13 @@ class PaperTradeEngine:
 
             exit_reason = None
             held_sec = time.time() - float(pos.get("entry_ts", time.time()))
+            sq_hhmm = str(self.state["config"].get("square_off_hhmm", "15:25"))
             if live_ltp <= float(pos["sl_ltp"]):
                 exit_reason = f"ROCKET_TRAIL_{peak_mult:.1f}x" if pos.get("trail_active") else "GAMMA_MICRO_SL"
-            elif (rot_exit := self._check_quantum_goal_and_rotation_locked(pos, symbol, chain, pnl)):
-                exit_reason = rot_exit
-            elif held_sec >= 900.0 and live_ltp < (entry_ltp * 0.85) and peak_mult < 1.25:
+            elif held_sec >= 900.0 and live_ltp < (entry_ltp * 0.90) and peak_mult < 1.20:
                 exit_reason = "THETA_TIME_STOP_15M"
-            elif not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") >= "15:24":
-                exit_reason = "GAMMA_EOD_15:24"
+            elif not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") >= sq_hhmm:
+                exit_reason = f"GAMMA_EOD_{sq_hhmm}"
 
             if exit_reason:
                 self._close_position_locked(exit_ltp=live_ltp, reason=exit_reason, slot_key=slot_key)
@@ -2315,6 +2405,7 @@ class PaperTradeEngine:
 
         closed = {
             "id": pos["id"],
+            "kind": pos.get("kind", "BUY_OPTION"),
             "date": pos["date"],
             "symbol": pos["symbol"],
             "contract": pos.get("contract", f"{pos['symbol']} {pos['strike']} {pos['opt_type']}"),
@@ -2325,17 +2416,23 @@ class PaperTradeEngine:
             "entry_ltp": pos["entry_ltp"],
             "exit_time": datetime.now().strftime("%H:%M:%S"),
             "exit_ltp": px,
+            "cost": round(float(pos.get("cost") or 0.0), 2),
             "gross_pnl": gross_pnl,
             "charges": charges,
             "slippage_inr": slippage_inr,
             "pnl": pnl,
             "exit_reason": reason,
+            "reason": pos.get("reason", ""),
             "mode": pos["mode"],
             "driver": pos.get("driver", "PRIMARY"),
         }
         self.state.setdefault("closed_trades", []).insert(0, closed)
         del self.state["closed_trades"][100:]
+        self.state.setdefault("audit_trades", []).insert(0, dict(closed))
+        del self.state["audit_trades"][300:]
         self.state[slot_key] = None
+        if pos.get("kind") == "GAMMA_BLAST" or "GAMMA" in str(pos.get("reason", "")).upper():
+            self.last_gamma_exit_ts = time.time()
         if slot_key == "open_position_2":
             self.last_exit_ts_2 = time.time()
             self.last_exit_reason_2 = reason
@@ -2636,13 +2733,13 @@ class PaperTradeEngine:
         self._log_signal_locked(reason)
 
     @staticmethod
-    def is_live_market_open(now: Optional[datetime] = None) -> bool:
-        """Return True only during NSE/BSE auto-entry window (Mon-Fri 09:16-15:10 IST)."""
+    def is_live_market_open(now: Optional[datetime] = None, end_hhmm: str = "15:10") -> bool:
+        """Return True only during NSE/BSE auto-entry window (Mon-Fri 09:16-end_hhmm IST)."""
         cur = now or datetime.now()
         if cur.weekday() >= 5:
             return False
         hhmm = cur.strftime("%H:%M")
-        return "09:16" <= hhmm < "15:10"
+        return "09:16" <= hhmm < end_hhmm
 
     def _evaluate_institutional_secrets_locked(
         self, symbol: str, chain: Optional[dict], now_hhmm: Optional[str] = None
@@ -2738,7 +2835,9 @@ class PaperTradeEngine:
         if not self.state.get("auto_trade_enabled"):
             self.agent_phase = "Paused (Auto Engine OFF - Monitoring Feed Only)"
             return
-        if not self.state.get("demo_mode") and not self.is_live_market_open():
+        strat_now = str(self.state.get("strategy_mode", "HYBRID"))
+        end_win = "15:23" if strat_now == "GAMMA_BLAST" else "15:10"
+        if not self.state.get("demo_mode") and not self.is_live_market_open(end_hhmm=end_win):
             self.agent_phase = "Market Closed / Pre-Market Wait (Auto-entries start 09:16 IST)"
             return
         if self.state.get("open_position") is not None:
@@ -3360,8 +3459,9 @@ class PaperTradeEngine:
                         avail_cash = float(self.state["cash"])
                         break
 
-        # Car #2: BUY_DRIVER (Slot 2: open_position_2, Dedicated Rs.25k Gamma/Buy Pool — Independent!)
-        buy_cool = 5.0
+        # Car #2: BUY_DRIVER (Slot 2: open_position_2, Dedicated Rs.25k Gamma/Buy Pool — Anti-Scalp Cooldown!)
+        last_r2 = str(getattr(self, "last_exit_reason_2", "") or "")
+        buy_cool = 5.0 if self.state.get("demo_mode") else (120.0 if ("SL" in last_r2 or "FLIP" in last_r2) else 45.0)
         if self.state.get("open_position_2") is None and (not self.last_exit_ts_2 or (now_ts - self.last_exit_ts_2) >= buy_cool):
             buy_avail = min(avail_cash, gamma_cap)
             entered_car2 = False
@@ -3702,14 +3802,25 @@ class PaperTradeEngine:
             self._save_state_locked()
             return self.get_snapshot_locked()
 
+    def _reset_state_preserving_audit_locked(self, demo_mode: bool, keep_sym: Optional[str] = None) -> None:
+        """Reset active wallet/positions while keeping permanent daily audit_trades intact."""
+        today = datetime.now().strftime("%Y-%m-%d")
+        prev_audit = [t for t in self.state.get("audit_trades", []) if str(t.get("date", "")) == today]
+        for t in self.state.get("closed_trades", []):
+            if str(t.get("date", "")) == today and not any(x.get("id") == t.get("id") for x in prev_audit):
+                prev_audit.append(dict(t))
+        self.state = self._default_state(demo_mode=demo_mode)
+        if keep_sym:
+            self.state["active_symbol"] = keep_sym
+        self.state["audit_trades"] = prev_audit[:300]
+
     def configure_safe_75k(self, reset_trades: bool = False) -> dict:
         """Apply strict Rs.75,000 Safe Selling profile (3% risk lock, 5% goal, 3 entries/day)."""
         with self.lock:
             if reset_trades:
                 keep_sym = self.state.get("active_symbol", "NIFTY")
                 keep_demo = self.state.get("demo_mode", False)
-                self.state = self._default_state(demo_mode=keep_demo)
-                self.state["active_symbol"] = keep_sym
+                self._reset_state_preserving_audit_locked(keep_demo, keep_sym=keep_sym)
                 self.state["cash"] = 75000.0
             else:
                 realized = float(self.state.get("realized_pnl", 0.0))
@@ -3738,8 +3849,7 @@ class PaperTradeEngine:
             keep_sym = self.state.get("active_symbol", "NIFTY")
             keep_demo = self.state.get("demo_mode", False)
             keep_strat = self.state.get("strategy_mode", "HYBRID")
-            self.state = self._default_state(demo_mode=keep_demo)
-            self.state["active_symbol"] = keep_sym
+            self._reset_state_preserving_audit_locked(keep_demo, keep_sym=keep_sym)
             self.state["strategy_mode"] = keep_strat
             if starting_capital is not None and float(starting_capital) >= 10000.0:
                 cap = round(float(starting_capital), 2)
@@ -3835,20 +3945,22 @@ class PaperTradeEngine:
     ) -> dict:
         """Activate GAMMA_BLAST standalone OR Duo Overlay alongside AGY_QUANT (Decay + Gamma Rocket)."""
         with self.lock:
+            keep_f1 = bool(self.state["config"].get("f1_team_enabled", False))
             if reset_trades:
                 keep_sym = self.state.get("active_symbol", "SENSEX")
                 keep_demo = self.state.get("demo_mode", False)
                 keep_cap = float(self.state.get("starting_capital", 75000.0))
-                self.state = self._default_state(demo_mode=keep_demo)
-                self.state["active_symbol"] = keep_sym
+                self._reset_state_preserving_audit_locked(keep_demo, keep_sym=keep_sym)
                 self.state["starting_capital"] = keep_cap
                 self.state["cash"] = keep_cap
             cfg = self.state["config"]
             cfg["gamma_budget_inr"] = max(2000.0, min(25000.0, round(float(budget_inr), 2)))
-            cfg["gamma_sl_pct"] = 32.0
-            duo = (self.state.get("strategy_mode") == "AGY_QUANT") if keep_quant is None else bool(keep_quant)
+            cfg["gamma_sl_pct"] = 25.0
+            duo = (self.state.get("strategy_mode") == "AGY_QUANT" or keep_f1) if keep_quant is None else bool(keep_quant)
             if duo:
                 self.state["strategy_mode"] = "AGY_QUANT"
+                if keep_f1:
+                    cfg["f1_team_enabled"] = True
                 new_en = (not bool(cfg.get("gamma_blast_enabled", False))) if enable is None else bool(enable)
                 cfg["gamma_blast_enabled"] = new_en
                 self._log_signal_locked(
@@ -3858,12 +3970,60 @@ class PaperTradeEngine:
             else:
                 self.state["strategy_mode"] = "GAMMA_BLAST"
                 cfg["gamma_blast_enabled"] = True
-                cfg["max_auto_trades_per_day"] = 12
-                cfg["live_cooldown_sec"] = 20
-                cfg["square_off_hhmm"] = "15:24"
+                cfg["gamma_max_shots_day"] = 50
+                cfg["max_auto_trades_per_day"] = 50
+                cfg["gamma_cooldown_sec"] = 60.0
+                cfg["live_cooldown_sec"] = 45
+                cfg["square_off_hhmm"] = "15:25"
                 self._log_signal_locked(
-                    f"PROFILE APPLIED -> ⚡ GAMMA_BLAST Standalone (Budget Rs.{cfg['gamma_budget_inr']:,.0f}/Shot | 2x-5x Rocket Trail)"
+                    f"PROFILE APPLIED -> ⚡ GAMMA_BLAST Standalone (Budget Rs.{cfg['gamma_budget_inr']:,.0f}/Shot | 50 Shots/Day | T1->T2 Profit Lock | Till 15:25)"
                 )
+            self._save_state_locked()
+            return self.get_snapshot_locked()
+
+    def configure_gamma_25k_expiry(
+        self,
+        reset_trades: bool = True,
+        capital: float = 25000.0,
+        budget_inr: float = 20000.0,
+        max_entries: int = 50,
+    ) -> dict:
+        """NIFTY Expiry Special: Rs.25,000 Capital, Rs.20,000 Max-Lot Gamma Blast, T1->T2 Profit Run, 50 Entries, Till 15:25."""
+        cap = max(10000.0, round(float(capital), 2))
+        bgt = max(2000.0, min(cap, round(float(budget_inr), 2)))
+        max_e = max(10, min(100, int(max_entries)))
+        with self.lock:
+            if reset_trades:
+                self._reset_state_preserving_audit_locked(bool(self.state.get("demo_mode", False)), keep_sym="NIFTY")
+                self.state["cash"] = cap
+            else:
+                realized = float(self.state.get("realized_pnl", 0.0))
+                open_pos = self.state.get("open_position")
+                locked_cost = float(open_pos["cost"]) if open_pos else 0.0
+                self.state["cash"] = round(cap + realized - locked_cost, 2)
+            self.state["active_symbol"] = "NIFTY"
+            self.state["starting_capital"] = cap
+            self.state["strategy_mode"] = "GAMMA_BLAST"
+            cfg = self.state["config"]
+            cfg["gamma_blast_enabled"] = True
+            cfg["gamma_nifty_only"] = True
+            cfg["auto_index_switch"] = False
+            cfg["f1_team_enabled"] = False
+            cfg["gamma_pool_inr"] = cap
+            cfg["gamma_budget_inr"] = bgt
+            cfg["gamma_sl_pct"] = 25.0
+            cfg["gamma_max_shots_day"] = max_e
+            cfg["max_auto_trades_per_day"] = max_e
+            cfg["gamma_cooldown_sec"] = 60.0
+            cfg["live_cooldown_sec"] = 45
+            cfg["square_off_hhmm"] = "15:25"
+            cfg["daily_profit_goal"] = 50000.0
+            cfg["max_daily_loss"] = 12500.0
+            cfg["day_ratchet_enabled"] = False
+            cfg["custom_goal_lock"] = True
+            self._log_signal_locked(
+                f"⚡ NIFTY EXPIRY GAMMA 25K -> Cap Rs.{cap:,.0f} | Max-Lot Budget Rs.{bgt:,.0f} | {max_e} Entries | NIFTY ONLY | Till 15:25 IST"
+            )
             self._save_state_locked()
             return self.get_snapshot_locked()
 
@@ -3889,8 +4049,7 @@ class PaperTradeEngine:
             if reset_trades:
                 keep_sym = self.state.get("active_symbol", "NIFTY")
                 keep_demo = self.state.get("demo_mode", False)
-                self.state = self._default_state(demo_mode=keep_demo)
-                self.state["active_symbol"] = keep_sym
+                self._reset_state_preserving_audit_locked(keep_demo, keep_sym=keep_sym)
                 self.state["cash"] = cap
             else:
                 realized = float(self.state.get("realized_pnl", 0.0))
@@ -3902,7 +4061,7 @@ class PaperTradeEngine:
             cfg["selling_pool_inr"] = s_pool
             cfg["gamma_pool_inr"] = g_pool
             cfg["gamma_budget_inr"] = g_shot
-            cfg["gamma_sl_pct"] = 32.0
+            cfg["gamma_sl_pct"] = 25.0
             cfg["gamma_blast_enabled"] = True
             cfg["auto_compounding"] = True
             cfg["goal_rotation_enabled"] = True
@@ -4042,31 +4201,43 @@ class PaperTradeEngine:
         }
 
     def export_scorecard_csv(self) -> str:
-        """Export trade-level Accuracy Scorecard & Kotak Charges as downloadable CSV string."""
+        """Export trade-level Accuracy Scorecard & Reset-Safe Daily Audit Ledger as CSV."""
         with self.lock:
             closed = list(self.state.get("closed_trades", []))
+            audit = list(self.state.get("audit_trades", []))
             sc = self.get_scorecard_locked()
+        today = datetime.now().strftime("%Y-%m-%d")
+        audit_today = [t for t in audit if str(t.get("date", "")) == today]
+        au_summary = self._summarize_trade_bucket(audit_today)
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(["SECTION", "PERIOD_OR_ID", "DATE", "SYMBOL", "CONTRACT", "QTY", "ENTRY", "EXIT", "GROSS_PNL", "KOTAK_CHARGES", "NET_PNL", "EXIT_REASON", "MODE"])
         w.writerow(["SUMMARY", "WEEKLY_7D", "-", "-", f"WinRate {sc['weekly']['win_rate']}% ({sc['weekly']['wins']}/{sc['weekly']['trades']})", "-", "-", "-", sc["weekly"]["gross_pnl"], sc["weekly"]["charges"], sc["weekly"]["net_pnl"], "-", "-"])
         w.writerow(["SUMMARY", "MONTHLY_30D", "-", "-", f"WinRate {sc['monthly']['win_rate']}% ({sc['monthly']['wins']}/{sc['monthly']['trades']})", "-", "-", "-", sc["monthly"]["gross_pnl"], sc["monthly"]["charges"], sc["monthly"]["net_pnl"], "-", "-"])
-        for t in closed:
-            w.writerow([
-                "TRADE",
-                t.get("id", ""),
-                t.get("date", ""),
-                t.get("symbol", ""),
-                t.get("contract", ""),
-                t.get("qty", ""),
-                t.get("entry_ltp", ""),
-                t.get("exit_ltp", ""),
-                t.get("gross_pnl", t.get("pnl", 0.0)),
-                t.get("charges", 0.0),
-                t.get("pnl", 0.0),
-                t.get("exit_reason", ""),
-                t.get("mode", ""),
-            ])
+        if audit_today:
+            w.writerow(["SUMMARY", "ALL_DAY_AUDIT", today, "-", f"WinRate {au_summary['win_rate']}% ({au_summary['wins']}/{au_summary['trades']})", "-", "-", "-", au_summary["gross_pnl"], au_summary["charges"], au_summary["net_pnl"], "RESET_SAFE", "-"])
+        seen_ids = set()
+        for sec, rows in (("TRADE", closed), ("AUDIT_RESET_SAFE", audit_today)):
+            for t in rows:
+                tid = str(t.get("id", ""))
+                if sec == "AUDIT_RESET_SAFE" and tid in seen_ids:
+                    continue
+                seen_ids.add(tid)
+                w.writerow([
+                    sec,
+                    tid,
+                    t.get("date", ""),
+                    t.get("symbol", ""),
+                    t.get("contract", ""),
+                    t.get("qty", ""),
+                    t.get("entry_ltp", ""),
+                    t.get("exit_ltp", ""),
+                    t.get("gross_pnl", t.get("pnl", 0.0)),
+                    t.get("charges", 0.0),
+                    t.get("pnl", 0.0),
+                    t.get("exit_reason", ""),
+                    t.get("mode", ""),
+                ])
         return buf.getvalue()
 
     def get_snapshot(self) -> dict:
