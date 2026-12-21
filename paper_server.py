@@ -47,6 +47,7 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
         return (
             "🤖 Kotak Safe Paper-Trade Agent Commands:\n"
             "/status - Live Agent, Scans, Entries & P&L\n"
+            "/cvd - Send NIFTY Supply/Demand + CVD Chart PNG\n"
             "/morning - Today S/R, EOD Max Zone & M/W Patterns\n"
             "/quant - Activate Antigravity AGY_QUANT Engine\n"
             "/safe75k - Apply Rs.75,000 Safe Selling Profile\n"
@@ -65,6 +66,19 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
             "/exit - Exit Current Open Position"
             + (f"\n🌐 Cloud Dashboard: {mobile_url}" if mobile_url else "")
         )
+
+    if cmd in ("/cvd", "/chart", "/sd"):
+        ok, detail, snap_cvd = engine.send_cvd_supply_demand_chart()
+        if ok:
+            return ""
+        if snap_cvd:
+            z = snap_cvd["zones"]
+            return (
+                f"⚠️ Chart upload issue ({detail}), metrics:\n"
+                f"NIFTY {snap_cvd['spot']} | Supply {z['supply_low']}-{z['supply_high']} | "
+                f"Demand {z['demand_low']}-{z['demand_high']} | CVD {snap_cvd['cvd_value']:+,}"
+            )
+        return f"⚠️ Could not generate NIFTY CVD chart: {detail}"
 
     if cmd in ("/morning", "/levels", "/prep"):
         from morning_briefing import format_morning_telegram
@@ -355,6 +369,11 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
 
         def do_POST(self) -> None:
             data = self._read_json()
+
+            if self.path == "/api/cvd-chart/send":
+                ok, msg, cvd_snap = engine.send_cvd_supply_demand_chart()
+                self._send_json(200, {"ok": ok, "message": msg, "cvd": cvd_snap})
+                return
 
             if self.path == "/api/morning-briefing/send":
                 ok, msg = engine.send_morning_briefing(data.get("symbol"))

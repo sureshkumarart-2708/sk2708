@@ -1381,6 +1381,98 @@ def test_f1_three_agent_pitwall_team() -> None:
         paper_engine.TRADES_CSV = orig_csv
 
 
+def test_nifty_cvd_chart_and_half_hourly_schedule() -> None:
+    import cvd_chart
+
+    orig_state = paper_engine.STATE_FILE
+    orig_csv = paper_engine.TRADES_CSV
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            paper_engine.STATE_FILE = Path(tmp) / "paper_state.json"
+            paper_engine.TRADES_CSV = Path(tmp) / "paper_trades.csv"
+
+            sample_bars = [
+                {"ts": 1700000100 + i * 300, "date": "2026-12-21", "time": f"{9 + (15 + i * 5) // 60:02d}:{(15 + i * 5) % 60:02d}",
+                 "open": 24100.0 + i * 8, "high": 24130.0 + i * 9, "low": 24090.0 + i * 6, "close": 24120.0 + i * 8}
+                for i in range(18)
+            ]
+            # Rejection candle near highs to form Supply Zone
+            sample_bars[-1] = {
+                "ts": 1700000100 + 18 * 300, "date": "2026-12-21", "time": "10:45",
+                "open": 24250.0, "high": 24295.0, "low": 24210.0, "close": 24215.0,
+            }
+            sample_vol_bars = [
+                {"ts": b["ts"], "open": 262.0, "high": 264.0, "low": 261.0, "close": 263.6 if i < 18 else 261.3, "volume": 50000 + i * 2500}
+                for i, b in enumerate(sample_bars)
+            ]
+            chain = {"spotLtp": 24215.0, "pcr": 1.12, "maxCallOiStrike": 24300, "maxPutOiStrike": 24100}
+            snap_cvd = cvd_chart.compute_nifty_cvd_snapshot(
+                bars_5m=sample_bars,
+                vol_bars_5m=sample_vol_bars,
+                chain=chain,
+            )
+            assert snap_cvd["zones"]["supply_high"] > snap_cvd["zones"]["supply_low"]
+            assert snap_cvd["zones"]["demand_high"] > snap_cvd["zones"]["demand_low"]
+            assert snap_cvd["zones"]["supply_low"] > snap_cvd["zones"]["demand_high"]
+            assert snap_cvd["cvd_value"] != 0
+            assert "NIFTYBEES" in snap_cvd["cvd_source"]
+
+            png_bytes = cvd_chart.render_nifty_cvd_png(snap_cvd)
+            assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+            assert len(png_bytes) > 2500
+
+            sent_photos = []
+
+            def fake_photo_send(tok: str, cid: str, payload: bytes, cap: str, fname: str):
+                sent_photos.append((tok, cid, len(payload), cap, fname))
+                return True, "Mock Photo Sent"
+
+            notifier = TelegramNotifier(
+                sender_fn=lambda t, c, m: (True, "Mock Text"),
+                photo_sender_fn=fake_photo_send,
+            )
+            notifier._get_creds = lambda: ("mock_token", "99999")
+            eng = paper_engine.PaperTradeEngine(demo_mode=False, notifier=notifier)
+            eng.latest_chains["NIFTY"] = chain
+
+            ok, detail, out_snap = eng.send_cvd_supply_demand_chart(bars_5m=sample_bars, vol_bars_5m=sample_vol_bars)
+            assert ok and "Mock Photo Sent" in detail and out_snap is not None
+            assert len(sent_photos) == 1
+            assert "Strongest Supply Zone" in sent_photos[0][3]
+            assert "Strongest Demand Zone" in sent_photos[0][3]
+            assert "CVD Value:" in sent_photos[0][3]
+
+            # 30-min Schedule check: Mon 10:00 triggers once, Mon 10:00 repeat skips, Mon 10:30 triggers, Sun skips
+            orig_fetch = cvd_chart.fetch_niftybees_5m_bars
+            orig_y = cvd_chart.fetch_yahoo_ohlc
+            cvd_chart.fetch_yahoo_ohlc = lambda *a, **kw: sample_bars
+            cvd_chart.fetch_niftybees_5m_bars = lambda *a, **kw: sample_vol_bars
+            try:
+                from datetime import datetime as _dt
+
+                with eng.lock:
+                    assert eng._maybe_send_cvd_chart_locked(_dt(2026, 12, 20, 10, 0)) is False, "Sunday must skip"
+                    assert eng._maybe_send_cvd_chart_locked(_dt(2026, 12, 21, 10, 15)) is False, "10:15 not half-hour"
+                    assert eng._maybe_send_cvd_chart_locked(_dt(2026, 12, 21, 10, 0)) is True, "Mon 10:00 must fire"
+                    assert eng._maybe_send_cvd_chart_locked(_dt(2026, 12, 21, 10, 1)) is False, "Mon 10:01 repeat must skip"
+                    assert eng._maybe_send_cvd_chart_locked(_dt(2026, 12, 21, 10, 30)) is True, "Mon 10:30 must fire"
+                    assert eng._maybe_send_cvd_chart_locked(_dt(2026, 12, 21, 11, 0)) is True, "Mon 11:00 must fire"
+
+                import time as _t
+                for _ in range(40):
+                    if len(sent_photos) >= 4:
+                        break
+                    _t.sleep(0.05)
+                assert len(sent_photos) >= 4, f"Expected >=4 sent_photos, got {len(sent_photos)}"
+                _t.sleep(0.1)
+            finally:
+                cvd_chart.fetch_niftybees_5m_bars = orig_fetch
+                cvd_chart.fetch_yahoo_ohlc = orig_y
+    finally:
+        paper_engine.STATE_FILE = orig_state
+        paper_engine.TRADES_CSV = orig_csv
+
+
 if __name__ == "__main__":
     test_healthcheck_and_lot_sizes()
     test_t1_t2_daily_goal_and_telegram_alerts()
@@ -1397,4 +1489,5 @@ if __name__ == "__main__":
     test_one_lakh_pro_split_profile()
     test_three_agent_profit_safety_skills()
     test_f1_three_agent_pitwall_team()
+    test_nifty_cvd_chart_and_half_hourly_schedule()
     print("ALL TESTS PASSED")

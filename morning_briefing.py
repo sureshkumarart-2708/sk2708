@@ -180,6 +180,7 @@ def fetch_yahoo_ohlc(symbol: str, range_str: str = "1mo", interval: str = "1d") 
     highs = quote.get("high") or []
     lows = quote.get("low") or []
     closes = quote.get("close") or []
+    volumes = quote.get("volume") or []
 
     bars: List[Dict[str, Any]] = []
     for i, ts in enumerate(timestamps):
@@ -192,6 +193,12 @@ def fetch_yahoo_ohlc(symbol: str, range_str: str = "1mo", interval: str = "1d") 
             continue
         if None in (o, h, l, c):
             continue
+        vol = 0
+        if i < len(volumes) and volumes[i] is not None:
+            try:
+                vol = int(volumes[i])
+            except Exception:
+                vol = 0
         dt = datetime.fromtimestamp(int(ts), IST_TZ).replace(tzinfo=None)
         bars.append(
             {
@@ -203,6 +210,7 @@ def fetch_yahoo_ohlc(symbol: str, range_str: str = "1mo", interval: str = "1d") 
                 "high": round(float(h), 2),
                 "low": round(float(l), 2),
                 "close": round(float(c), 2),
+                "volume": vol,
             }
         )
     return bars

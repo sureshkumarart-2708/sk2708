@@ -2547,6 +2547,87 @@ class PaperTradeEngine:
         threading.Thread(target=_dispatch, daemon=True).start()
         return True
 
+    def send_cvd_supply_demand_chart(
+        self,
+        bars_5m: Optional[List[dict]] = None,
+        vol_bars_5m: Optional[List[dict]] = None,
+    ) -> Tuple[bool, str, Optional[dict]]:
+        """Build NIFTY 5m Supply/Demand Zone + CVD PNG chart and send to Telegram."""
+        from cvd_chart import (
+            compute_nifty_cvd_snapshot,
+            format_cvd_telegram_caption,
+            render_nifty_cvd_png,
+        )
+
+        with self.lock:
+            chain = self.latest_chains.get("NIFTY")
+            brief = self.morning_briefings.get("NIFTY")
+            live_fut_cvd = None
+            if (
+                hasattr(self, "kotak_bridge")
+                and self.kotak_bridge.authenticated
+                and self.kotak_bridge.ws_state == "CONNECTED"
+            ):
+                tk = self.kotak_bridge.live_ticks.get("NIFTY", {})
+                if tk.get("fut_cvd") is not None:
+                    live_fut_cvd = float(tk["fut_cvd"])
+
+        try:
+            snap = compute_nifty_cvd_snapshot(
+                bars_5m=bars_5m,
+                vol_bars_5m=vol_bars_5m,
+                chain=chain,
+                briefing=brief,
+                live_fut_cvd=live_fut_cvd,
+            )
+            png_bytes = render_nifty_cvd_png(snap)
+            caption = format_cvd_telegram_caption(snap)
+        except Exception as exc:
+            return False, f"Chart build error: {type(exc).__name__}: {exc}", None
+
+        fname = f"nifty_cvd_{snap['session_date']}_{snap['last_bar_time'].replace(':', '')}.png"
+        ok, detail = self.notifier.send_photo_sync(png_bytes, caption=caption, filename=fname)
+        z = snap["zones"]
+        with self.lock:
+            self.last_cvd_snapshot = {
+                "generated_at": snap["generated_at"],
+                "spot": snap["spot"],
+                "cvd_value": snap["cvd_value"],
+                "cvd_bias": snap["cvd_bias"],
+                "cvd_source": snap["cvd_source"],
+                "supply_zone": f"{z['supply_low']}-{z['supply_high']}",
+                "demand_zone": f"{z['demand_low']}-{z['demand_high']}",
+            }
+            self._log_signal_locked(
+                f"📊 CVD CHART ({snap['last_bar_time']}): Sup {z['supply_low']}-{z['supply_high']} | Dem {z['demand_low']}-{z['demand_high']} | CVD {snap['cvd_value']:+,} [{detail}]"
+            )
+            self._save_state_locked()
+        return ok, detail, {k: v for k, v in snap.items() if k != "bars"}
+
+    def _maybe_send_cvd_chart_locked(self, now: Optional[datetime] = None) -> bool:
+        """Auto-send NIFTY Supply/Demand + CVD PNG chart every 30 mins (09:30-15:30 IST, Mon-Fri)."""
+        if self.state.get("demo_mode"):
+            return False
+        from morning_briefing import ist_now
+
+        cur = now or ist_now()
+        if cur.weekday() >= 5:
+            return False
+        hhmm_val = cur.hour * 60 + cur.minute
+        if hhmm_val < 570 or hhmm_val > 932:
+            return False
+        if not (cur.minute <= 2 or 30 <= cur.minute <= 32):
+            return False
+        slot_min = 0 if cur.minute < 30 else 30
+        slot_key = f"{cur.strftime('%Y-%m-%d')} {cur.hour:02d}:{slot_min:02d}"
+        if self.state.get("last_cvd_chart_slot") == slot_key:
+            return False
+
+        self.state["last_cvd_chart_slot"] = slot_key
+        self._save_state_locked()
+        threading.Thread(target=self.send_cvd_supply_demand_chart, daemon=True).start()
+        return True
+
     def _record_skip_locked(self, reason: str) -> None:
         m = self.state.setdefault("metrics", {})
         m["skipped_signals"] = int(m.get("skipped_signals", 0)) + 1
@@ -3527,6 +3608,7 @@ class PaperTradeEngine:
             if (time.time() - self.morning_briefing_ts.get(symbol, 0.0)) > 600.0:
                 self._refresh_morning_briefing_async(symbol)
             self._maybe_send_morning_briefing_locked()
+            self._maybe_send_cvd_chart_locked()
             self._maybe_send_eod_summary_locked()
             return chain
 
