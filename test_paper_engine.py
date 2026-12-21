@@ -1628,16 +1628,24 @@ def test_anti_machine_gun_quote_glitch_and_audit_ledger() -> None:
             assert pick_exp is not None and pick_exp[3] >= 3 and (pick_exp[1] * pick_exp[2]) <= 20000.0
             # SENSEX strictly blocked when gamma_nifty_only=True
             assert eng_exp._try_gamma_blast_signal_locked("SENSEX", ch_exp, [], 83500.0, 83480.0, True, False, 83450.0, eng_exp.state["config"], eng_exp.state["metrics"]) is False
-            # T1 Hit (1.30x) locks T1 Profit Floor (1.25x) so reversal exits AT T1 Profit!
+            # T1 Hit (1.30x) books 1/3rd lots (GAMMA_T1_PARTIAL) + locks 1.25x floor on remaining 2/3rds lots!
+            assert eng_exp.state["config"]["gamma_sl_pct"] == 18.0
             with eng_exp.lock:
                 ok_g, _ = eng_exp._open_gamma_blast_position_locked("NIFTY", 25600, "CE", 50.0, 390, 6, "Test T1 Lock", "AUTO")
                 assert ok_g
+                assert eng_exp.state["open_position"]["sl_ltp"] == 41.0  # -18% initial SL (50 * 0.82)
                 eng_exp._update_open_position_locked({"spotLtp": 25635.0, "strikes": [{"strike": 25600, "callLtp": 65.5}]}, "NIFTY")
                 assert eng_exp.state["open_position"]["t1_hit"] is True
+                assert eng_exp.state["open_position"]["lots"] == 4 and eng_exp.state["open_position"]["qty"] == 260
                 assert eng_exp.state["open_position"]["sl_ltp"] == 62.5  # 1.25x T1 Profit Locked!
+                assert eng_exp.state["closed_trades"][0]["exit_reason"] == "GAMMA_T1_PARTIAL"
+                assert eng_exp.state["closed_trades"][0]["qty"] == 130
+                assert eng_exp.state["closed_trades"][0]["pnl"] > 1800.0
                 eng_exp._update_open_position_locked({"spotLtp": 25615.0, "strikes": [{"strike": 25600, "callLtp": 62.0}]}, "NIFTY")
                 assert eng_exp.state["open_position"] is None
-                assert eng_exp.state["closed_trades"][0]["pnl"] > 4000.0
+                assert eng_exp.state["closed_trades"][0]["qty"] == 260
+                assert eng_exp.state["closed_trades"][0]["pnl"] > 2800.0
+                assert (eng_exp.state["closed_trades"][0]["pnl"] + eng_exp.state["closed_trades"][1]["pnl"]) > 4800.0
                 # 20-min flat Gamma Stall Release (peak < 1.15x and live <= entry after 1200s -> frees slot!)
                 ok_g2, _ = eng_exp._open_gamma_blast_position_locked("NIFTY", 25600, "CE", 50.0, 390, 6, "Test Stall 20M", "AUTO")
                 assert ok_g2

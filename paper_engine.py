@@ -337,7 +337,7 @@ class PaperTradeEngine:
                 "gamma_budget_inr": 20000.0,
                 "gamma_pool_inr": 25000.0,
                 "selling_pool_inr": 75000.0,
-                "gamma_sl_pct": 25.0,
+                "gamma_sl_pct": 18.0,
                 "gamma_max_shots_day": 50,
                 "gamma_cooldown_sec": 60.0,
                 "gamma_nifty_only": False,
@@ -674,7 +674,7 @@ class PaperTradeEngine:
                 self.state["cash"] = keep_cap
             cfg = self.state["config"]
             cfg["gamma_budget_inr"] = max(2000.0, min(15000.0, round(float(budget_inr), 2)))
-            cfg["gamma_sl_pct"] = 25.0
+            cfg["gamma_sl_pct"] = 18.0
             duo = (self.state.get("strategy_mode") == "AGY_QUANT") if keep_quant is None else bool(keep_quant)
             if duo:
                 self.state["strategy_mode"] = "AGY_QUANT"
@@ -1245,18 +1245,25 @@ class PaperTradeEngine:
             or "GAMMA" in str(t.get("reason", "")).upper()
             or "GAMMA" in str(t.get("exit_reason", "")).upper()
         ]
+        gamma_shots_today = {
+            str(t.get("id", "")).split("-T1")[0]
+            for t in gamma_trades_today
+            if str(t.get("id", ""))
+        }
+        gamma_shot_count = len(gamma_shots_today) or len(gamma_trades_today)
         gamma_pnl_today = sum(float(t.get("pnl", 0.0)) for t in gamma_trades_today)
         loss_cap = float(cfg.get("max_daily_loss", 12500.0)) if standalone else gamma_pool
-        if len(gamma_trades_today) >= gamma_max_shots or (loss_cap > 0 and gamma_pnl_today <= -loss_cap):
+        if gamma_shot_count >= gamma_max_shots or (loss_cap > 0 and gamma_pnl_today <= -loss_cap):
             if standalone:
                 self._record_skip_locked(
-                    f"GAMMA CAP COMPLETE: {len(gamma_trades_today)}/{gamma_max_shots} Shots | Net Rs.{gamma_pnl_today:+,.0f}"
+                    f"GAMMA CAP COMPLETE: {gamma_shot_count}/{gamma_max_shots} Shots | Net Rs.{gamma_pnl_today:+,.0f}"
                 )
             return False
 
-        # Cooldown guard: prevent every-second spam (60s normal, 150s after 2 consecutive losses)
+        # Cooldown guard: prevent every-second spam (60s normal, 150s after 2 consecutive full losses)
         base_gamma_cd = 10.0 if demo else float(cfg.get("gamma_cooldown_sec", 60.0))
-        consec_losses = len(gamma_trades_today) >= 2 and all(float(t.get("pnl", 0.0)) < 0.0 for t in gamma_trades_today[:2])
+        final_gamma_exits = [t for t in gamma_trades_today if str(t.get("exit_reason", "")) != "GAMMA_T1_PARTIAL"]
+        consec_losses = len(final_gamma_exits) >= 2 and all(float(t.get("pnl", 0.0)) < 0.0 for t in final_gamma_exits[:2])
         eff_gamma_cd = max(base_gamma_cd, 150.0) if (not demo and consec_losses) else base_gamma_cd
         last_g_ts = float(getattr(self, "last_gamma_exit_ts", 0.0) or 0.0)
         if last_g_ts > 0.0 and (now_epoch - last_g_ts) < eff_gamma_cd:
@@ -1539,7 +1546,7 @@ class PaperTradeEngine:
         if cost > cash:
             return False, f"Insufficient virtual cash (need Rs.{cost:,.2f}, have Rs.{cash:,.2f})"
 
-        sl_pct = float(self.state["config"].get("gamma_sl_pct", 25.0))
+        sl_pct = float(self.state["config"].get("gamma_sl_pct", 18.0))
         sl_ltp = round(max(1.0, ltp * (1.0 - sl_pct / 100.0)), 2)
         t1_ltp = round(ltp * 1.30, 2)   # T1 (+30% -> locks T1 profit floor if reverses!)
         t2_ltp = round(ltp * 2.00, 2)   # T2 (2x Milestone, rides unlimited beyond T2)
@@ -1555,7 +1562,7 @@ class PaperTradeEngine:
         if slot_key == "open_position":
             self.agent_phase = f"⚡ Riding {contract} ({lots}L @ ₹{ltp:.1f} | Cost ₹{cost:,.0f} -> Chasing 2x-5x)"
         self.state[slot_key] = {
-            "id": f"GB-{int(time.time())}{'-B2' if slot_key == 'open_position_2' else ''}",
+            "id": f"GB-{int(time.time())}-{m['entries_executed']}{'-B2' if slot_key == 'open_position_2' else ''}",
             "kind": "GAMMA_BLAST",
             "driver": drv,
             "gamma_mode": True,
@@ -2226,6 +2233,78 @@ class PaperTradeEngine:
             pos["peak_ltp"] = peak_ltp
             peak_mult = (peak_ltp / entry_ltp) if entry_ltp > 0 else 1.0
 
+            # T1 (+30%) Partial Profit Booking: bank 1/3 lots at +30%+ and free-ride remaining 2/3 lots!
+            if peak_mult >= 1.30 and not pos.get("t1_hit"):
+                pos["t1_hit"] = True
+                m = self.state.setdefault("metrics", {})
+                m["t1_hits"] = int(m.get("t1_hits", 0)) + 1
+                lot_sz = max(1, int(pos.get("lot_size") or self.lot_sizes.get(symbol, 65)))
+                cur_lots = int(pos.get("lots", 1))
+                book_lots = max(1, cur_lots // 3) if cur_lots >= 2 else 0
+                book_qty = min(qty - lot_sz, book_lots * lot_sz) if (cur_lots >= 2 and qty >= lot_sz * 2) else 0
+                if book_qty > 0 and qty > book_qty:
+                    part_proceeds = round(live_ltp * book_qty, 2)
+                    part_cost = round(entry_ltp * book_qty, 2)
+                    part_gross = round(part_proceeds - part_cost, 2)
+                    part_charges = self.calc_kotak_charges(part_proceeds, part_cost, n_orders=2)
+                    part_slip = self._calc_execution_slippage_locked(pos, live_ltp, book_qty)
+                    deducted = bool(
+                        self.state.get("config", {}).get("realistic_execution_match", True)
+                        or pos.get("deduct_charges")
+                        or self.state.get("strategy_mode") in ("SAFE_75K", "AGY_QUANT", "GAMMA_BLAST")
+                    )
+                    part_pnl = round(part_gross - part_charges - part_slip, 2) if deducted else part_gross
+                    qty = qty - book_qty
+                    pos["qty"] = qty
+                    pos["lots"] = max(1, cur_lots - (book_qty // lot_sz))
+                    pos["cost"] = round(float(pos["cost"]) - part_cost, 2)
+                    pnl = round((live_ltp - entry_ltp) * qty, 2)
+                    pos["unrealized_pnl"] = pnl
+                    self.state["cash"] = round(float(self.state["cash"]) + part_proceeds - ((part_charges + part_slip) if deducted else 0.0), 2)
+                    self.state["realized_pnl"] = round(float(self.state["realized_pnl"]) + part_pnl, 2)
+                    part_trade = {
+                        "id": f"{pos['id']}-T1",
+                        "kind": "GAMMA_BLAST",
+                        "date": pos["date"],
+                        "symbol": pos["symbol"],
+                        "contract": pos.get("contract", f"{pos['symbol']} {pos['strike']} {pos['opt_type']}"),
+                        "strike": pos["strike"],
+                        "opt_type": pos["opt_type"],
+                        "qty": book_qty,
+                        "entry_time": pos["entry_time"],
+                        "entry_ltp": entry_ltp,
+                        "exit_time": datetime.now().strftime("%H:%M:%S"),
+                        "exit_ltp": live_ltp,
+                        "cost": part_cost,
+                        "gross_pnl": part_gross,
+                        "charges": part_charges,
+                        "slippage_inr": part_slip,
+                        "pnl": part_pnl,
+                        "exit_reason": "GAMMA_T1_PARTIAL",
+                        "reason": pos.get("reason", ""),
+                        "mode": pos["mode"],
+                        "driver": pos.get("driver", "PRIMARY"),
+                    }
+                    self.state.setdefault("closed_trades", []).insert(0, part_trade)
+                    del self.state["closed_trades"][100:]
+                    self.state.setdefault("audit_trades", []).insert(0, dict(part_trade))
+                    del self.state["audit_trades"][300:]
+                    self._append_trade_csv(part_trade)
+                    self._log_signal_locked(
+                        f"🎯 GAMMA T1 PARTIAL BOOKED: {pos['contract']} {book_qty} qty ({book_qty // lot_sz}L) @ Rs.{live_ltp:.2f} "
+                        f"(+Rs.{part_pnl:,.2f}) | Riding {pos['lots']}L -> Chasing T2!"
+                    )
+                    self._notify(
+                        f"🎯 GAMMA T1 PARTIAL BOOKED! {pos['contract']}\n"
+                        f"Banked {book_lots}L ({book_qty} qty) @ Rs.{live_ltp:.2f} (+Rs.{part_pnl:,.0f})\n"
+                        f"Riding {pos['lots']}L w/ +25% Profit Lock -> Chasing T2!"
+                    )
+                else:
+                    self._notify(
+                        f"🎯 GAMMA T1 HIT! {pos['contract']} @ Rs.{live_ltp:.2f} (+Rs.{pnl:,.0f}) | "
+                        f"T1 Profit Locked @ Rs.{round(entry_ltp * 1.25, 2):.2f} -> Chasing T2!"
+                    )
+
             # Profit Run & T1/T2 Ladder: T1 (+30%) locks T1 Profit Floor (+25%), rides T1->T2 & Unlimited past T2!
             cur_sl = float(pos["sl_ltp"])
             if peak_mult >= 4.0:
@@ -2242,10 +2321,6 @@ class PaperTradeEngine:
                 new_sl = max(round(entry_ltp * 1.38, 2), round(peak_ltp * 0.78, 2))
             elif peak_mult >= 1.30:
                 new_sl = round(entry_ltp * 1.25, 2)
-                if not pos.get("t1_hit"):
-                    pos["t1_hit"] = True
-                    self.state["metrics"]["t1_hits"] = int(self.state["metrics"].get("t1_hits", 0)) + 1
-                    self._notify(f"🎯 GAMMA T1 HIT! {pos['contract']} @ Rs.{live_ltp:.2f} (+Rs.{pnl:,.0f}) | T1 Profit Locked @ Rs.{new_sl:.2f} -> Chasing T2!")
             else:
                 new_sl = cur_sl
             if new_sl > cur_sl:
@@ -3962,7 +4037,7 @@ class PaperTradeEngine:
                 self.state["cash"] = keep_cap
             cfg = self.state["config"]
             cfg["gamma_budget_inr"] = max(2000.0, min(25000.0, round(float(budget_inr), 2)))
-            cfg["gamma_sl_pct"] = 25.0
+            cfg["gamma_sl_pct"] = 18.0
             duo = (self.state.get("strategy_mode") == "AGY_QUANT" or keep_f1) if keep_quant is None else bool(keep_quant)
             if duo:
                 self.state["strategy_mode"] = "AGY_QUANT"
@@ -4018,7 +4093,7 @@ class PaperTradeEngine:
             cfg["f1_team_enabled"] = False
             cfg["gamma_pool_inr"] = cap
             cfg["gamma_budget_inr"] = bgt
-            cfg["gamma_sl_pct"] = 25.0
+            cfg["gamma_sl_pct"] = 18.0
             cfg["gamma_max_shots_day"] = max_e
             cfg["max_auto_trades_per_day"] = max_e
             cfg["gamma_cooldown_sec"] = 60.0
@@ -4071,7 +4146,7 @@ class PaperTradeEngine:
             cfg["selling_pool_inr"] = s_pool
             cfg["gamma_pool_inr"] = g_pool
             cfg["gamma_budget_inr"] = g_shot
-            cfg["gamma_sl_pct"] = 25.0
+            cfg["gamma_sl_pct"] = 18.0
             cfg["gamma_blast_enabled"] = True
             cfg["gamma_nifty_only"] = bool(gamma_nifty_only)
             cfg["gamma_max_shots_day"] = int(gamma_max_shots_day or entries)
