@@ -1761,6 +1761,29 @@ def test_f1_racecraft_driver_iq_and_25k_milestones() -> None:
                 try:
                     eng._evaluate_f1_team_locked("NIFTY")
                     assert eng.f1_telemetry["pace_mode"] == "PIT_STOP_RESET"
+                    # 7. Pure Gamma Priority on Car #2 (gamma_nifty_only=True blocks Pass 2 F1 BUY scalp from choking Gamma slot!)
+                    eng.state["closed_trades"] = []
+                    eng.state["auto_trade_enabled"] = True
+                    eng.last_exit_ts = 0.0
+                    eng.last_exit_ts_2 = 0.0
+                    eng.last_gamma_exit_ts = 0.0
+                    eng.mtf_trends["NIFTY"] = {"alignment": "STRONG_BULL"}
+                    eng.vwap_acc["NIFTY"] = {"num": 25550.0, "den": 1.0, "last_spot": 25590.0, "val": 25550.0}
+                    eng.spot_histories["NIFTY"].clear()
+                    # Wide range (no squeeze) -> Gamma shouldn't fire, AND Pass 2 F1 BUY must NOT steal Car #2 slot!
+                    for k, spv in enumerate((25500.0, 25570.0, 25520.0, 25590.0, 25592.0)):
+                        eng.spot_histories["NIFTY"].append({"ts": int(_t.time()) - (20 - k) * 30, "time": "10:35", "spot": spv, "vwap": 25550.0, "pcr": 1.25})
+                    eng.latest_chains["NIFTY"] = {
+                        "spotLtp": 25592.0, "pcr": 1.25, "maxPutOiStrike": 25400, "maxCallOiStrike": 25900,
+                        "strikes": [
+                            {"strike": 25500, "callLtp": 130.0, "putLtp": 30.0, "callOiChg": -50000, "putOiChg": 120000},
+                            {"strike": 25550, "callLtp": 95.0, "putLtp": 45.0, "callOiChg": -80000, "putOiChg": 150000},
+                            {"strike": 25600, "callLtp": 60.0, "putLtp": 70.0, "callOiChg": -90000, "putOiChg": 130000},
+                        ],
+                    }
+                    eng._evaluate_f1_team_locked("NIFTY")
+                    assert eng.state["open_position_2"] is None, f"Car #2 must stay reserved for Pure Gamma, got {eng.state['open_position_2']}"
+                    assert "PURE GAMMA" in eng.f1_telemetry["car2_status"]
                 finally:
                     eng.is_live_market_open = orig_open
     finally:

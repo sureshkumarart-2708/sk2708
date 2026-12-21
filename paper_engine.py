@@ -3723,7 +3723,7 @@ class PaperTradeEngine:
                         self.state["open_position"]["driver"] = "SELL_DRIVER"
                         avail_cash = float(self.state["cash"])
                         break
-                elif abs(z) < 0.55 and len([t for t in trades_today if "FLY" in str(t.get("contract", ""))]) < 4:
+                elif (self.state.get("demo_mode") or datetime.now().strftime("%H:%M") >= "09:45") and abs(z) < 0.55 and len([t for t in trades_today if "FLY" in str(t.get("contract", ""))]) < 4:
                     fly = self._pick_iron_fly(s, ch_s, sell_avail)
                     if fly:
                         m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
@@ -3750,8 +3750,9 @@ class PaperTradeEngine:
                     ):
                         entered_car2 = True
                         break
-            # Pass 2: Conviction >= buy_conv_req (Call/Put Buy or Debit Spread) with Wall/Climax/CVD Brakes!
-            if not entered_car2 and buy_avail >= 1200.0:
+            # Pass 2: Conviction >= buy_conv_req (Call/Put Buy or Debit Spread) — SKIP in Pure NIFTY Gamma mode so Car #2 never blocks Gamma!
+            pure_gamma_car2 = bool(cfg.get("gamma_blast_enabled", True) and cfg.get("gamma_nifty_only", False))
+            if (not entered_car2) and (not pure_gamma_car2) and buy_avail >= 1200.0:
                 for conv_sc, s, ch_s, sp, vw, zp, inst, conv, iq in cand_list:
                     if conv_sc < buy_conv_req:
                         continue
@@ -3784,8 +3785,9 @@ class PaperTradeEngine:
         p2 = self.state.get("open_position_2")
         u1 = float(p1.get("unrealized_pnl", 0.0)) if p1 else 0.0
         u2 = float(p2.get("unrealized_pnl", 0.0)) if p2 else 0.0
+        pure_gamma_car2_lbl = bool(cfg.get("gamma_blast_enabled", True) and cfg.get("gamma_nifty_only", False))
         c1_st = f"{p1['contract']} ({u1:+.0f})" if p1 else f"SCAN SELL (Conv>={sell_conv_req})"
-        c2_st = f"{p2['contract']} ({u2:+.0f})" if p2 else f"SCAN BUY/GAMMA (Conv>={buy_conv_req})"
+        c2_st = f"{p2['contract']} ({u2:+.0f})" if p2 else ("SCAN PURE GAMMA (25k)" if pure_gamma_car2_lbl else f"SCAN BUY/GAMMA (Conv>={buy_conv_req})")
         top_conv = cand_list[0][0] if cand_list else 0
         top_sym = cand_list[0][1] if cand_list else primary_sym
         radio = f"🎧 {pace_mode} [{top_traffic}] | Left Rs.{remaining:,.0f} (Floor +Rs.{day_floor:,.0f} | LossStrk {loss_streak}) | Top {top_sym} {top_conv}/100"
