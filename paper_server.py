@@ -464,12 +464,15 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                     reset_trades=bool(data.get("reset_trades", True)),
                     capital=float(data.get("capital", 100000.0) or 100000.0),
                     gamma_pool=float(data.get("gamma_pool", 25000.0) or 25000.0),
-                    gamma_shot_budget=float(data.get("gamma_shot_budget", 6500.0) or 6500.0),
+                    gamma_shot_budget=float(data.get("gamma_shot_budget", 20000.0) or 20000.0),
                     daily_goal=float(data.get("daily_goal", 7500.0) or 7500.0),
                     max_daily_loss=float(data.get("max_daily_loss", 15000.0) or 15000.0),
-                    max_entries=int(data.get("max_entries", 25) or 25),
+                    max_entries=int(data.get("max_entries", 50) or 50),
                     auto_index_switch=bool(data.get("auto_index_switch", True)),
                     f1_team_enabled=bool(data.get("f1_team_enabled", True)),
+                    gamma_nifty_only=bool(data.get("gamma_nifty_only", True)),
+                    square_off_hhmm=str(data.get("square_off_hhmm", "15:25") or "15:25"),
+                    gamma_max_shots_day=int(data.get("max_entries", 50) or 50),
                 )
                 self._send_json(200, snap)
                 return

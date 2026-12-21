@@ -368,8 +368,31 @@ class PaperTradeEngine:
 
     def _load_or_init_state(self, demo_mode: bool) -> Dict[str, Any]:
         def_prof = os.getenv("DEFAULT_PROFILE", "").strip().upper()
-        env_1l = def_prof == "1L_PRO" and not demo_mode
+        env_1l = def_prof in ("1L_PRO", "1L_GAMMA_EXPIRY") and not demo_mode
         env_g25 = def_prof in ("GAMMA_25K", "GAMMA_BLAST") and not demo_mode
+
+        def _apply_boot_profile() -> Dict[str, Any]:
+            if env_g25:
+                self.configure_gamma_25k_expiry(reset_trades=True)
+            else:
+                g_shot_env = float(os.getenv("GAMMA_SHOT_BUDGET", "6500") or 6500.0)
+                max_e_env = int(os.getenv("MAX_ENTRIES", "25") or 25)
+                g_nifty_env = os.getenv("GAMMA_NIFTY_ONLY", "0").strip() in ("1", "true", "True")
+                sq_env = os.getenv("SQUARE_OFF_HHMM", "15:24").strip() or "15:24"
+                self.configure_one_lakh_pro(
+                    reset_trades=True,
+                    gamma_shot_budget=g_shot_env,
+                    max_entries=max_e_env,
+                    auto_index_switch=(os.getenv("AUTO_INDEX_SWITCH", "1").strip() in ("1", "true", "True")),
+                    gamma_nifty_only=g_nifty_env,
+                    square_off_hhmm=sq_env,
+                    gamma_max_shots_day=max_e_env,
+                )
+            if os.getenv("AUTO_TRADE_ON_BOOT", "1").strip() in ("1", "true", "True"):
+                self.state["auto_trade_enabled"] = True
+                self._save_state_locked()
+            return self.state
+
         if STATE_FILE.exists():
             try:
                 data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
@@ -384,17 +407,7 @@ class PaperTradeEngine:
                     )
                     if (env_1l or env_g25) and is_blank_default:
                         self.state = norm
-                        if env_g25:
-                            self.configure_gamma_25k_expiry(reset_trades=True)
-                        else:
-                            self.configure_one_lakh_pro(
-                                reset_trades=True,
-                                auto_index_switch=(os.getenv("AUTO_INDEX_SWITCH", "1").strip() in ("1", "true", "True")),
-                            )
-                        if os.getenv("AUTO_TRADE_ON_BOOT", "1").strip() in ("1", "true", "True"):
-                            self.state["auto_trade_enabled"] = True
-                            self._save_state_locked()
-                        return self.state
+                        return _apply_boot_profile()
                     STATE_FILE.write_text(json.dumps(norm, indent=2), encoding="utf-8")
                     return norm
             except Exception:
@@ -403,17 +416,7 @@ class PaperTradeEngine:
         STATE_FILE.write_text(json.dumps(fresh, indent=2), encoding="utf-8")
         if env_1l or env_g25:
             self.state = fresh
-            if env_g25:
-                self.configure_gamma_25k_expiry(reset_trades=True)
-            else:
-                self.configure_one_lakh_pro(
-                    reset_trades=True,
-                    auto_index_switch=(os.getenv("AUTO_INDEX_SWITCH", "1").strip() in ("1", "true", "True")),
-                )
-            if os.getenv("AUTO_TRADE_ON_BOOT", "1").strip() in ("1", "true", "True"):
-                self.state["auto_trade_enabled"] = True
-                self._save_state_locked()
-            return self.state
+            return _apply_boot_profile()
         return fresh
 
     def _save_state_locked(self) -> None:
@@ -3384,7 +3387,8 @@ class PaperTradeEngine:
             self.f1_telemetry.update({"enabled": True, "pace_mode": "PIT_PAUSED", "radio_call": "Pit-Wall Paused (Agent OFF)", "combined_unrel": comb_unrel, "car1_unrel": u1, "car2_unrel": u2})
             self.agent_phase = "Paused (Auto Engine OFF - Monitoring Feed Only)"
             return
-        if not self.state.get("demo_mode") and not self.is_live_market_open():
+        end_win = "15:23" if str(cfg.get("square_off_hhmm", "15:24")) >= "15:25" else "15:10"
+        if not self.state.get("demo_mode") and not self.is_live_market_open(end_hhmm=end_win):
             self.f1_telemetry.update({"enabled": True, "pace_mode": "GRID_WAIT", "radio_call": "Pre-Market Grid (Entries start 09:16 IST)", "combined_unrel": comb_unrel, "car1_unrel": u1, "car2_unrel": u2})
             self.agent_phase = "Market Closed / Pre-Market Wait (Auto-entries start 09:16 IST)"
             return
@@ -4038,13 +4042,16 @@ class PaperTradeEngine:
         max_entries: int = 25,
         auto_index_switch: bool = True,
         f1_team_enabled: bool = True,
+        gamma_nifty_only: bool = False,
+        square_off_hhmm: str = "15:24",
+        gamma_max_shots_day: Optional[int] = None,
     ) -> dict:
         """Weekly Rs.1,00,000 F1 Multi-Agent Team: Car #1 Sell (75k) + Car #2 Buy/Gamma (25k) + Agent #3 Race Engineer."""
         cap = max(75000.0, round(float(capital), 2))
         g_pool = max(5000.0, min(cap * 0.5, round(float(gamma_pool), 2)))
         s_pool = round(cap - g_pool, 2)
         g_shot = max(2000.0, min(g_pool, round(float(gamma_shot_budget), 2)))
-        entries = max(6, min(30, int(max_entries)))
+        entries = max(6, min(100, int(max_entries)))
         with self.lock:
             if reset_trades:
                 keep_sym = self.state.get("active_symbol", "NIFTY")
@@ -4063,6 +4070,10 @@ class PaperTradeEngine:
             cfg["gamma_budget_inr"] = g_shot
             cfg["gamma_sl_pct"] = 25.0
             cfg["gamma_blast_enabled"] = True
+            cfg["gamma_nifty_only"] = bool(gamma_nifty_only)
+            cfg["gamma_max_shots_day"] = int(gamma_max_shots_day or entries)
+            cfg["gamma_cooldown_sec"] = 60.0
+            cfg["square_off_hhmm"] = str(square_off_hhmm)
             cfg["auto_compounding"] = True
             cfg["goal_rotation_enabled"] = True
             cfg["day_ratchet_enabled"] = True

@@ -1582,7 +1582,27 @@ def test_anti_machine_gun_quote_glitch_and_audit_ledger() -> None:
                 assert "ROCKET_TRAIL" in eng_rl.state["closed_trades"][0]["exit_reason"]
                 assert eng_rl.state["closed_trades"][0]["pnl"] > 2000.0
 
-            # 6) NIFTY Expiry GAMMA 25K Profile: Rs.25k Cap, Rs.20k Max Lots (ITM/ATM/OTM), 50 Entries, NIFTY Only, Till 15:25
+            # 6) 1L Total Capital (Rs.75k Selling + Rs.25k Gamma Blast Pool with Rs.20k Max Lots, 50 Entries, NIFTY Only, Till 15:25)
+            eng_1l_exp = paper_engine.PaperTradeEngine(demo_mode=False)
+            s_1l_exp = eng_1l_exp.configure_one_lakh_pro(
+                reset_trades=True,
+                capital=100000.0,
+                gamma_pool=25000.0,
+                gamma_shot_budget=20000.0,
+                max_entries=50,
+                gamma_nifty_only=True,
+                square_off_hhmm="15:25",
+                gamma_max_shots_day=50,
+            )
+            assert s_1l_exp["wallet"]["starting_capital"] == 100000.0
+            assert s_1l_exp["config"]["selling_pool_inr"] == 75000.0
+            assert s_1l_exp["config"]["gamma_pool_inr"] == 25000.0
+            assert s_1l_exp["config"]["gamma_budget_inr"] == 20000.0
+            assert s_1l_exp["config"]["gamma_nifty_only"] is True
+            assert s_1l_exp["config"]["max_auto_trades_per_day"] == 50
+            assert s_1l_exp["config"]["square_off_hhmm"] == "15:25"
+
+            # Standalone GAMMA 25K Profile check + Max-Lot ITM/ATM/OTM + T1->T2 Lock
             eng_exp = paper_engine.PaperTradeEngine(demo_mode=False)
             g25 = eng_exp.configure_gamma_25k_expiry(reset_trades=True)
             assert g25["wallet"]["starting_capital"] == 25000.0
