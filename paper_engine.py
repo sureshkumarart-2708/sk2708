@@ -1228,9 +1228,10 @@ class PaperTradeEngine:
         inst = self._evaluate_institutional_secrets_locked(symbol, chain)
         mtf = self.mtf_trends.get(symbol)
         al = mtf.get("alignment", "MIXED_SIDEWAYS") if mtf else "MIXED_SIDEWAYS"
-        brk_edge = (6.0 if symbol == "NIFTY" else 22.0)
-        z_req = 0.70 if vix_val >= 17.5 else 0.50
-        ref_win = mini_win if (mini_sq and not macro_sq) else (spots_win or [spot_prev])
+        in_midday = (not demo) and ("12:00" <= now_hhmm <= "14:00") and vix_val < 16.0
+        brk_edge = (10.0 if symbol == "NIFTY" else 28.0) if in_midday else (6.0 if symbol == "NIFTY" else 22.0)
+        z_req = 0.85 if in_midday else (0.70 if vix_val >= 17.5 else 0.50)
+        ref_win = (spots_win or [spot_prev]) if in_midday else (mini_win if (mini_sq and not macro_sq) else (spots_win or [spot_prev]))
         hi_win = max(ref_win)
         lo_win = min(ref_win)
         bull_brk = spot_now > (hi_win + brk_edge) and above_vwap and z_sc >= z_req
@@ -2260,6 +2261,8 @@ class PaperTradeEngine:
                 exit_reason = f"ROCKET_TRAIL_{peak_mult:.1f}x" if pos.get("trail_active") else "GAMMA_MICRO_SL"
             elif held_sec >= 900.0 and live_ltp < (entry_ltp * 0.90) and peak_mult < 1.20:
                 exit_reason = "THETA_TIME_STOP_15M"
+            elif held_sec >= 1200.0 and live_ltp <= entry_ltp and peak_mult < 1.15:
+                exit_reason = "GAMMA_STALL_20M"
             elif not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") >= sq_hhmm:
                 exit_reason = f"GAMMA_EOD_{sq_hhmm}"
 

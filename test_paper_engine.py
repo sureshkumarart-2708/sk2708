@@ -1638,6 +1638,13 @@ def test_anti_machine_gun_quote_glitch_and_audit_ledger() -> None:
                 eng_exp._update_open_position_locked({"spotLtp": 25615.0, "strikes": [{"strike": 25600, "callLtp": 62.0}]}, "NIFTY")
                 assert eng_exp.state["open_position"] is None
                 assert eng_exp.state["closed_trades"][0]["pnl"] > 4000.0
+                # 20-min flat Gamma Stall Release (peak < 1.15x and live <= entry after 1200s -> frees slot!)
+                ok_g2, _ = eng_exp._open_gamma_blast_position_locked("NIFTY", 25600, "CE", 50.0, 390, 6, "Test Stall 20M", "AUTO")
+                assert ok_g2
+                eng_exp.state["open_position"]["entry_ts"] = _t.time() - 1250.0
+                eng_exp._update_open_position_locked({"spotLtp": 25595.0, "strikes": [{"strike": 25600, "callLtp": 49.0}]}, "NIFTY")
+                assert eng_exp.state["open_position"] is None
+                assert eng_exp.state["closed_trades"][0]["exit_reason"] == "GAMMA_STALL_20M"
     finally:
         paper_engine.STATE_FILE = orig_state
         paper_engine.TRADES_CSV = orig_csv
