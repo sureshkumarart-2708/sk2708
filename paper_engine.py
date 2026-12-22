@@ -379,9 +379,11 @@ class PaperTradeEngine:
             if env_g50:
                 g_cap_env = float(os.getenv("GAMMA_CAPITAL", "50000") or 50000.0)
                 g_shot_env = float(os.getenv("GAMMA_SHOT_BUDGET", str(g_cap_env)) or g_cap_env)
-                goal_env = float(os.getenv("DAILY_GOAL", "25000") or 25000.0)
-                loss_env = float(os.getenv("MAX_DAILY_LOSS", "15000") or 15000.0)
-                max_e_env = int(os.getenv("MAX_ENTRIES", "50") or 50)
+                _goal_raw = os.getenv("DAILY_GOAL")
+                goal_env = float(_goal_raw) if (_goal_raw is not None and _goal_raw.strip() != "") else 0.0
+                _loss_raw = os.getenv("MAX_DAILY_LOSS")
+                loss_env = float(_loss_raw) if (_loss_raw is not None and _loss_raw.strip() != "") else 50000.0
+                max_e_env = int(os.getenv("MAX_ENTRIES", "25") or 25)
                 g_nifty_env = os.getenv("GAMMA_NIFTY_ONLY", "1").strip() in ("1", "true", "True")
                 c1_env = os.getenv("CAR1_SELL_ENABLED", "0").strip() in ("1", "true", "True")
                 sq_env = os.getenv("SQUARE_OFF_HHMM", "15:25").strip() or "15:25"
@@ -657,7 +659,7 @@ class PaperTradeEngine:
         p1 = self.state.get("open_position")
         p2 = self.state.get("open_position_2")
         unrel = (float(p1.get("unrealized_pnl", 0.0)) if p1 else 0.0) + (float(p2.get("unrealized_pnl", 0.0)) if p2 else 0.0)
-        remaining_goal = round(max(0.0, daily_goal - daily_pnl), 2)
+        remaining_goal = 0.0 if daily_goal <= 0.0 else round(max(0.0, daily_goal - daily_pnl), 2)
         return {
             "enabled": bool(cfg.get("auto_compounding", True)),
             "equity": eq,
@@ -668,6 +670,7 @@ class PaperTradeEngine:
             "to_next_lot_inr": round(max(0.0, next_ms - eq), 2),
             "milestone_progress_pct": prog,
             "daily_goal": daily_goal,
+            "goal_unlimited": daily_goal <= 0.0,
             "daily_risk_lock": float(cfg.get("max_daily_loss", 2250.0)),
             "remaining_goal_inr": remaining_goal,
             "projected_day_pnl": round(daily_pnl + unrel, 2),
@@ -792,8 +795,9 @@ class PaperTradeEngine:
         pos["peak_pnl"] = round(max(old_peak, float(unrealized_pnl)), 2)
 
         daily_goal = float(cfg.get("daily_profit_goal", 5000.0))
+        goal_unlim = daily_goal <= 0.0
         daily_realized, day_floor = self._update_day_ratchet_locked()
-        remaining = max(0.0, daily_goal - daily_realized)
+        remaining = 0.0 if goal_unlim else max(0.0, daily_goal - daily_realized)
 
         # 0. Day Ratchet Shield: never let an open loss drag a locked green day below its profit floor
         if day_floor > 0.0 and daily_realized > day_floor and (daily_realized + float(unrealized_pnl)) <= (day_floor - 100.0):
@@ -801,7 +805,7 @@ class PaperTradeEngine:
 
         # 1. Goal Sniper Exit: bank immediately when open trade + realized crosses daily target (+charge buffer)
         charge_buf = 90.0 if pos.get("kind") != "GAMMA_BLAST" else 120.0
-        if remaining > 0.0 and float(unrealized_pnl) >= (remaining + charge_buf):
+        if (not goal_unlim) and remaining > 0.0 and float(unrealized_pnl) >= (remaining + charge_buf):
             return "GOAL_SNIPER_EXIT"
 
         # Let GAMMA_BLAST breathe for 2x-5x rocket runs (handled by its own 15m time stop & rocket trail)
@@ -1649,6 +1653,8 @@ class PaperTradeEngine:
     def _check_daily_goal_locked(self) -> None:
         today = datetime.now().strftime("%Y-%m-%d")
         goal = float(self.state["config"].get("daily_profit_goal", 6000.0))
+        if goal <= 0.0:
+            return
         daily_pnl = self._daily_realized_pnl_locked()
         if daily_pnl >= goal and self.state.get("daily_goal_notified_date") != today:
             self.state["daily_goal_notified_date"] = today
@@ -3153,7 +3159,7 @@ class PaperTradeEngine:
         m = self.state.setdefault("metrics", {})
         daily_pnl, day_floor = self._update_day_ratchet_locked()
         goal = float(cfg.get("daily_profit_goal", 6000.0))
-        if daily_pnl >= goal:
+        if goal > 0.0 and daily_pnl >= goal:
             self._record_skip_locked(f"GOAL COMPLETE: Today's profit Rs.{daily_pnl:+,.2f} >= Rs.{goal:,.0f}")
             return
         if day_floor > 0.0 and daily_pnl <= day_floor:
@@ -3622,6 +3628,7 @@ class PaperTradeEngine:
         m = self.state.setdefault("metrics", {})
         daily_pnl, day_floor = self._update_day_ratchet_locked()
         goal = float(cfg.get("daily_profit_goal", 7500.0))
+        goal_unlim = goal <= 0.0
         max_loss = float(cfg.get("max_daily_loss", 15000.0))
         p1 = self.state.get("open_position")
         p2 = self.state.get("open_position_2")
@@ -3629,7 +3636,7 @@ class PaperTradeEngine:
         u2 = float(p2.get("unrealized_pnl", 0.0)) if p2 else 0.0
         comb_unrel = round(u1 + u2, 2)
         comb_day = round(daily_pnl + comb_unrel, 2)
-        remaining = round(max(0.0, goal - daily_pnl), 2)
+        remaining = 0.0 if goal_unlim else round(max(0.0, goal - daily_pnl), 2)
 
         def _box_both(reason: str) -> None:
             for sk in ("open_position", "open_position_2"):
@@ -3637,8 +3644,8 @@ class PaperTradeEngine:
                 if op:
                     self._close_position_locked(exit_ltp=float(op.get("current_ltp") or op["entry_ltp"]), reason=reason, slot_key=sk)
 
-        # Agent #3 (F1 Race Engineer): Combined Goal, Master SL, and Day Ratchet Enforcement
-        if daily_pnl >= goal or (remaining > 0.0 and comb_unrel >= remaining + (120.0 if (p1 and p2) else 90.0)):
+        # Agent #3 (F1 Race Engineer): Combined Goal (skipped when goal <= 0 = UNLIMITED), Master SL, and Day Ratchet Enforcement
+        if (not goal_unlim) and (daily_pnl >= goal or (remaining > 0.0 and comb_unrel >= remaining + (120.0 if (p1 and p2) else 90.0))):
             _box_both("GOAL_SNIPER_EXIT")
             self.f1_telemetry = {
                 "enabled": True,
@@ -3764,10 +3771,10 @@ class PaperTradeEngine:
         elif cand_list and top_traffic in ("TRAFFIC_WALL", "CLIMAX_OVEREXTENDED"):
             pace_mode = "TRAFFIC_STALK"
             buy_conv_req, sell_conv_req, allow_mini_flag = 80, 60, False
-        elif remaining <= goal * 0.20:
+        elif (not goal_unlim) and remaining <= goal * 0.20:
             pace_mode = "FINISH_SNIPER"
             buy_conv_req, sell_conv_req = 80, 58
-        elif remaining <= goal * 0.60:
+        elif (not goal_unlim) and remaining <= goal * 0.60:
             pace_mode = "PRECISION_CRUISE"
             buy_conv_req, sell_conv_req = 74, 52
         else:
@@ -3881,7 +3888,8 @@ class PaperTradeEngine:
         c2_st = f"{p2['contract']} ({u2:+.0f})" if p2 else (f"PURE GAMMA: {g_stat}" if pure_gamma_car2_lbl else f"SCAN BUY/GAMMA (Conv>={buy_conv_req})")
         top_conv = cand_list[0][0] if cand_list else 0
         top_sym = cand_list[0][1] if cand_list else primary_sym
-        radio = f"🎧 {pace_mode} [{top_traffic}] | Car1={'ON' if car1_on else 'OFF'} | Left Rs.{remaining:,.0f} (Floor +Rs.{day_floor:,.0f} | LossStrk {loss_streak}) | Top {top_sym} {top_conv}/100"
+        goal_lbl = "Goal UNLIMITED" if goal_unlim else f"Left Rs.{remaining:,.0f}"
+        radio = f"🎧 {pace_mode} [{top_traffic}] | Car1={'ON' if car1_on else 'OFF'} | {goal_lbl} (Floor +Rs.{day_floor:,.0f} | LossStrk {loss_streak}) | Top {top_sym} {top_conv}/100"
         self.f1_telemetry = {
             "enabled": True,
             "car1_sell_enabled": car1_on,
@@ -4433,9 +4441,9 @@ class PaperTradeEngine:
         reset_trades: bool = True,
         capital: float = 50000.0,
         budget_inr: float = 50000.0,
-        daily_goal: float = 25000.0,
-        max_daily_loss: float = 15000.0,
-        max_entries: int = 50,
+        daily_goal: float = 0.0,
+        max_daily_loss: float = 50000.0,
+        max_entries: int = 25,
         car1_sell_enabled: bool = False,
         gamma_nifty_only: bool = True,
         square_off_hhmm: str = "15:25",
@@ -4470,7 +4478,7 @@ class PaperTradeEngine:
             cfg["gamma_cooldown_sec"] = 60.0
             cfg["live_cooldown_sec"] = 45
             cfg["square_off_hhmm"] = str(square_off_hhmm)
-            cfg["daily_profit_goal"] = round(float(daily_goal), 2)
+            cfg["daily_profit_goal"] = max(0.0, round(float(daily_goal), 2))
             cfg["max_daily_loss"] = round(float(max_daily_loss), 2)
             cfg["day_ratchet_enabled"] = False
             cfg["day_profit_peak_inr"] = 0.0
@@ -4481,9 +4489,10 @@ class PaperTradeEngine:
                 self.f1_telemetry["enabled"] = True
                 self.f1_telemetry["car1_sell_enabled"] = bool(car1_sell_enabled)
                 self.f1_telemetry["car1_status"] = "OFFLINE (USER OFF)" if not car1_sell_enabled else "SCAN SELL"
+            g_str = "UNLIMITED (∞)" if cfg["daily_profit_goal"] <= 0.0 else f"+Rs.{cfg['daily_profit_goal']:,.0f}"
             self._log_signal_locked(
                 f"⚡ PURE GAMMA 50K -> Cap Rs.{cap:,.0f} | Max-Lot Budget Rs.{bgt:,.0f} (96% eff) | "
-                f"Car #1={'ON' if car1_sell_enabled else 'OFFLINE'} | Goal +Rs.{cfg['daily_profit_goal']:,.0f} | "
+                f"Car #1={'ON' if car1_sell_enabled else 'OFFLINE'} | Goal {g_str} | "
                 f"SL -Rs.{cfg['max_daily_loss']:,.0f} | {max_e} Shots | {'NIFTY ONLY' if gamma_nifty_only else 'ALL'} | Till {square_off_hhmm} IST"
             )
             self._save_state_locked()
@@ -4826,7 +4835,8 @@ class PaperTradeEngine:
                 "daily_gross_pnl": round(sum(float(t.get("gross_pnl", t.get("pnl", 0.0))) for t in self._trades_today_locked()), 2),
                 "daily_charges": round(sum(float(t.get("charges", 0.0)) for t in self._trades_today_locked()), 2),
                 "daily_profit_goal": goal,
-                "daily_goal_reached": daily_pnl >= goal,
+                "daily_goal_unlimited": goal <= 0.0,
+                "daily_goal_reached": (goal > 0.0 and daily_pnl >= goal),
                 "trades_today": len(self._trades_today_locked()),
                 "total_trades": len(closed),
                 "win_rate": win_rate,

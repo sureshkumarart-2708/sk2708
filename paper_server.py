@@ -143,11 +143,13 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
 
     if cmd in ("/gamma50k", "/gamma_50k"):
         g50 = engine.configure_gamma_50k(reset_trades=True)
+        _dg = float(g50["config"]["daily_profit_goal"])
+        _dg_lbl = "UNLIMITED (∞)" if _dg <= 0 else f"+Rs.{_dg:,.0f}"
         return (
             f"⚡ PURE GAMMA 50K ACTIVE! (NIFTY ONLY)\n"
             f"Capital: Rs.{g50['wallet']['starting_capital']:,.0f} | Max-Lot Budget: Rs.{g50['config']['gamma_budget_inr']:,.0f} (96% eff)\n"
             f"Car #1 Sell: {'ON' if g50.get('car1_sell_enabled') else 'OFFLINE'} | SL: -{g50['config'].get('gamma_sl_pct', 18):.0f}% | Max {g50['config']['gamma_max_shots_day']} Shots\n"
-            f"Goal +Rs.{g50['config']['daily_profit_goal']:,.0f} | Risk Lock -Rs.{g50['config']['max_daily_loss']:,.0f} | Till {g50['config']['square_off_hhmm']} IST"
+            f"Goal {_dg_lbl} | Risk Lock -Rs.{g50['config']['max_daily_loss']:,.0f} | Till {g50['config']['square_off_hhmm']} IST"
             + (f"\n🌐 Cloud Dashboard: {mobile_url}" if mobile_url else "")
         )
 
@@ -272,7 +274,7 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
         f"Scans: {ag['scans_total']} | Signals: {ag['signals_detected']} | Executed: {ag['entries_executed']} | Skipped: {ag['skipped_signals']}\n"
         f"T1 Hits: {ag['t1_hits']} | T2 Hits: {ag['t2_hits']} | SL Hits: {ag['sl_hits']}\n"
         f"{pos_line}\n"
-        f"💰 Today P&L: Rs.{w['daily_realized_pnl']:+,.2f} / Goal Rs.{w['daily_profit_goal']:,.0f} (Left: Rs.{snap.get('compounding', {}).get('remaining_goal_inr', w['daily_profit_goal']):,.0f} | Floor: Rs.{snap.get('compounding', {}).get('day_ratchet_floor_inr', 0):,.0f}) | Equity: Rs.{w['equity']:,.2f}"
+        f"💰 Today P&L: Rs.{w['daily_realized_pnl']:+,.2f} / {'Goal UNLIMITED (∞)' if float(w.get('daily_profit_goal', 0)) <= 0 else ('Goal Rs.' + format(w['daily_profit_goal'], ',.0f') + ' (Left: Rs.' + format(snap.get('compounding', {}).get('remaining_goal_inr', w['daily_profit_goal']), ',.0f') + ')')} | Floor: Rs.{snap.get('compounding', {}).get('day_ratchet_floor_inr', 0):,.0f} | Equity: Rs.{w['equity']:,.2f}"
         + (f"\n🌐 Cloud Dashboard: {mobile_url}" if mobile_url else "")
     )
 
@@ -436,13 +438,23 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                 return
 
             if self.path == "/api/gamma50k":
+                _dg_raw = data.get("daily_goal")
+                if _dg_raw is None:
+                    _dg_env = os.getenv("DAILY_GOAL")
+                    _dg_val = float(_dg_env) if (_dg_env is not None and _dg_env.strip() != "") else 0.0
+                else:
+                    _dg_val = float(_dg_raw)
+                _ml_raw = data.get("max_daily_loss")
+                _ml_val = float(_ml_raw) if _ml_raw is not None else float(os.getenv("MAX_DAILY_LOSS", "50000") or 50000.0)
+                _me_raw = data.get("max_entries")
+                _me_val = int(_me_raw) if _me_raw is not None else int(os.getenv("MAX_ENTRIES", "25") or 25)
                 snap = engine.configure_gamma_50k(
                     reset_trades=bool(data.get("reset_trades", True)),
                     capital=float(data.get("capital", os.getenv("GAMMA_CAPITAL", "50000")) or 50000.0),
                     budget_inr=float(data.get("budget", os.getenv("GAMMA_SHOT_BUDGET", "50000")) or 50000.0),
-                    daily_goal=float(data.get("daily_goal", os.getenv("DAILY_GOAL", "25000")) or 25000.0),
-                    max_daily_loss=float(data.get("max_daily_loss", os.getenv("MAX_DAILY_LOSS", "15000")) or 15000.0),
-                    max_entries=int(data.get("max_entries", os.getenv("MAX_ENTRIES", "50")) or 50),
+                    daily_goal=_dg_val,
+                    max_daily_loss=_ml_val,
+                    max_entries=_me_val,
                     car1_sell_enabled=bool(data.get("car1_sell_enabled", False)),
                     gamma_nifty_only=bool(data.get("gamma_nifty_only", True)),
                     square_off_hhmm=str(data.get("square_off_hhmm", os.getenv("SQUARE_OFF_HHMM", "15:25")) or "15:25"),

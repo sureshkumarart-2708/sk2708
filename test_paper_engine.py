@@ -1880,9 +1880,9 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
             os.environ["GAMMA_SHOT_BUDGET"] = "50000"
             os.environ["CAR1_SELL_ENABLED"] = "0"
             os.environ["GAMMA_NIFTY_ONLY"] = "1"
-            os.environ["DAILY_GOAL"] = "25000"
-            os.environ["MAX_DAILY_LOSS"] = "15000"
-            os.environ["MAX_ENTRIES"] = "50"
+            os.environ["DAILY_GOAL"] = "0"
+            os.environ["MAX_DAILY_LOSS"] = "50000"
+            os.environ["MAX_ENTRIES"] = "25"
             os.environ["SQUARE_OFF_HHMM"] = "15:25"
             os.environ["AUTO_TRADE_ON_BOOT"] = "1"
 
@@ -1896,10 +1896,26 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
             assert eng.state["config"]["car1_sell_enabled"] is False
             assert eng.state["config"]["f1_team_enabled"] is True
             assert eng.state["config"]["gamma_nifty_only"] is True
-            assert eng.state["config"]["daily_profit_goal"] == 25000.0
-            assert eng.state["config"]["max_daily_loss"] == 15000.0
-            assert eng.state["config"]["max_auto_trades_per_day"] == 50
+            assert eng.state["config"]["daily_profit_goal"] == 0.0
+            assert eng.state["config"]["max_daily_loss"] == 50000.0
+            assert eng.state["config"]["max_auto_trades_per_day"] == 25
+            assert eng.state["config"]["gamma_max_shots_day"] == 25
             assert eng.state["config"]["square_off_hhmm"] == "15:25"
+
+            # Verify UNLIMITED daily goal never triggers CHECKERED_FLAG_GOAL, GOAL_SNIPER_EXIT, or daily_goal_reached even at +Rs.60,000!
+            with eng.lock:
+                td0 = eng.state["last_trade_date"]
+                eng.state["closed_trades"] = [
+                    {"id": "WIN-BIG", "date": td0, "symbol": "NIFTY", "contract": "NIFTY 25400 CE GAMMA", "qty": 65, "entry_ltp": 30.0, "exit_ltp": 120.0, "pnl": 60000.0, "exit_reason": "ROCKET_TRAIL_4.0x", "mode": "AUTO"}
+                ]
+                eng._check_daily_goal_locked()
+                assert eng.state["daily_goal_notified_date"] == ""
+                snap_u = eng.get_snapshot_locked()
+                assert snap_u["wallet"]["daily_goal_unlimited"] is True and snap_u["wallet"]["daily_goal_reached"] is False
+                assert snap_u["compounding"]["goal_unlimited"] is True
+                fake_pos = {"id": "GB-U", "kind": "GAMMA_BLAST", "entry_ts": _t.time() - 30.0, "peak_pnl": 5000.0, "lots": 2}
+                assert eng._check_quantum_goal_and_rotation_locked(fake_pos, "NIFTY", {"spotLtp": 25400.0, "strikes": []}, 5000.0) is None
+                eng.state["closed_trades"] = []
 
             # 2) Max affordable lots inside Rs.50,000 (96% eff_budget = Rs.48,000 -> Rs.30 x 65 = Rs.1,950/lot -> 24 lots = Rs.46,800!)
             ch_50k = {
@@ -2032,9 +2048,11 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
                 paper_engine.datetime = orig_dt_cls
                 eng.is_live_market_open = orig_open
 
-            # 7) Static Dashboard Audit: zero legacy 5500/6500/7500/25 downgrade payloads + Car #1 & GAMMA 50K buttons present!
+            assert "daily_goal_unlimited" in (Path(paper_engine.__file__).resolve().parent / "paper_dashboard.html").read_text(encoding="utf-8")
+            assert "UNLIMITED" in paper_server.handle_telegram_command(eng, "https://cloud.test", "/status")
+            assert "UNLIMITED" in paper_server.handle_telegram_command(eng, "https://cloud.test", "/gamma50k")
             html = (Path(paper_engine.__file__).resolve().parent / "paper_dashboard.html").read_text(encoding="utf-8")
-            for forbidden in ("budget: 5500", "gamma_shot_budget: 6500", "daily_goal: 7500", "max_entries: 25"):
+            for forbidden in ("budget: 5500", "gamma_shot_budget: 6500", "daily_goal: 7500"):
                 assert forbidden not in html, f"Forbidden hardcoded legacy value left in dashboard: {forbidden}"
             for required in ("/api/gamma50k", "/api/car1", "applyGamma50k", "toggleCar1", "btnCar1Toggle", "btnStratGamma50k"):
                 assert required in html, f"Missing required UI hook in dashboard: {required}"

@@ -695,8 +695,8 @@
       await refreshState();
     }
     async function applyGamma50k() {
-      if (!confirm("Switch to PURE GAMMA 50K Mode?\n• Base Capital: ₹50,000 (Max Affordable Lots)\n• Car #1 Sell: OFFLINE\n• Goal +₹25,000 | SL -₹15,000 | 50 Shots | NIFTY ONLY | Till 15:25")) return;
-      await api("/api/gamma50k", { reset_trades: true, capital: 50000, budget: 50000, daily_goal: 25000, max_daily_loss: 15000, max_entries: 50, car1_sell_enabled: false, gamma_nifty_only: true, square_off_hhmm: "15:25" });
+      if (!confirm("Switch to PURE GAMMA 50K Mode?\n• Base Capital: ₹50,000 (Max Affordable Lots)\n• Car #1 Sell: OFFLINE\n• Goal: UNLIMITED (∞) | Loss Lock: -₹50,000 | Max 25 Shots | NIFTY ONLY | Till 15:25")) return;
+      await api("/api/gamma50k", { reset_trades: true, capital: 50000, budget: 50000, daily_goal: 0, max_daily_loss: 50000, max_entries: 25, car1_sell_enabled: false, gamma_nifty_only: true, square_off_hhmm: "15:25" });
       await refreshState();
     }
     async function toggleCar1() {
@@ -972,14 +972,22 @@
       document.getElementById("stEquity").textContent = fmtInr(w.equity);
 
       const dPnl = Number(w.daily_realized_pnl || 0);
-      const goal = Number(w.daily_profit_goal || 6000);
+      const goalRaw = (w.daily_profit_goal === undefined || w.daily_profit_goal === null) ? 6000 : Number(w.daily_profit_goal);
+      const goalUnlim = goalRaw <= 0 || !!w.daily_goal_unlimited;
+      const goal = goalUnlim ? 0 : goalRaw;
       const dgEl = document.getElementById("stDailyGoal");
       const maxLoss = Number(s.config?.max_daily_loss || 2250);
-      const remGoal = Number(s.compounding?.remaining_goal_inr ?? Math.max(0, goal - dPnl));
-      document.getElementById("lblGoalTitle").textContent = `Today P&L vs ₹${goal.toLocaleString("en-IN")} (Left: ₹${remGoal.toLocaleString("en-IN")} | SL -₹${maxLoss.toLocaleString("en-IN")})`;
-      dgEl.textContent = `${fmtInr(dPnl)} / ₹${goal.toLocaleString("en-IN")}`;
+      const remGoal = Number(s.compounding?.remaining_goal_inr ?? (goalUnlim ? 0 : Math.max(0, goal - dPnl)));
+      if (goalUnlim) {
+        document.getElementById("lblGoalTitle").textContent = `Today P&L vs ∞ UNLIMITED (SL -₹${maxLoss.toLocaleString("en-IN")})`;
+        dgEl.textContent = `${fmtInr(dPnl)} / ∞`;
+        document.getElementById("goalFill").style.width = dPnl > 0 ? "100%" : "0%";
+      } else {
+        document.getElementById("lblGoalTitle").textContent = `Today P&L vs ₹${goal.toLocaleString("en-IN")} (Left: ₹${remGoal.toLocaleString("en-IN")} | SL -₹${maxLoss.toLocaleString("en-IN")})`;
+        dgEl.textContent = `${fmtInr(dPnl)} / ₹${goal.toLocaleString("en-IN")}`;
+        document.getElementById("goalFill").style.width = Math.min(100, Math.max(0, (dPnl / goal) * 100)) + "%";
+      }
       dgEl.className = "stat-val " + (dPnl > 0 ? "pos" : (dPnl < 0 ? "neg" : ""));
-      document.getElementById("goalFill").style.width = Math.min(100, Math.max(0, (dPnl / goal) * 100)) + "%";
 
       const unrelEl = document.getElementById("stUnrealized");
       unrelEl.textContent = fmtInr(w.unrealized_pnl);
@@ -1105,7 +1113,8 @@
       const f1Title = document.getElementById("f1TitleBar");
       if (f1Title) {
         const modeLbl = s.strategy_mode === "GAMMA_BLAST" ? "⚡ PURE GAMMA Cockpit" : "🏁 F1 Pit-Wall 3-Agent Cockpit";
-        f1Title.textContent = `${modeLbl} (Goal +₹${goal.toLocaleString("en-IN")} | SL -₹${maxLoss.toLocaleString("en-IN")} | Max ${s.config?.max_auto_trades_per_day || 50})`;
+        const gTxt = goalUnlim ? "∞ UNLIMITED" : `+₹${goal.toLocaleString("en-IN")}`;
+        f1Title.textContent = `${modeLbl} (Goal ${gTxt} | SL -₹${maxLoss.toLocaleString("en-IN")} | Max ${s.config?.max_auto_trades_per_day || 25})`;
       }
       const lblC1 = document.getElementById("lblCar1Pool");
       if (lblC1) lblC1.textContent = car1On ? `🏎️ CAR #1 — SELL DRIVER (₹${(sp/1000).toFixed(0)}k Pool)` : `🏎️ CAR #1 — SELL DRIVER (OFFLINE)`;
