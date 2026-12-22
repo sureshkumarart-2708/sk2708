@@ -1772,6 +1772,10 @@ def test_f1_racecraft_driver_iq_and_25k_milestones() -> None:
                 }
                 iq_brk = eng._evaluate_f1_driver_iq_locked("NIFTY", ch_brk, 25585.0, 25550.0, 0.9, {"ce_oi_chg": -90000, "pe_oi_chg": 50000}, {"direction": "BULL"})
                 assert iq_brk["wall_block_bull"] is False and iq_brk["traffic"] == "OPEN_TRACK_BREAKOUT"
+                # 3B. Real live Kotak cumulative OI dominance (2026-12-22: CE +172M vs PE +72M, room_dn=24.3 -> MUST unlock PE Gamma!)
+                assert eng.spot_histories["NIFTY"].maxlen == 600
+                iq_dom = eng._evaluate_f1_driver_iq_locked("NIFTY", {"spotLtp": 25424.35, "maxCallOiStrike": 25600, "maxPutOiStrike": 25400, "strikes": [{"strike": 25400, "putOiChg": 21000000}]}, 25424.35, 25448.0, -3.2, {"ce_oi_chg": 172481660, "pe_oi_chg": 72192250}, {"direction": "BEAR"})
+                assert iq_dom["wall_block_bear"] is False and iq_dom["climax_bear"] is False
 
                 # 4. Climax / Overextension Brake (Z > 2.30 & stretched >= 65pts from VWAP without short covering)
                 ch_open = {**ch_wall, "maxCallOiStrike": 25900}

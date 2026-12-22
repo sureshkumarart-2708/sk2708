@@ -203,9 +203,10 @@ class PaperTradeEngine:
         self.demo_sim = DemoOptionChainSimulator()
         self.notifier = notifier or TelegramNotifier()
         self.spot_histories: Dict[str, Deque[dict]] = {
-            "NIFTY": deque(maxlen=120),
-            "SENSEX": deque(maxlen=120),
+            "NIFTY": deque(maxlen=600),
+            "SENSEX": deque(maxlen=600),
         }
+        self.last_gamma_status: str = "SCANNING"
         self.vwap_acc: Dict[str, Dict[str, float]] = {
             "NIFTY": {"num": 0.0, "den": 0.0, "last_spot": 0.0, "val": 0.0},
             "SENSEX": {"num": 0.0, "den": 0.0, "last_spot": 0.0, "val": 0.0},
@@ -1113,10 +1114,10 @@ class PaperTradeEngine:
         hist = list(self.spot_histories.get(symbol, []))
         if len(hist) < 4 or vwap <= 0:
             return 0.0
-        diffs = [float(x.get("spot", vwap)) - float(x.get("vwap", vwap)) for x in hist[-60:]]
+        diffs = [float(x.get("spot", vwap)) - float(x.get("vwap", vwap)) for x in hist[-240:]]
         mean = sum(diffs) / len(diffs)
         var = sum((d - mean) ** 2 for d in diffs) / max(1, len(diffs))
-        floor_sd = 5.0 if symbol == "NIFTY" else 15.0
+        floor_sd = 8.0 if symbol == "NIFTY" else 24.0
         std = max(floor_sd, var ** 0.5)
         return round((spot_now - vwap) / std, 2)
 
@@ -1224,20 +1225,25 @@ class PaperTradeEngine:
         res_ce_chg = int(res_row.get("callOiChg") or 0)
         sup_pe_chg = int(sup_row.get("putOiChg") or 0)
 
-        # Skill A: OI Wall / Traffic-Ahead Brake (don't slam into defended resistance/support unless unwinding!)
+        # Skill A: OI Wall / Traffic-Ahead Brake (Expiry-tuned: block within 20p/60p UNLESS unwinding OR >=1.5x dominant writing!)
+        wall_room = 20.0 if symbol == "NIFTY" else 60.0
         room_up = round(oi_res - spot_now, 1) if oi_res > spot_now else 9999.0
         room_dn = round(spot_now - oi_sup, 1) if (0 < oi_sup < spot_now) else 9999.0
-        ce_unwinding = (res_ce_chg < 0) or (int(inst.get("ce_oi_chg", 0)) < -5000)
-        pe_unwinding = (sup_pe_chg < 0) or (int(inst.get("pe_oi_chg", 0)) < -5000)
-        wall_block_bull = bool(oi_res > spot_now and room_up < min_room and not ce_unwinding)
-        wall_block_bear = bool(0 < oi_sup < spot_now and room_dn < min_room and not pe_unwinding)
+        ce_tot = int(inst.get("ce_oi_chg", 0))
+        pe_tot = int(inst.get("pe_oi_chg", 0))
+        ce_unwinding = (res_ce_chg < 0) or (ce_tot < -5000)
+        pe_unwinding = (sup_pe_chg < 0) or (pe_tot < -5000)
+        dominant_bear_oi = ce_tot > max(50000, int(pe_tot * 1.5))
+        dominant_bull_oi = pe_tot > max(50000, int(ce_tot * 1.5))
+        wall_block_bull = bool(oi_res > spot_now and room_up < wall_room and not ce_unwinding and not dominant_bull_oi)
+        wall_block_bear = bool(0 < oi_sup < spot_now and room_dn < wall_room and not pe_unwinding and not dominant_bear_oi)
 
-        # Skill B: Climax / Overextension Brake (brake ONLY when NO short-covering; let true short-covering squeezes run!)
+        # Skill B: Climax / Overextension Brake (let real short-covering OR dominant 1.5x writing breakdowns run!)
         abs_z = abs(float(z_sc))
         dist_vwap = abs(float(spot_now) - float(vwap_val)) if vwap_val > 0 else 0.0
         climax_pts = 65.0 if symbol == "NIFTY" else 200.0
-        climax_bull = bool(z_sc > 2.30 and dist_vwap >= climax_pts and not (z_sc <= 5.0 and ce_unwinding))
-        climax_bear = bool(z_sc < -2.30 and dist_vwap >= climax_pts and not (z_sc >= -5.0 and pe_unwinding))
+        climax_bull = bool(z_sc > 2.30 and dist_vwap >= climax_pts and not (z_sc <= 5.0 and (ce_unwinding or dominant_bull_oi)))
+        climax_bear = bool(z_sc < -2.30 and dist_vwap >= climax_pts and not (z_sc >= -5.0 and (pe_unwinding or dominant_bear_oi)))
 
         # Skill C: Same-day Supply/Demand Zone + CVD Alignment (fixed substring match for 'BEARISH SELL FLOW' / 'BULLISH BUY FLOW'!)
         cvd_warn_bull = False
@@ -1368,7 +1374,12 @@ class PaperTradeEngine:
         mtf = self.mtf_trends.get(symbol)
         al = mtf.get("alignment", "MIXED_SIDEWAYS") if mtf else "MIXED_SIDEWAYS"
         in_midday = (not demo) and ("12:00" <= now_hhmm <= "14:00") and vix_val < 16.0
-        brk_edge = (10.0 if symbol == "NIFTY" else 28.0) if in_midday else (6.0 if symbol == "NIFTY" else 22.0)
+        if in_midday:
+            brk_edge = 10.0 if symbol == "NIFTY" else 28.0
+        elif vix_val < 14.5:
+            brk_edge = 4.0 if symbol == "NIFTY" else 14.0
+        else:
+            brk_edge = 6.0 if symbol == "NIFTY" else 22.0
         z_req = 0.85 if in_midday else (0.70 if vix_val >= 17.5 else 0.50)
         ref_win = (spots_win or [spot_prev]) if in_midday else (mini_win if (mini_sq and not macro_sq) else (spots_win or [spot_prev]))
         hi_win = max(ref_win)
@@ -1393,10 +1404,10 @@ class PaperTradeEngine:
         gamma_pnl_today = sum(float(t.get("pnl", 0.0)) for t in gamma_trades_today)
         loss_cap = float(cfg.get("max_daily_loss", 12500.0)) if standalone else gamma_pool
         if gamma_shot_count >= gamma_max_shots or (loss_cap > 0 and gamma_pnl_today <= -loss_cap):
+            msg = f"GAMMA CAP COMPLETE: {gamma_shot_count}/{gamma_max_shots} Shots | Net Rs.{gamma_pnl_today:+,.0f}"
+            self.last_gamma_status = msg
             if standalone:
-                self._record_skip_locked(
-                    f"GAMMA CAP COMPLETE: {gamma_shot_count}/{gamma_max_shots} Shots | Net Rs.{gamma_pnl_today:+,.0f}"
-                )
+                self._record_skip_locked(msg)
             return False
 
         # Cooldown guard: prevent every-second spam (60s normal, 150s after 2 consecutive full losses)
@@ -1406,14 +1417,18 @@ class PaperTradeEngine:
         eff_gamma_cd = max(base_gamma_cd, 150.0) if (not demo and consec_losses) else base_gamma_cd
         last_g_ts = float(getattr(self, "last_gamma_exit_ts", 0.0) or 0.0)
         if last_g_ts > 0.0 and (now_epoch - last_g_ts) < eff_gamma_cd:
+            rem_s = int(max(1, eff_gamma_cd - (now_epoch - last_g_ts)))
+            msg = f"GAMMA COOLDOWN: Wait {rem_s}s before next Squeeze Shot"
+            self.last_gamma_status = msg
             if standalone:
-                rem_s = int(max(1, eff_gamma_cd - (now_epoch - last_g_ts)))
-                self._record_skip_locked(f"GAMMA COOLDOWN: Wait {rem_s}s before next Squeeze Shot")
+                self._record_skip_locked(msg)
             return False
 
         if not squeezed and (bull_brk or bear_brk):
+            msg = f"SKIP GAMMA FAKEOUT: No prior Squeeze (Range {comp_rng:.0f} > {comp_lim:.0f})"
+            self.last_gamma_status = msg
             if standalone:
-                self._record_skip_locked(f"SKIP GAMMA FAKEOUT: No prior Squeeze (Range {comp_rng:.0f} > {comp_lim:.0f})")
+                self._record_skip_locked(msg)
             return False
         trig_tag = "Macro-Squeeze" if macro_sq else "Mini-Flag"
         rng_show = comp_rng if macro_sq else mini_rng
@@ -1422,51 +1437,64 @@ class PaperTradeEngine:
         )
         if bull_brk:
             if inst["bull_trap"] or al == "STRONG_BEAR":
+                msg = f"SKIP GAMMA CE TRAP: {inst['oi_verdict']} / MTF={al}"
+                self.last_gamma_status = msg
                 if standalone:
-                    self._record_skip_locked(f"SKIP GAMMA CE TRAP: {inst['oi_verdict']} / MTF={al}")
+                    self._record_skip_locked(msg)
                 return False
             if (iq.get("wall_block_bull") or iq.get("climax_bull") or iq.get("cvd_warn_bull")) and not demo:
                 why = "OI_WALL" if iq.get("wall_block_bull") else ("CLIMAX_Z" if iq.get("climax_bull") else iq.get("cvd_note", "CVD"))
+                msg = f"SKIP GAMMA CE BRAKE ({why}): Waiting for clear track"
+                self.last_gamma_status = msg
                 if standalone:
-                    self._record_skip_locked(f"SKIP GAMMA CE BRAKE ({why}): Waiting for clear track")
+                    self._record_skip_locked(msg)
                 return False
             m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
             pick = self._pick_gamma_blast_strike(symbol, chain, "CE", float(self.state["cash"]), budget=gamma_budget, z_score=z_sc)
             if pick:
                 strike, ltp, qty, lots = pick
                 sc_tag = "🔥 CE SHORT-COVER" if inst["ce_oi_chg"] < 0 else f"Z={z_sc:+.2f}"
+                self.last_gamma_status = f"ACTIVE {symbol} {strike} CE"
                 self._open_gamma_blast_position_locked(
                     symbol, strike, "CE", ltp, qty, lots, f"{trig_tag} CE Gamma Blast ({sc_tag}, Rng {rng_show:.0f})", "AUTO",
                     slot_key=slot_key,
                 )
                 return True
+            self.last_gamma_status = "SKIP GAMMA CE: No liquid strike inside budget"
             if standalone:
-                self._record_skip_locked("SKIP GAMMA CE: No liquid strike inside budget")
+                self._record_skip_locked(self.last_gamma_status)
             return False
         if bear_brk:
             if inst["bear_trap"] or al == "STRONG_BULL":
+                msg = f"SKIP GAMMA PE TRAP: {inst['oi_verdict']} / MTF={al}"
+                self.last_gamma_status = msg
                 if standalone:
-                    self._record_skip_locked(f"SKIP GAMMA PE TRAP: {inst['oi_verdict']} / MTF={al}")
+                    self._record_skip_locked(msg)
                 return False
             if (iq.get("wall_block_bear") or iq.get("climax_bear") or iq.get("cvd_warn_bear")) and not demo:
                 why = "OI_WALL" if iq.get("wall_block_bear") else ("CLIMAX_Z" if iq.get("climax_bear") else iq.get("cvd_note", "CVD"))
+                msg = f"SKIP GAMMA PE BRAKE ({why}): Waiting for clear track"
+                self.last_gamma_status = msg
                 if standalone:
-                    self._record_skip_locked(f"SKIP GAMMA PE BRAKE ({why}): Waiting for clear track")
+                    self._record_skip_locked(msg)
                 return False
             m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
             pick = self._pick_gamma_blast_strike(symbol, chain, "PE", float(self.state["cash"]), budget=gamma_budget, z_score=z_sc)
             if pick:
                 strike, ltp, qty, lots = pick
                 sc_tag = "🔥 PE SHORT-COVER" if inst["pe_oi_chg"] < 0 else f"Z={z_sc:+.2f}"
+                self.last_gamma_status = f"ACTIVE {symbol} {strike} PE"
                 self._open_gamma_blast_position_locked(
                     symbol, strike, "PE", ltp, qty, lots, f"{trig_tag} PE Gamma Blast ({sc_tag}, Rng {rng_show:.0f})", "AUTO",
                     slot_key=slot_key,
                 )
                 return True
+            self.last_gamma_status = "SKIP GAMMA PE: No liquid strike inside budget"
             if standalone:
-                self._record_skip_locked("SKIP GAMMA PE: No liquid strike inside budget")
+                self._record_skip_locked(self.last_gamma_status)
             return False
 
+        self.last_gamma_status = f"COILED {symbol} | Brk <{lo_win - brk_edge:.0f} / >{hi_win + brk_edge:.0f} | Rng {comp_rng:.0f} | Z={z_sc:+.2f}"
         if standalone:
             self.agent_phase = f"⚡ GAMMA_BLAST Coiled ({symbol}) | SqRng {comp_rng:.0f}/{comp_lim:.0f} | Mini {mini_rng:.0f} | Z={z_sc:+.2f}"
         return False
@@ -3801,8 +3829,9 @@ class PaperTradeEngine:
         u1 = float(p1.get("unrealized_pnl", 0.0)) if p1 else 0.0
         u2 = float(p2.get("unrealized_pnl", 0.0)) if p2 else 0.0
         pure_gamma_car2_lbl = bool(cfg.get("gamma_blast_enabled", True) and cfg.get("gamma_nifty_only", False))
+        g_stat = str(getattr(self, "last_gamma_status", "SCANNING") or "SCANNING")
         c1_st = f"{p1['contract']} ({u1:+.0f})" if p1 else f"SCAN SELL (Conv>={sell_conv_req})"
-        c2_st = f"{p2['contract']} ({u2:+.0f})" if p2 else ("SCAN PURE GAMMA (25k)" if pure_gamma_car2_lbl else f"SCAN BUY/GAMMA (Conv>={buy_conv_req})")
+        c2_st = f"{p2['contract']} ({u2:+.0f})" if p2 else (f"PURE GAMMA: {g_stat}" if pure_gamma_car2_lbl else f"SCAN BUY/GAMMA (Conv>={buy_conv_req})")
         top_conv = cand_list[0][0] if cand_list else 0
         top_sym = cand_list[0][1] if cand_list else primary_sym
         radio = f"🎧 {pace_mode} [{top_traffic}] | Left Rs.{remaining:,.0f} (Floor +Rs.{day_floor:,.0f} | LossStrk {loss_streak}) | Top {top_sym} {top_conv}/100"
@@ -3812,6 +3841,7 @@ class PaperTradeEngine:
             "radio_call": radio,
             "car1_status": c1_st,
             "car2_status": c2_st,
+            "gamma_status": g_stat,
             "combined_unrel": round(u1 + u2, 2),
             "car1_unrel": u1,
             "car2_unrel": u2,
@@ -4674,5 +4704,5 @@ class PaperTradeEngine:
             "signal_logs": self.state.get("signal_logs", [])[:15],
             "chain": self.latest_chains.get(sym),
             "morning_briefing": self.morning_briefings.get(sym),
-            "spot_history": list(self.spot_histories[sym]),
+            "spot_history": list(self.spot_histories[sym])[-120:],
         }
