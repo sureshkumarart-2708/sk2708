@@ -13,6 +13,7 @@ import os
 import re
 import threading
 import time
+import warnings
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -45,7 +46,9 @@ def is_valid_base32_totp(secret: str) -> bool:
     if not s or s.isdigit() or len(s) < 16:
         return False
     try:
-        code = pyotp.TOTP(s).now()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            code = pyotp.TOTP(s).now()
         return bool(code and len(code) == 6 and code.isdigit())
     except Exception:
         return False
@@ -292,7 +295,9 @@ class KotakLiveSessionBridge:
         try:
             from neo_api_client import NeoAPI
 
-            totp_code = pyotp.TOTP(sec).now()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                totp_code = pyotp.TOTP(sec).now()
             client = NeoAPI(consumer_key=ck, environment="prod")
             r1 = client.totp_login(mobile_number=mob, ucc=ucc, totp=totp_code) or {}
             if isinstance(r1, dict) and r1.get("error"):

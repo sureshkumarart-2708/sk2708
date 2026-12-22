@@ -163,9 +163,11 @@
     <div class="controls">
       <button id="btnNifty" onclick="setSymbol('NIFTY')">NIFTY (65)</button>
       <button id="btnSensex" onclick="setSymbol('SENSEX')">SENSEX (20)</button>
-      <button id="btnStratGamma" onclick="applyGammaBlast()" title="World-Best Volatility Squeeze + OI Short-Covering Gamma Blast Hunter (₹5.5k Fixed Budget/Shot -> 2x-5x Rocket Trail, Zero Fakeout Guard)">⚡ GAMMA BLAST</button>
+      <button id="btnStratGamma50k" onclick="applyGamma50k()" title="Pure Gamma 50K Mode: ₹50,000 Base Capital, Max Affordable Lots (96% eff), Car #1 Sell OFF, Goal +₹25k, SL -₹15k, Till 15:25 IST">⚡ GAMMA 50K</button>
+      <button id="btnCar1Toggle" class="btn-red" onclick="toggleCar1()" title="Turn Car #1 Option Selling / Iron Fly / Spreads OFF or ON independently">🏎️ Car #1: OFF</button>
+      <button id="btnStratGamma" onclick="applyGammaBlast()" title="Toggle GAMMA_BLAST Overlay preserving your active budget (no downgrade!)">⚡ GAMMA TOGGLE</button>
       <button id="btnStratQuant" onclick="applyAgyQuant()" title="Antigravity Mathematical Regime Engine: VWAP Z-Score + 5m/15m MTF + VIX Compression routing Condor / Iron Fly / Debit Spread under Rs.75k safety lock">⚛️ AGY QUANT</button>
-      <button id="btnStrat1L" onclick="applyOneLakhPro()" title="Weekly ₹1,00,000 Compounding Setup: ₹75,000 Selling Core (1 Lot) + ₹25,000 Gamma Blast Pool (₹6.5k/shot) + All 11 Strategies">💼 1L+25k Gamma</button>
+      <button id="btnStrat1L" onclick="applyOneLakhPro()" title="Weekly ₹1,00,000 Setup: ₹75,000 Selling Core + ₹25,000 Gamma Pool (₹20k Max-Lot) | Goal +₹25k | SL -₹15k | 50 Shots">💼 1L+25k Gamma</button>
       <button id="btnStrat2L" onclick="applyTwoLakhLab()" title="₹2,00,000 Paper Lab: Max 30 Entries/Day | Target +₹25,000 | Risk Lock -₹25,000 (1-Click Reset ₹75k anytime)">🧪 2L Lab (30Tr/±25k)</button>
       <button id="btnStratSafe75k" onclick="applySafe75k()" title="Rs.75,000 Safe Option Selling: 1-Lot Iron Condor / Spread, Max 6 Entries/Day, 3% Daily Risk Lock & Kotak Charges">🛡️ SAFE 75K</button>
       <button id="btnStratFly" onclick="setStrategy('IRON_FLY')" title="4-Leg ATM Iron Butterfly for Expiry & Low VIX">🦋 IRON FLY</button>
@@ -179,7 +181,7 @@
       <button id="btnDemo" onclick="toggleDemo()">Feed: LIVE</button>
       <button id="btnAuto" onclick="toggleAuto()">🤖 Agent: OFF</button>
       <button onclick="recheckHealth()">🩺 Health</button>
-      <button class="btn-amber" onclick="resetWallet()">↺ Reset ₹75k</button>
+      <button id="btnResetWallet" class="btn-amber" onclick="resetWallet()">↺ Reset</button>
       <button id="btnToggleDetailsTop" onclick="toggleDetailsDrawer()">👁️ Details</button>
     </div>
   </div>
@@ -294,18 +296,21 @@
     <!-- Front Cockpit: 3-Agent F1 Pit-Wall Team & Executed Auto Trades -->
     <div class="panel" style="margin-bottom:8px; border-color:#334155;">
       <div class="panel-title">
-        <span>🏁 F1 Pit-Wall 3-Agent Cockpit (Goal +₹7,500 | SL -₹15,000)</span>
+        <span id="f1TitleBar">🏁 F1 Pit-Wall 3-Agent Cockpit</span>
         <span id="f1PaceBadge" class="pill safe">STANDBY</span>
       </div>
       <div id="f1RadioBar" style="font-size:12px; color:var(--cyan); margin-bottom:8px; font-weight:600;">🎧 F1 Race Engineer initializing...</div>
       <div class="grid" style="margin-bottom:0;">
         <div class="pos-box" style="margin:0;">
-          <div style="font-size:11px; color:var(--muted); margin-bottom:4px;">🏎️ CAR #1 — SELL DRIVER (₹75k Pool)</div>
-          <div id="posContainer">Scanning Selling setup...</div>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:4px;">
+            <span id="lblCar1Pool" style="font-size:11px; color:var(--muted);">🏎️ CAR #1 — SELL DRIVER</span>
+            <button id="btnCar1Box" class="btn-red sm" onclick="toggleCar1()">OFF</button>
+          </div>
+          <div id="posContainer">Offline (Gamma Only Mode)</div>
         </div>
         <div class="pos-box" style="margin:0;">
-          <div style="font-size:11px; color:var(--muted); margin-bottom:4px;">⚡ CAR #2 — BUY / GAMMA DRIVER (₹25k Pool)</div>
-          <div id="posContainer2">Scanning Buy / Gamma Breakout...</div>
+          <div style="font-size:11px; color:var(--muted); margin-bottom:4px;" id="lblCar2Pool">⚡ CAR #2 — GAMMA BLAST DRIVER</div>
+          <div id="posContainer2">Scanning Gamma Squeeze...</div>
         </div>
       </div>
     </div>
@@ -689,18 +694,29 @@
       await api("/api/capital", { capital: 75000, reset_trades: false });
       await refreshState();
     }
+    async function applyGamma50k() {
+      if (!confirm("Switch to PURE GAMMA 50K Mode?\n• Base Capital: ₹50,000 (Max Affordable Lots)\n• Car #1 Sell: OFFLINE\n• Goal +₹25,000 | SL -₹15,000 | 50 Shots | NIFTY ONLY | Till 15:25")) return;
+      await api("/api/gamma50k", { reset_trades: true, capital: 50000, budget: 50000, daily_goal: 25000, max_daily_loss: 15000, max_entries: 50, car1_sell_enabled: false, gamma_nifty_only: true, square_off_hhmm: "15:25" });
+      await refreshState();
+    }
+    async function toggleCar1() {
+      const curOn = !(currentState && currentState.car1_sell_enabled === false);
+      const nextOn = !curOn;
+      await api("/api/car1", { enabled: nextOn });
+      await refreshState();
+    }
     async function applyGammaBlast() {
-      const keepQuant = !!(currentState && currentState.strategy_mode === "AGY_QUANT");
-      await api("/api/gamma", { reset_trades: false, budget: 5500, keep_quant: keepQuant });
+      const keepQuant = !!(currentState && (currentState.strategy_mode === "AGY_QUANT" || currentState.config?.f1_team_enabled));
+      await api("/api/gamma", { reset_trades: false, keep_quant: keepQuant });
       await refreshState();
     }
     async function applyAgyQuant() {
-      await api("/api/quant", { reset_trades: false, max_entries: 25, daily_goal: 5000 });
+      await api("/api/quant", { reset_trades: false, max_entries: 50, daily_goal: 25000 });
       await refreshState();
     }
     async function applyOneLakhPro() {
-      if (!confirm("Switch F1 Team Setup to ₹1,00,000 (Goal +₹7,500 | Loss Limit -₹15,000 | Sell ₹75k + Buy/Gamma ₹25k)?")) return;
-      await api("/api/one_lakh", { reset_trades: true, capital: 100000, gamma_pool: 25000, gamma_shot_budget: 6500, daily_goal: 7500, max_daily_loss: 15000, max_entries: 25, f1_team_enabled: true });
+      if (!confirm("Switch F1 Team Setup to ₹1,00,000 (Goal +₹25,000 | Loss Limit -₹15,000 | Sell ₹75k + Gamma ₹25k [₹20k/shot] | 50 Shots)?")) return;
+      await api("/api/one_lakh", { reset_trades: true, capital: 100000, gamma_pool: 25000, gamma_shot_budget: 20000, daily_goal: 25000, max_daily_loss: 15000, max_entries: 50, f1_team_enabled: true, gamma_nifty_only: true, square_off_hhmm: "15:25" });
       await refreshState();
     }
     async function toggleAutoIndex() {
@@ -744,8 +760,11 @@
     }
     async function manualExit(slot = 1) { await api("/api/exit", { slot }); await refreshState(); }
     async function resetWallet() {
-      if (!confirm("Reset virtual wallet to ₹75,000 (SAFE 75K)?")) return;
-      await api("/api/reset", { capital: 75000 }); await refreshState();
+      const isG50 = !!(currentState && currentState.strategy_mode === "GAMMA_BLAST");
+      const capDef = isG50 ? Number(currentState.wallet?.starting_capital || 50000) : 75000;
+      const label = isG50 ? `₹${capDef.toLocaleString("en-IN")} (PURE GAMMA)` : "₹75,000 (SAFE 75K)";
+      if (!confirm(`Reset virtual wallet to ${label}?`)) return;
+      await api("/api/reset", { capital: capDef }); await refreshState();
     }
     async function testTelegram() {
       const r = await api("/api/telegram/test", {});
@@ -838,10 +857,30 @@
         document.getElementById("btnNifty").textContent = `NIFTY (${s.lot_sizes.NIFTY})`;
         document.getElementById("btnSensex").textContent = `SENSEX (${s.lot_sizes.SENSEX})`;
       }
-      document.getElementById("btnStratGamma").className = (s.strategy_mode === "GAMMA_BLAST" || s.gamma_blast_enabled) ? "active" : "";
+      const capNow = Number(s.wallet?.starting_capital || 0);
+      const btnG50 = document.getElementById("btnStratGamma50k");
+      if (btnG50) btnG50.className = (s.strategy_mode === "GAMMA_BLAST" && capNow >= 45000 && capNow <= 55000) ? "active" : "";
+      const car1On = !(s.car1_sell_enabled === false || s.config?.car1_sell_enabled === false);
+      const btnC1 = document.getElementById("btnCar1Toggle");
+      if (btnC1) {
+        btnC1.textContent = car1On ? "🏎️ Car #1: ON" : "🏎️ Car #1: OFF";
+        btnC1.className = car1On ? "btn-green" : "btn-red";
+      }
+      const btnC1Box = document.getElementById("btnCar1Box");
+      if (btnC1Box) {
+        btnC1Box.textContent = car1On ? "ON (Tap to OFF)" : "OFFLINE (Tap to ON)";
+        btnC1Box.className = car1On ? "btn-green sm" : "btn-red sm";
+      }
+      const btnRst = document.getElementById("btnResetWallet");
+      if (btnRst) btnRst.textContent = (s.strategy_mode === "GAMMA_BLAST") ? `↺ Reset ₹${Math.round(capNow/1000)}k` : "↺ Reset ₹75k";
+      const btnGm = document.getElementById("btnStratGamma");
+      if (btnGm) {
+        const gmOn = (s.strategy_mode === "GAMMA_BLAST" || !!s.gamma_blast_enabled);
+        btnGm.className = gmOn ? "active" : "";
+        btnGm.textContent = gmOn ? "⚡ GAMMA: ON" : "⚡ GAMMA: OFF";
+      }
       document.getElementById("btnStratQuant").className = s.strategy_mode === "AGY_QUANT" ? "active" : "";
       const btn1l = document.getElementById("btnStrat1L");
-      const capNow = Number(s.wallet?.starting_capital || 0);
       if (btn1l) btn1l.className = (s.strategy_mode === "AGY_QUANT" && capNow >= 95000 && capNow <= 125000) ? "active" : "";
       const btn2l = document.getElementById("btnStrat2L");
       if (btn2l) btn2l.className = (s.strategy_mode === "AGY_QUANT" && capNow >= 190000) ? "active" : "";
@@ -953,10 +992,10 @@
       const gs = s.gap_shield || {};
       const ps = s.persistence || {};
       document.getElementById("stCompoundVal").textContent = `${cp.lot_multiplier || 1} Lot (${cp.enabled ? "AUTO" : "FIXED"})`;
-      const gp = Number(cp.gamma_pool_inr || 25000), sp = Number(cp.selling_pool_inr || 75000), gs_b = Number(cp.gamma_shot_budget_inr || 5500);
+      const gp = Number(cp.gamma_pool_inr || s.config?.gamma_pool_inr || 50000), sp = Number(cp.selling_pool_inr ?? s.config?.selling_pool_inr ?? 0), gs_b = Number(cp.gamma_shot_budget_inr || s.config?.gamma_budget_inr || 50000);
       const splitInfo = (Number(w.starting_capital || 0) >= 95000 && Number(w.starting_capital || 0) <= 125000)
         ? ` | Split: Sell ₹${(sp/1000).toFixed(0)}k + Gamma ₹${(gp/1000).toFixed(0)}k (₹${(gs_b/1000).toFixed(1)}k/sh)`
-        : "";
+        : (s.strategy_mode === "GAMMA_BLAST" ? ` | Gamma Pool ₹${(gp/1000).toFixed(0)}k (₹${(gs_b/1000).toFixed(1)}k/sh max lot)` : "");
       document.getElementById("stCompoundSub").textContent = `Next ${Number(cp.lot_multiplier || 1) + 1}L @ ${fmtInr(cp.next_milestone || 150000)} (${cp.milestone_progress_pct || 0}%) | SL -${fmtInr(cp.daily_risk_lock || 2250)}${splitInfo}`;
       const icC = document.getElementById("icCompound");
       icC.textContent = `📈 Compound: ${cp.enabled ? "ON" : "OFF"} (${cp.lot_multiplier || 1}L)`;
@@ -1063,13 +1102,24 @@
       }
 
       const f1 = s.f1_telemetry || {};
+      const f1Title = document.getElementById("f1TitleBar");
+      if (f1Title) {
+        const modeLbl = s.strategy_mode === "GAMMA_BLAST" ? "⚡ PURE GAMMA Cockpit" : "🏁 F1 Pit-Wall 3-Agent Cockpit";
+        f1Title.textContent = `${modeLbl} (Goal +₹${goal.toLocaleString("en-IN")} | SL -₹${maxLoss.toLocaleString("en-IN")} | Max ${s.config?.max_auto_trades_per_day || 50})`;
+      }
+      const lblC1 = document.getElementById("lblCar1Pool");
+      if (lblC1) lblC1.textContent = car1On ? `🏎️ CAR #1 — SELL DRIVER (₹${(sp/1000).toFixed(0)}k Pool)` : `🏎️ CAR #1 — SELL DRIVER (OFFLINE)`;
+      const lblC2 = document.getElementById("lblCar2Pool");
+      if (lblC2) lblC2.textContent = `⚡ CAR #2 — GAMMA DRIVER (₹${(gp/1000).toFixed(0)}k Pool | ₹${(gs_b/1000).toFixed(1)}k/sh)`;
       const f1Badge = document.getElementById("f1PaceBadge");
       const f1Radio = document.getElementById("f1RadioBar");
       if (f1Badge) f1Badge.textContent = f1.pace_mode || "STANDBY";
       if (f1Radio) f1Radio.textContent = f1.radio_call || "🎧 Waiting for F1 Engineer telemetry...";
       if (s.morning_briefing) renderMorning(s.morning_briefing);
-      renderSlotPosition("posContainer", s.open_position, 1, Number((s.quant_regime || {}).open_pop_pct || 0), "No open Sell trade (Car #1 scanning ₹75k Pool)");
-      renderSlotPosition("posContainer2", s.open_position_2, 2, 0, "No open Buy/Gamma trade (Car #2 scanning ₹25k Pool)");
+      const c1Empty = car1On ? `No open Sell trade (Car #1 scanning ₹${(sp/1000).toFixed(0)}k Pool)` : "⛔ OFFLINE — Car #1 Selling paused by user (Pure Gamma Mode)";
+      const c2Empty = `No open Gamma trade (Car #2: ${f1.gamma_status || "SCANNING"} | ₹${(gs_b/1000).toFixed(0)}k max lot)`;
+      renderSlotPosition("posContainer", s.open_position, 1, Number((s.quant_regime || {}).open_pop_pct || 0), c1Empty);
+      renderSlotPosition("posContainer2", s.open_position_2, 2, 0, c2Empty);
       renderChain(ch);
       renderTrades(s.closed_trades || []);
       document.getElementById("lastDecisionTop").textContent = s.last_decision || "--";

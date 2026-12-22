@@ -331,6 +331,7 @@ class PaperTradeEngine:
                 "day_milestone_tier": 0,
                 "auto_index_switch": False,
                 "f1_team_enabled": False,
+                "car1_sell_enabled": True,
                 "gap_shield_enabled": True,
                 "gap_shield_pct": 0.8,
                 "realistic_execution_match": True,
@@ -370,19 +371,40 @@ class PaperTradeEngine:
 
     def _load_or_init_state(self, demo_mode: bool) -> Dict[str, Any]:
         def_prof = os.getenv("DEFAULT_PROFILE", "").strip().upper()
+        env_g50 = def_prof in ("GAMMA_50K", "GAMMA_ONLY") and not demo_mode
         env_1l = def_prof in ("1L_PRO", "1L_GAMMA_EXPIRY") and not demo_mode
         env_g25 = def_prof in ("GAMMA_25K", "GAMMA_BLAST") and not demo_mode
 
         def _apply_boot_profile() -> Dict[str, Any]:
-            if env_g25:
+            if env_g50:
+                g_cap_env = float(os.getenv("GAMMA_CAPITAL", "50000") or 50000.0)
+                g_shot_env = float(os.getenv("GAMMA_SHOT_BUDGET", str(g_cap_env)) or g_cap_env)
+                goal_env = float(os.getenv("DAILY_GOAL", "25000") or 25000.0)
+                loss_env = float(os.getenv("MAX_DAILY_LOSS", "15000") or 15000.0)
+                max_e_env = int(os.getenv("MAX_ENTRIES", "50") or 50)
+                g_nifty_env = os.getenv("GAMMA_NIFTY_ONLY", "1").strip() in ("1", "true", "True")
+                c1_env = os.getenv("CAR1_SELL_ENABLED", "0").strip() in ("1", "true", "True")
+                sq_env = os.getenv("SQUARE_OFF_HHMM", "15:25").strip() or "15:25"
+                self.configure_gamma_50k(
+                    reset_trades=True,
+                    capital=g_cap_env,
+                    budget_inr=g_shot_env,
+                    daily_goal=goal_env,
+                    max_daily_loss=loss_env,
+                    max_entries=max_e_env,
+                    car1_sell_enabled=c1_env,
+                    gamma_nifty_only=g_nifty_env,
+                    square_off_hhmm=sq_env,
+                )
+            elif env_g25:
                 self.configure_gamma_25k_expiry(reset_trades=True)
             else:
-                g_shot_env = float(os.getenv("GAMMA_SHOT_BUDGET", "6500") or 6500.0)
-                max_e_env = int(os.getenv("MAX_ENTRIES", "25") or 25)
-                goal_env = float(os.getenv("DAILY_GOAL", "7500") or 7500.0)
+                g_shot_env = float(os.getenv("GAMMA_SHOT_BUDGET", "20000") or 20000.0)
+                max_e_env = int(os.getenv("MAX_ENTRIES", "50") or 50)
+                goal_env = float(os.getenv("DAILY_GOAL", "25000") or 25000.0)
                 loss_env = float(os.getenv("MAX_DAILY_LOSS", "15000") or 15000.0)
-                g_nifty_env = os.getenv("GAMMA_NIFTY_ONLY", "0").strip() in ("1", "true", "True")
-                sq_env = os.getenv("SQUARE_OFF_HHMM", "15:24").strip() or "15:24"
+                g_nifty_env = os.getenv("GAMMA_NIFTY_ONLY", "1").strip() in ("1", "true", "True")
+                sq_env = os.getenv("SQUARE_OFF_HHMM", "15:25").strip() or "15:25"
                 self.configure_one_lakh_pro(
                     reset_trades=True,
                     gamma_shot_budget=g_shot_env,
@@ -404,14 +426,27 @@ class PaperTradeEngine:
                 data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
                 if isinstance(data, dict) and "cash" in data and "config" in data:
                     norm = self._normalize_state(data, demo_mode=demo_mode)
-                    # If run_healthcheck created a blank SAFE_75K placeholder before boot, upgrade cleanly!
-                    is_blank_default = (
-                        float(norm.get("starting_capital", 0)) == 75000.0
-                        and norm.get("strategy_mode") == "SAFE_75K"
-                        and not norm.get("closed_trades")
+                    no_active_trades = (
+                        not norm.get("closed_trades")
                         and not norm.get("open_position")
+                        and not norm.get("open_position_2")
                     )
-                    if (env_1l or env_g25) and is_blank_default:
+                    # Upgrade blank SAFE_75K placeholder OR stale blank profile when DEFAULT_PROFILE=GAMMA_50K switches boot mode!
+                    is_blank_default = (
+                        no_active_trades
+                        and float(norm.get("starting_capital", 0)) == 75000.0
+                        and norm.get("strategy_mode") == "SAFE_75K"
+                    )
+                    target_g50_cap = float(os.getenv("GAMMA_CAPITAL", "50000") or 50000.0)
+                    needs_g50_upgrade = (
+                        env_g50
+                        and no_active_trades
+                        and (
+                            norm.get("strategy_mode") != "GAMMA_BLAST"
+                            or abs(float(norm.get("starting_capital", 0)) - target_g50_cap) > 1.0
+                        )
+                    )
+                    if ((env_g50 or env_1l or env_g25) and is_blank_default) or needs_g50_upgrade:
                         self.state = norm
                         return _apply_boot_profile()
                     STATE_FILE.write_text(json.dumps(norm, indent=2), encoding="utf-8")
@@ -420,7 +455,7 @@ class PaperTradeEngine:
                 pass
         fresh = self._default_state(demo_mode=demo_mode)
         STATE_FILE.write_text(json.dumps(fresh, indent=2), encoding="utf-8")
-        if env_1l or env_g25:
+        if env_g50 or env_1l or env_g25:
             self.state = fresh
             return _apply_boot_profile()
         return fresh
@@ -643,7 +678,7 @@ class PaperTradeEngine:
             "auto_index_switch": bool(cfg.get("auto_index_switch", False)),
             "selling_pool_inr": float(cfg.get("selling_pool_inr", 75000.0)),
             "gamma_pool_inr": float(cfg.get("gamma_pool_inr", 25000.0)),
-            "gamma_shot_budget_inr": float(cfg.get("gamma_budget_inr", 5500.0)),
+            "gamma_shot_budget_inr": float(cfg.get("gamma_budget_inr", 20000.0)),
             "today_pnl": daily_pnl,
             "today_roi_pct": round((daily_pnl / max(1.0, eq)) * 100.0, 2),
         }
@@ -658,49 +693,6 @@ class PaperTradeEngine:
                 f"AUTO-COMPOUNDING {'ON' if cfg.get('auto_compounding', True) else 'OFF'} | "
                 f"Lot Tier {cfg.get('compounding_lot_multiplier', 1)}x | Goal Rs.{cfg['daily_profit_goal']:,.0f}"
             )
-            self._save_state_locked()
-            return self.get_snapshot_locked()
-
-    def configure_gamma_blast(
-        self,
-        reset_trades: bool = False,
-        budget_inr: float = 5500.0,
-        keep_quant: Optional[bool] = None,
-        enable: Optional[bool] = None,
-    ) -> dict:
-        """Activate GAMMA_BLAST standalone OR Duo Overlay alongside AGY_QUANT (Decay + Gamma Rocket)."""
-        with self.lock:
-            if reset_trades:
-                keep_sym = self.state.get("active_symbol", "SENSEX")
-                keep_demo = self.state.get("demo_mode", False)
-                keep_cap = float(self.state.get("starting_capital", 75000.0))
-                self.state = self._default_state(demo_mode=keep_demo)
-                self.state["active_symbol"] = keep_sym
-                self.state["starting_capital"] = keep_cap
-                self.state["cash"] = keep_cap
-            cfg = self.state["config"]
-            cfg["gamma_budget_inr"] = max(2000.0, min(15000.0, round(float(budget_inr), 2)))
-            cfg["gamma_sl_pct"] = 18.0
-            duo = (self.state.get("strategy_mode") == "AGY_QUANT") if keep_quant is None else bool(keep_quant)
-            if duo:
-                self.state["strategy_mode"] = "AGY_QUANT"
-                new_en = (not bool(cfg.get("gamma_blast_enabled", False))) if enable is None else bool(enable)
-                cfg["gamma_blast_enabled"] = new_en
-                self._log_signal_locked(
-                    f"DUO MODE -> ⚛️ AGY_QUANT + ⚡ GAMMA_BLAST {'ON' if new_en else 'OFF'} "
-                    f"(Cap Rs.{self.state['starting_capital']:,.0f} | Gamma Budget Rs.{cfg['gamma_budget_inr']:,.0f})"
-                )
-            else:
-                self.state["strategy_mode"] = "GAMMA_BLAST"
-                cfg["gamma_blast_enabled"] = True
-                cfg["gamma_max_shots_day"] = 50
-                cfg["max_auto_trades_per_day"] = 50
-                cfg["gamma_cooldown_sec"] = 60.0
-                cfg["live_cooldown_sec"] = 45
-                cfg["square_off_hhmm"] = "15:25"
-                self._log_signal_locked(
-                    f"PROFILE APPLIED -> ⚡ GAMMA_BLAST Standalone (Budget Rs.{cfg['gamma_budget_inr']:,.0f}/Shot | 50 Shots/Day | T1->T2 Profit Lock | Till 15:25)"
-                )
             self._save_state_locked()
             return self.get_snapshot_locked()
 
@@ -1351,10 +1343,17 @@ class PaperTradeEngine:
             mini_win = [float(x["spot"]) for x in hist[-5:-1]] if len(hist) >= 5 else []
             mini_span_sec = 180.0
 
+        macro_warming = len(spots_win) < 4 or macro_span_sec < 90.0
         comp_rng = (max(spots_win) - min(spots_win)) if len(spots_win) >= 3 else 0.0
-        comp_lim = (52.0 if symbol == "NIFTY" else 155.0) * vix_scale
-        macro_sq = len(spots_win) >= 4 and macro_span_sec >= 90.0 and comp_rng <= comp_lim
-        if not demo and now_hhmm < "10:00" and comp_rng > (comp_lim * 0.65):
+        day_spots = [float(x["spot"]) for x in hist] if len(hist) >= 30 else []
+        day_rng_est = (max(day_spots) - min(day_spots)) if len(day_spots) >= 30 else 0.0
+        wd_now = datetime.now().weekday()
+        is_exp_day = (symbol == "NIFTY" and wd_now == 1) or (symbol == "SENSEX" and wd_now in (3, 4))
+        base_comp_lim = (65.0 if (is_exp_day or day_rng_est >= 160.0) else 52.0) if symbol == "NIFTY" else (190.0 if (is_exp_day or day_rng_est >= 600.0) else 155.0)
+        comp_lim = base_comp_lim * vix_scale
+        macro_sq = (not macro_warming) and comp_rng <= comp_lim
+        open_noisy = (not demo) and now_hhmm < "10:00" and comp_rng > (comp_lim * 0.65)
+        if open_noisy:
             macro_sq = False
 
         # Mini-Squeeze Continuation Flag: >= 45s calm compression in live mode (gated by Driver IQ during chop/loss streak!)
@@ -1373,7 +1372,11 @@ class PaperTradeEngine:
         inst = self._evaluate_institutional_secrets_locked(symbol, chain)
         mtf = self.mtf_trends.get(symbol)
         al = mtf.get("alignment", "MIXED_SIDEWAYS") if mtf else "MIXED_SIDEWAYS"
-        in_midday = (not demo) and ("12:00" <= now_hhmm <= "14:00") and vix_val < 16.0
+        ce_tot_oi = int(inst.get("ce_oi_chg", 0))
+        pe_tot_oi = int(inst.get("pe_oi_chg", 0))
+        dominant_oi_trend = (ce_tot_oi > max(50000, int(pe_tot_oi * 1.5))) or (pe_tot_oi > max(50000, int(ce_tot_oi * 1.5)))
+        strong_midday_trend = (al in ("STRONG_BULL", "STRONG_BEAR")) or (abs(z_sc) >= 1.1) or dominant_oi_trend
+        in_midday = (not demo) and ("12:00" <= now_hhmm <= "14:00") and vix_val < 16.0 and (not strong_midday_trend)
         if in_midday:
             brk_edge = 10.0 if symbol == "NIFTY" else 28.0
         elif vix_val < 14.5:
@@ -1386,7 +1389,7 @@ class PaperTradeEngine:
         lo_win = min(ref_win)
         bull_brk = spot_now > (hi_win + brk_edge) and above_vwap and z_sc >= z_req
         bear_brk = spot_now < (lo_win - brk_edge) and below_vwap and z_sc <= -z_req
-        gamma_pool = float(cfg.get("gamma_pool_inr", 25000.0))
+        gamma_pool = float(cfg.get("gamma_pool_inr", 50000.0))
         gamma_budget = min(float(self.state["cash"]), float(cfg.get("gamma_budget_inr", 20000.0)))
         gamma_max_shots = max(1, int(cfg.get("gamma_max_shots_day", 50)))
         gamma_trades_today = [
@@ -1402,7 +1405,8 @@ class PaperTradeEngine:
         }
         gamma_shot_count = len(gamma_shots_today) or len(gamma_trades_today)
         gamma_pnl_today = sum(float(t.get("pnl", 0.0)) for t in gamma_trades_today)
-        loss_cap = float(cfg.get("max_daily_loss", 12500.0)) if standalone else gamma_pool
+        cfg_max_loss = float(cfg.get("max_daily_loss", 15000.0))
+        loss_cap = min(cfg_max_loss, gamma_pool) if cfg_max_loss > 0 else gamma_pool
         if gamma_shot_count >= gamma_max_shots or (loss_cap > 0 and gamma_pnl_today <= -loss_cap):
             msg = f"GAMMA CAP COMPLETE: {gamma_shot_count}/{gamma_max_shots} Shots | Net Rs.{gamma_pnl_today:+,.0f}"
             self.last_gamma_status = msg
@@ -1424,8 +1428,17 @@ class PaperTradeEngine:
                 self._record_skip_locked(msg)
             return False
 
+        if macro_warming and not mini_sq:
+            msg = f"GAMMA WARMUP: Collecting window ({len(spots_win)} ticks / {int(macro_span_sec)}s)"
+            self.last_gamma_status = msg
+            if standalone:
+                self._record_skip_locked(msg)
+            return False
         if not squeezed and (bull_brk or bear_brk):
-            msg = f"SKIP GAMMA FAKEOUT: No prior Squeeze (Range {comp_rng:.0f} > {comp_lim:.0f})"
+            if open_noisy:
+                msg = f"SKIP GAMMA OPEN NOISE: Range {comp_rng:.0f} > {comp_lim * 0.65:.0f} (<10:00)"
+            else:
+                msg = f"SKIP GAMMA FAKEOUT: No prior Squeeze (Range {comp_rng:.0f} > {comp_lim:.0f})"
             self.last_gamma_status = msg
             if standalone:
                 self._record_skip_locked(msg)
@@ -1779,7 +1792,7 @@ class PaperTradeEngine:
             f"⚡ GAMMA BLAST ROCKET ({mode})\n"
             f"Time: {now_t} | {contract} ({lots} Lots / Qty {qty})\n"
             f"Entry @ Rs.{ltp:.2f} (Fixed Budget: Rs.{cost:,.0f})\n"
-            f"🎯 2x Target: Rs.{t1_ltp:.2f} | 🚀 4x Ref: Rs.{t2_ltp:.2f} (Uncapped Trail)\n"
+            f"🎯 T1 (+30%): Rs.{t1_ltp:.2f} (Lock +25%) | 🚀 T2 (2x): Rs.{t2_ltp:.2f} (Uncapped Trail)\n"
             f"🛑 Micro Risk SL: Rs.{sl_ltp:.2f} (-{sl_pct:.0f}%)\n"
             f"Signal: {reason}"
         )
@@ -2548,16 +2561,25 @@ class PaperTradeEngine:
                 half_qty = int(pos["lot_size"])
                 half_proceeds = round(live_ltp * half_qty, 2)
                 half_cost = round(entry_ltp * half_qty, 2)
-                half_pnl = round(half_proceeds - half_cost, 2)
+                half_gross = round(half_proceeds - half_cost, 2)
+                half_charges = self.calc_kotak_charges(half_proceeds, half_cost, n_orders=2)
+                half_slip = self._calc_execution_slippage_locked(pos, live_ltp, half_qty)
+                deducted = bool(
+                    self.state.get("config", {}).get("realistic_execution_match", True)
+                    or pos.get("deduct_charges")
+                    or self.state.get("strategy_mode") in ("SAFE_75K", "AGY_QUANT", "GAMMA_BLAST")
+                )
+                half_pnl = round(half_gross - half_charges - half_slip, 2) if deducted else half_gross
                 pos["qty"] = qty - half_qty
                 pos["lots"] = max(1, int(pos["lots"]) - 1)
                 pos["cost"] = round(float(pos["cost"]) - half_cost, 2)
                 pos["sl_ltp"] = round(entry_ltp * 1.02, 2)
-                self.state["cash"] = round(float(self.state["cash"]) + half_proceeds, 2)
+                self.state["cash"] = round(float(self.state["cash"]) + half_proceeds - ((half_charges + half_slip) if deducted else 0.0), 2)
                 self.state["realized_pnl"] = round(float(self.state["realized_pnl"]) + half_pnl, 2)
 
                 part_trade = {
                     "id": f"{pos['id']}-T1",
+                    "kind": str(pos.get("kind", "BUY_OPTION")),
                     "date": pos["date"],
                     "symbol": pos["symbol"],
                     "contract": pos["contract"],
@@ -2568,11 +2590,20 @@ class PaperTradeEngine:
                     "entry_ltp": entry_ltp,
                     "exit_time": datetime.now().strftime("%H:%M:%S"),
                     "exit_ltp": live_ltp,
+                    "cost": half_cost,
+                    "gross_pnl": half_gross,
+                    "charges": half_charges,
+                    "slippage_inr": half_slip,
                     "pnl": half_pnl,
                     "exit_reason": "TARGET_1_HALF",
+                    "reason": pos.get("reason", ""),
                     "mode": pos["mode"],
+                    "driver": pos.get("driver", "PRIMARY"),
                 }
                 self.state.setdefault("closed_trades", []).insert(0, part_trade)
+                del self.state["closed_trades"][100:]
+                self.state.setdefault("audit_trades", []).insert(0, dict(part_trade))
+                del self.state["audit_trades"][300:]
                 self._append_trade_csv(part_trade)
                 daily_tot = self._daily_realized_pnl_locked()
                 self._log_signal_locked(f"TARGET 1 HIT: Booked {half_qty} qty @ Rs.{live_ltp:.2f} (+Rs.{half_pnl:.2f}), SL moved to {pos['sl_ltp']}")
@@ -3185,7 +3216,7 @@ class PaperTradeEngine:
         pcr_prev = float(hist[-4].get("pcr", pcr))
         pcr_chg = round(pcr - pcr_prev, 2)
 
-        # -3. GAMMA_BLAST: Dedicated Volatility-Squeeze + OI Short-Covering Rocket Hunter (Rs.5.5k Fixed Budget -> 2x-5x+)
+        # -3. GAMMA_BLAST: Dedicated Volatility-Squeeze + OI Short-Covering Rocket Hunter (Fixed/Max-Lot Budget -> 2x-5x+)
         if strat == "GAMMA_BLAST":
             self._try_gamma_blast_signal_locked(
                 symbol, chain, hist, spot_now, spot_prev, above_vwap, below_vwap, vwap, cfg, m, standalone=True
@@ -3672,10 +3703,14 @@ class PaperTradeEngine:
             return
 
         now_ts = time.time()
-        scan_syms = [primary_sym, "SENSEX" if primary_sym == "NIFTY" else "NIFTY"]
+        car1_on = bool(cfg.get("car1_sell_enabled", True))
+        pure_gamma_only = bool(cfg.get("gamma_blast_enabled", True) and cfg.get("gamma_nifty_only", False) and (not car1_on))
+        scan_syms = ["NIFTY"] if pure_gamma_only else [primary_sym, "SENSEX" if primary_sym == "NIFTY" else "NIFTY"]
         avail_cash = float(self.state["cash"])
         sell_cap = float(cfg.get("selling_pool_inr", 75000.0))
-        gamma_cap = float(cfg.get("gamma_pool_inr", 25000.0))
+        if car1_on and sell_cap <= 0.0:
+            sell_cap = avail_cash
+        gamma_cap = float(cfg.get("gamma_pool_inr", 50000.0 if pure_gamma_only else 25000.0))
 
         # Rank both NIFTY & SENSEX setups + compute F1 Racecraft Traffic/IQ per index
         cand_list: List[Tuple[int, str, dict, float, float, dict, dict, dict, dict]] = []
@@ -3739,16 +3774,25 @@ class PaperTradeEngine:
             pace_mode = "PUSH_FULL"
             buy_conv_req, sell_conv_req = 68, 48
 
-        # Car #1: SELL_DRIVER (Slot 1: open_position, Budget <= Rs.75k Pool — respects OI Wall Brake & Race Pace!)
-        sell_cool = 5.0 if getattr(self, "last_exit_reason", "") in ("STALL_PROFIT_HARVEST", "TRAILING_PROFIT_LOCK", "TARGET_2_HIT", "VWAP_FLIP_EXIT") else (45.0 if loss_streak >= 2 else 15.0)
+        # Car #1: SELL_DRIVER (Slot 1: open_position — respects user Car #1 ON/OFF toggle, 180s post-MANUAL_EXIT cooldown & Expiry Iron Fly guard!)
+        last_r1 = str(getattr(self, "last_exit_reason", "") or "")
+        if last_r1 == "MANUAL_EXIT":
+            sell_cool = 180.0
+        elif last_r1 in ("STALL_PROFIT_HARVEST", "TRAILING_PROFIT_LOCK", "TARGET_2_HIT", "VWAP_FLIP_EXIT"):
+            sell_cool = 5.0
+        elif loss_streak >= 2:
+            sell_cool = 45.0
+        else:
+            sell_cool = 15.0
         if self.state.get("demo_mode"):
             sell_cool = min(sell_cool, float(cfg.get("demo_cooldown_sec", 10)))
-        if self.state.get("open_position") is None and (not self.last_exit_ts or (now_ts - self.last_exit_ts) >= sell_cool):
+        if car1_on and self.state.get("open_position") is None and (not self.last_exit_ts or (now_ts - self.last_exit_ts) >= sell_cool):
             sell_avail = min(avail_cash, sell_cap)
             for conv_sc, s, ch_s, sp, vw, zp, inst, conv, iq in cand_list:
                 z = zp["z"]
                 mtf = self.mtf_trends.get(s)
                 al = mtf.get("alignment", "MIXED_SIDEWAYS") if mtf else "MIXED_SIDEWAYS"
+                is_exp_s = bool(self._evaluate_gap_expiry_shield_locked(s).get("is_expiry"))
                 # Trend-aligned Credit Sell (Bull Put / Bear Call) with OI Wall Brake
                 if sp > vw and conv_sc >= sell_conv_req and al != "STRONG_BEAR" and not inst["bull_trap"] and not iq["wall_block_bull"]:
                     pick_sp = self._pick_credit_spread(s, ch_s, "BULL_PUT", sell_avail, min_credit=16.0)
@@ -3766,7 +3810,7 @@ class PaperTradeEngine:
                         self.state["open_position"]["driver"] = "SELL_DRIVER"
                         avail_cash = float(self.state["cash"])
                         break
-                elif (self.state.get("demo_mode") or datetime.now().strftime("%H:%M") >= "09:45") and abs(z) < 0.55 and len([t for t in trades_today if "FLY" in str(t.get("contract", ""))]) < 4:
+                elif (self.state.get("demo_mode") or (datetime.now().strftime("%H:%M") >= "09:45" and not is_exp_s)) and abs(z) < 0.55 and len([t for t in trades_today if "FLY" in str(t.get("contract", ""))]) < 4:
                     fly = self._pick_iron_fly(s, ch_s, sell_avail)
                     if fly:
                         m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
@@ -3809,7 +3853,7 @@ class PaperTradeEngine:
                     if want_ce or want_pe:
                         ot = "CE" if want_ce else "PE"
                         ds_dir = "BULL_CALL" if want_ce else "BEAR_PUT"
-                        pick = self._pick_buy_strike_and_lots(s, ch_s, ot, buy_avail, min(buy_avail, float(cfg.get("gamma_budget_inr", 6500.0)) * 2.0))
+                        pick = self._pick_buy_strike_and_lots(s, ch_s, ot, buy_avail, min(buy_avail, float(cfg.get("gamma_budget_inr", 20000.0)) * 2.0))
                         if pick:
                             strike, ltp, qty, _ = pick
                             lot_q = self.lot_sizes[s]
@@ -3830,13 +3874,17 @@ class PaperTradeEngine:
         u2 = float(p2.get("unrealized_pnl", 0.0)) if p2 else 0.0
         pure_gamma_car2_lbl = bool(cfg.get("gamma_blast_enabled", True) and cfg.get("gamma_nifty_only", False))
         g_stat = str(getattr(self, "last_gamma_status", "SCANNING") or "SCANNING")
-        c1_st = f"{p1['contract']} ({u1:+.0f})" if p1 else f"SCAN SELL (Conv>={sell_conv_req})"
+        c1_st = (
+            f"{p1['contract']} ({u1:+.0f})" if p1
+            else ("OFFLINE (USER OFF)" if not car1_on else f"SCAN SELL (Conv>={sell_conv_req})")
+        )
         c2_st = f"{p2['contract']} ({u2:+.0f})" if p2 else (f"PURE GAMMA: {g_stat}" if pure_gamma_car2_lbl else f"SCAN BUY/GAMMA (Conv>={buy_conv_req})")
         top_conv = cand_list[0][0] if cand_list else 0
         top_sym = cand_list[0][1] if cand_list else primary_sym
-        radio = f"🎧 {pace_mode} [{top_traffic}] | Left Rs.{remaining:,.0f} (Floor +Rs.{day_floor:,.0f} | LossStrk {loss_streak}) | Top {top_sym} {top_conv}/100"
+        radio = f"🎧 {pace_mode} [{top_traffic}] | Car1={'ON' if car1_on else 'OFF'} | Left Rs.{remaining:,.0f} (Floor +Rs.{day_floor:,.0f} | LossStrk {loss_streak}) | Top {top_sym} {top_conv}/100"
         self.f1_telemetry = {
             "enabled": True,
+            "car1_sell_enabled": car1_on,
             "pace_mode": pace_mode,
             "radio_call": radio,
             "car1_status": c1_st,
@@ -3971,7 +4019,7 @@ class PaperTradeEngine:
                             ch_slot = self.latest_chains.get(op["symbol"]) or (chain if op["symbol"] == symbol else None)
                             if ch_slot:
                                 self._update_open_position_locked(ch_slot, op["symbol"], slot_key=sk)
-                    if self.state["config"].get("f1_team_enabled") and self.state.get("strategy_mode") == "AGY_QUANT":
+                    if self.state["config"].get("f1_team_enabled") and self.state.get("strategy_mode") in ("AGY_QUANT", "GAMMA_BLAST"):
                         self._evaluate_f1_team_locked(symbol)
                     else:
                         active_sym = self._maybe_auto_switch_symbol_locked(symbol)
@@ -4183,18 +4231,57 @@ class PaperTradeEngine:
             keep_sym = self.state.get("active_symbol", "NIFTY")
             keep_demo = self.state.get("demo_mode", False)
             keep_strat = self.state.get("strategy_mode", "HYBRID")
+            keep_cap = float(self.state.get("starting_capital", 75000.0))
+            keep_cfg = dict(self.state.get("config", {}))
             self._reset_state_preserving_audit_locked(keep_demo, keep_sym=keep_sym)
             self.state["strategy_mode"] = keep_strat
             if starting_capital is not None and float(starting_capital) >= 10000.0:
                 cap = round(float(starting_capital), 2)
                 self.state["starting_capital"] = cap
                 self.state["cash"] = cap
-                if cap >= 70000.0 or keep_strat == "SAFE_75K":
+                if keep_strat == "GAMMA_BLAST" and cap <= 60000.0:
+                    cfg = self.state["config"]
+                    cfg["gamma_blast_enabled"] = True
+                    cfg["gamma_nifty_only"] = bool(keep_cfg.get("gamma_nifty_only", True))
+                    cfg["auto_index_switch"] = False
+                    cfg["f1_team_enabled"] = bool(keep_cfg.get("f1_team_enabled", True))
+                    cfg["car1_sell_enabled"] = False
+                    cfg["selling_pool_inr"] = 0.0
+                    cfg["gamma_pool_inr"] = cap
+                    cfg["gamma_budget_inr"] = min(cap, float(keep_cfg.get("gamma_budget_inr", cap)))
+                    cfg["gamma_sl_pct"] = 18.0
+                    cfg["gamma_max_shots_day"] = int(keep_cfg.get("gamma_max_shots_day", 50))
+                    cfg["max_auto_trades_per_day"] = int(keep_cfg.get("max_auto_trades_per_day", 50))
+                    cfg["daily_profit_goal"] = float(keep_cfg.get("daily_profit_goal", 25000.0))
+                    cfg["max_daily_loss"] = float(keep_cfg.get("max_daily_loss", 15000.0))
+                    cfg["square_off_hhmm"] = str(keep_cfg.get("square_off_hhmm", "15:25"))
+                    cfg["day_ratchet_enabled"] = False
+                    cfg["custom_goal_lock"] = True
+                elif cap >= 70000.0 or keep_strat == "SAFE_75K":
                     self.state["strategy_mode"] = "SAFE_75K"
                     self.state["config"]["max_daily_loss"] = 2250.0
                     self.state["config"]["daily_profit_goal"] = 3750.0
                     self.state["config"]["custom_goal_lock"] = False
                     self.state["config"]["max_auto_trades_per_day"] = 6
+            elif keep_strat == "GAMMA_BLAST":
+                cfg = self.state["config"]
+                self.state["starting_capital"] = keep_cap
+                self.state["cash"] = keep_cap
+                cfg["gamma_blast_enabled"] = True
+                cfg["gamma_nifty_only"] = bool(keep_cfg.get("gamma_nifty_only", True))
+                cfg["f1_team_enabled"] = bool(keep_cfg.get("f1_team_enabled", True))
+                cfg["car1_sell_enabled"] = False
+                cfg["selling_pool_inr"] = 0.0
+                cfg["gamma_pool_inr"] = keep_cap
+                cfg["gamma_budget_inr"] = min(keep_cap, float(keep_cfg.get("gamma_budget_inr", keep_cap)))
+                cfg["gamma_sl_pct"] = 18.0
+                cfg["gamma_max_shots_day"] = int(keep_cfg.get("gamma_max_shots_day", 50))
+                cfg["max_auto_trades_per_day"] = int(keep_cfg.get("max_auto_trades_per_day", 50))
+                cfg["daily_profit_goal"] = float(keep_cfg.get("daily_profit_goal", 25000.0))
+                cfg["max_daily_loss"] = float(keep_cfg.get("max_daily_loss", 15000.0))
+                cfg["square_off_hhmm"] = str(keep_cfg.get("square_off_hhmm", "15:25"))
+                cfg["day_ratchet_enabled"] = False
+                cfg["custom_goal_lock"] = True
             self._save_state_locked()
             return self.get_snapshot_locked()
 
@@ -4270,48 +4357,135 @@ class PaperTradeEngine:
             self._save_state_locked()
             return self.get_snapshot_locked()
 
+    def set_car1_enabled(self, enabled: Optional[bool] = None) -> dict:
+        """Toggle Car #1 (Option Selling / Spread / Iron Fly Driver) ON or OFF without disrupting Gamma Car #2."""
+        with self.lock:
+            cfg = self.state.setdefault("config", {})
+            cur = bool(cfg.get("car1_sell_enabled", True))
+            new_val = (not cur) if enabled is None else bool(enabled)
+            cfg["car1_sell_enabled"] = new_val
+            if new_val and float(cfg.get("selling_pool_inr", 0.0)) <= 0.0:
+                cfg["selling_pool_inr"] = float(self.state.get("starting_capital", 50000.0))
+            if hasattr(self, "f1_telemetry") and isinstance(self.f1_telemetry, dict):
+                self.f1_telemetry["car1_sell_enabled"] = new_val
+                if not new_val and self.state.get("open_position") is None:
+                    self.f1_telemetry["car1_status"] = "OFFLINE (USER OFF)"
+            self._log_signal_locked(
+                f"🏎️ CAR #1 SELL DRIVER -> {'ONLINE (AUTO SELLING ENABLED)' if new_val else 'OFFLINE (GAMMA ONLY MODE)'}"
+            )
+            self._save_state_locked()
+            return self.get_snapshot_locked()
+
     def configure_gamma_blast(
         self,
         reset_trades: bool = False,
-        budget_inr: float = 5500.0,
+        budget_inr: Optional[float] = None,
         keep_quant: Optional[bool] = None,
         enable: Optional[bool] = None,
     ) -> dict:
-        """Activate GAMMA_BLAST standalone OR Duo Overlay alongside AGY_QUANT (Decay + Gamma Rocket)."""
+        """Activate GAMMA_BLAST standalone OR Duo Overlay alongside AGY_QUANT without clobbering existing 50k/20k budgets."""
         with self.lock:
             keep_f1 = bool(self.state["config"].get("f1_team_enabled", False))
             if reset_trades:
-                keep_sym = self.state.get("active_symbol", "SENSEX")
+                keep_sym = self.state.get("active_symbol", "NIFTY")
                 keep_demo = self.state.get("demo_mode", False)
-                keep_cap = float(self.state.get("starting_capital", 75000.0))
+                keep_cap = float(self.state.get("starting_capital", 50000.0))
+                prev_bgt = float(self.state["config"].get("gamma_budget_inr", keep_cap))
                 self._reset_state_preserving_audit_locked(keep_demo, keep_sym=keep_sym)
                 self.state["starting_capital"] = keep_cap
                 self.state["cash"] = keep_cap
+            else:
+                prev_bgt = float(self.state["config"].get("gamma_budget_inr", 20000.0))
             cfg = self.state["config"]
-            cfg["gamma_budget_inr"] = max(2000.0, min(25000.0, round(float(budget_inr), 2)))
+            max_cap = max(25000.0, float(self.state.get("starting_capital", 50000.0)))
+            req_bgt = prev_bgt if budget_inr is None else float(budget_inr)
+            cfg["gamma_budget_inr"] = max(2000.0, min(max_cap, round(req_bgt, 2)))
             cfg["gamma_sl_pct"] = 18.0
             duo = (self.state.get("strategy_mode") == "AGY_QUANT" or keep_f1) if keep_quant is None else bool(keep_quant)
             if duo:
-                self.state["strategy_mode"] = "AGY_QUANT"
                 if keep_f1:
                     cfg["f1_team_enabled"] = True
+                if self.state.get("strategy_mode") != "GAMMA_BLAST":
+                    self.state["strategy_mode"] = "AGY_QUANT"
                 new_en = (not bool(cfg.get("gamma_blast_enabled", False))) if enable is None else bool(enable)
                 cfg["gamma_blast_enabled"] = new_en
                 self._log_signal_locked(
-                    f"DUO MODE -> ⚛️ AGY_QUANT + ⚡ GAMMA_BLAST {'ON' if new_en else 'OFF'} "
+                    f"DUO MODE -> {'GAMMA_BLAST' if self.state['strategy_mode'] == 'GAMMA_BLAST' else 'AGY_QUANT'} + ⚡ GAMMA_BLAST {'ON' if new_en else 'OFF'} "
                     f"(Cap Rs.{self.state['starting_capital']:,.0f} | Gamma Budget Rs.{cfg['gamma_budget_inr']:,.0f})"
                 )
             else:
                 self.state["strategy_mode"] = "GAMMA_BLAST"
                 cfg["gamma_blast_enabled"] = True
+                cfg["car1_sell_enabled"] = False
                 cfg["gamma_max_shots_day"] = 50
                 cfg["max_auto_trades_per_day"] = 50
                 cfg["gamma_cooldown_sec"] = 60.0
                 cfg["live_cooldown_sec"] = 45
                 cfg["square_off_hhmm"] = "15:25"
                 self._log_signal_locked(
-                    f"PROFILE APPLIED -> ⚡ GAMMA_BLAST Standalone (Budget Rs.{cfg['gamma_budget_inr']:,.0f}/Shot | 50 Shots/Day | T1->T2 Profit Lock | Till 15:25)"
+                    f"PROFILE APPLIED -> ⚡ GAMMA_BLAST Standalone (Budget Rs.{cfg['gamma_budget_inr']:,.0f}/Shot | Car1=OFF | 50 Shots/Day | T1->T2 Profit Lock | Till 15:25)"
                 )
+            self._save_state_locked()
+            return self.get_snapshot_locked()
+
+    def configure_gamma_50k(
+        self,
+        reset_trades: bool = True,
+        capital: float = 50000.0,
+        budget_inr: float = 50000.0,
+        daily_goal: float = 25000.0,
+        max_daily_loss: float = 15000.0,
+        max_entries: int = 50,
+        car1_sell_enabled: bool = False,
+        gamma_nifty_only: bool = True,
+        square_off_hhmm: str = "15:25",
+    ) -> dict:
+        """Wed/Thu Pure Gamma Recovery Setup: Rs.50,000 Base Capital, Max Affordable Lots (96% cash cap), Car #1 Sell OFF."""
+        cap = max(10000.0, round(float(capital), 2))
+        bgt = max(2000.0, min(cap, round(float(budget_inr), 2)))
+        max_e = max(10, min(100, int(max_entries)))
+        with self.lock:
+            if reset_trades:
+                self._reset_state_preserving_audit_locked(bool(self.state.get("demo_mode", False)), keep_sym="NIFTY")
+                self.state["cash"] = cap
+            else:
+                realized = float(self.state.get("realized_pnl", 0.0))
+                locked_cost = sum(float(self.state[k]["cost"]) for k in ("open_position", "open_position_2") if self.state.get(k))
+                self.state["cash"] = round(cap + realized - locked_cost, 2)
+            self.state["active_symbol"] = "NIFTY"
+            self.state["starting_capital"] = cap
+            self.state["strategy_mode"] = "GAMMA_BLAST"
+            cfg = self.state["config"]
+            cfg["gamma_blast_enabled"] = True
+            cfg["gamma_nifty_only"] = bool(gamma_nifty_only)
+            cfg["auto_index_switch"] = False
+            cfg["f1_team_enabled"] = True
+            cfg["car1_sell_enabled"] = bool(car1_sell_enabled)
+            cfg["selling_pool_inr"] = cap if car1_sell_enabled else 0.0
+            cfg["gamma_pool_inr"] = cap
+            cfg["gamma_budget_inr"] = bgt
+            cfg["gamma_sl_pct"] = 18.0
+            cfg["gamma_max_shots_day"] = max_e
+            cfg["max_auto_trades_per_day"] = max_e
+            cfg["gamma_cooldown_sec"] = 60.0
+            cfg["live_cooldown_sec"] = 45
+            cfg["square_off_hhmm"] = str(square_off_hhmm)
+            cfg["daily_profit_goal"] = round(float(daily_goal), 2)
+            cfg["max_daily_loss"] = round(float(max_daily_loss), 2)
+            cfg["day_ratchet_enabled"] = False
+            cfg["day_profit_peak_inr"] = 0.0
+            cfg["day_ratchet_floor_inr"] = 0.0
+            cfg["day_milestone_tier"] = 0
+            cfg["custom_goal_lock"] = True
+            if hasattr(self, "f1_telemetry") and isinstance(self.f1_telemetry, dict):
+                self.f1_telemetry["enabled"] = True
+                self.f1_telemetry["car1_sell_enabled"] = bool(car1_sell_enabled)
+                self.f1_telemetry["car1_status"] = "OFFLINE (USER OFF)" if not car1_sell_enabled else "SCAN SELL"
+            self._log_signal_locked(
+                f"⚡ PURE GAMMA 50K -> Cap Rs.{cap:,.0f} | Max-Lot Budget Rs.{bgt:,.0f} (96% eff) | "
+                f"Car #1={'ON' if car1_sell_enabled else 'OFFLINE'} | Goal +Rs.{cfg['daily_profit_goal']:,.0f} | "
+                f"SL -Rs.{cfg['max_daily_loss']:,.0f} | {max_e} Shots | {'NIFTY ONLY' if gamma_nifty_only else 'ALL'} | Till {square_off_hhmm} IST"
+            )
             self._save_state_locked()
             return self.get_snapshot_locked()
 
@@ -4343,6 +4517,8 @@ class PaperTradeEngine:
             cfg["gamma_nifty_only"] = True
             cfg["auto_index_switch"] = False
             cfg["f1_team_enabled"] = False
+            cfg["car1_sell_enabled"] = False
+            cfg["selling_pool_inr"] = 0.0
             cfg["gamma_pool_inr"] = cap
             cfg["gamma_budget_inr"] = bgt
             cfg["gamma_sl_pct"] = 18.0
@@ -4356,7 +4532,7 @@ class PaperTradeEngine:
             cfg["day_ratchet_enabled"] = False
             cfg["custom_goal_lock"] = True
             self._log_signal_locked(
-                f"⚡ NIFTY EXPIRY GAMMA 25K -> Cap Rs.{cap:,.0f} | Max-Lot Budget Rs.{bgt:,.0f} | {max_e} Entries | NIFTY ONLY | Till 15:25 IST"
+                f"⚡ NIFTY EXPIRY GAMMA -> Cap Rs.{cap:,.0f} | Max-Lot Budget Rs.{bgt:,.0f} | {max_e} Entries | NIFTY ONLY | Till 15:25 IST"
             )
             self._save_state_locked()
             return self.get_snapshot_locked()
@@ -4366,14 +4542,14 @@ class PaperTradeEngine:
         reset_trades: bool = True,
         capital: float = 100000.0,
         gamma_pool: float = 25000.0,
-        gamma_shot_budget: float = 6500.0,
-        daily_goal: float = 7500.0,
+        gamma_shot_budget: float = 20000.0,
+        daily_goal: float = 25000.0,
         max_daily_loss: float = 15000.0,
-        max_entries: int = 25,
+        max_entries: int = 50,
         auto_index_switch: bool = True,
         f1_team_enabled: bool = True,
-        gamma_nifty_only: bool = False,
-        square_off_hhmm: str = "15:24",
+        gamma_nifty_only: bool = True,
+        square_off_hhmm: str = "15:25",
         gamma_max_shots_day: Optional[int] = None,
     ) -> dict:
         """Weekly Rs.1,00,000 F1 Multi-Agent Team: Car #1 Sell (75k) + Car #2 Buy/Gamma (25k) + Agent #3 Race Engineer."""
@@ -4413,6 +4589,7 @@ class PaperTradeEngine:
             cfg["day_ratchet_date"] = datetime.now().strftime("%Y-%m-%d")
             cfg["auto_index_switch"] = bool(auto_index_switch)
             cfg["f1_team_enabled"] = bool(f1_team_enabled)
+            cfg["car1_sell_enabled"] = True
             cfg["trailing_lock_enabled"] = True
             cfg["trailing_lock_trigger_inr"] = 420.0
             cfg["trailing_lock_min_floor_inr"] = 220.0
@@ -4613,6 +4790,7 @@ class PaperTradeEngine:
             "active_symbol": sym,
             "strategy_mode": self.state.get("strategy_mode", "HYBRID"),
             "gamma_blast_enabled": bool(self.state.get("config", {}).get("gamma_blast_enabled", False)),
+            "car1_sell_enabled": bool(self.state.get("config", {}).get("car1_sell_enabled", True)),
             "lot_size": self.lot_sizes[sym],
             "lot_sizes": self.lot_sizes,
             "auto_trade_enabled": bool(self.state.get("auto_trade_enabled", False)),

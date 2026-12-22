@@ -1110,8 +1110,8 @@ def test_one_lakh_pro_split_profile() -> None:
             assert s1l["gamma_blast_enabled"] is True
             assert s1l["config"]["selling_pool_inr"] == 75000.0
             assert s1l["config"]["gamma_pool_inr"] == 25000.0
-            assert s1l["config"]["gamma_budget_inr"] == 6500.0
-            assert s1l["config"]["daily_profit_goal"] == 7500.0
+            assert s1l["config"]["gamma_budget_inr"] == 20000.0
+            assert s1l["config"]["daily_profit_goal"] == 25000.0
             assert s1l["config"]["max_daily_loss"] == 15000.0
             assert s1l["config"]["f1_team_enabled"] is True
             assert s1l["compounding"]["lot_multiplier"] == 1
@@ -1257,7 +1257,7 @@ def test_three_agent_profit_safety_skills() -> None:
             assert eng.state["auto_trade_enabled"] is True
             assert eng.state["config"]["auto_index_switch"] is True
             assert eng.state["config"]["f1_team_enabled"] is True
-            assert eng.state["config"]["daily_profit_goal"] == 7500.0
+            assert eng.state["config"]["daily_profit_goal"] == 25000.0
             assert eng.state["config"]["max_daily_loss"] == 15000.0
             assert eng.state["config"]["gamma_pool_inr"] == 25000.0
             eng.configure_one_lakh_pro(reset_trades=True, daily_goal=5000.0, max_daily_loss=5000.0)
@@ -1328,7 +1328,7 @@ def test_f1_three_agent_pitwall_team() -> None:
             paper_engine.STATE_FILE = Path(tmp) / "state_f1.json"
             paper_engine.TRADES_CSV = Path(tmp) / "trades_f1.csv"
             eng = paper_engine.PaperTradeEngine(demo_mode=True)
-            s1 = eng.configure_one_lakh_pro(reset_trades=True)
+            s1 = eng.configure_one_lakh_pro(reset_trades=True, daily_goal=7500.0)
             assert s1["wallet"]["daily_profit_goal"] == 7500.0
             assert s1["config"]["max_daily_loss"] == 15000.0
             assert s1["config"]["f1_team_enabled"] is True
@@ -1847,6 +1847,208 @@ def test_f1_racecraft_driver_iq_and_25k_milestones() -> None:
                 os.environ[k] = v
 
 
+def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
+    """Verify Wed/Thu GAMMA_50K max-lot mode, Car #1 ON/OFF toggle, zero hardcoded downgrades, warmup msg, TARGET_1_HALF charges, midday unlock & UI audit."""
+    import os
+    import time as _t
+    import json
+    import threading
+    import urllib.request
+    from datetime import datetime as _dt
+    from http.server import ThreadingHTTPServer
+
+    orig_state, orig_csv = paper_engine.STATE_FILE, paper_engine.TRADES_CSV
+    orig_dt_cls = paper_engine.datetime
+    env_keys = (
+        "DEFAULT_PROFILE", "GAMMA_CAPITAL", "GAMMA_SHOT_BUDGET", "CAR1_SELL_ENABLED",
+        "GAMMA_NIFTY_ONLY", "DAILY_GOAL", "MAX_DAILY_LOSS", "MAX_ENTRIES", "SQUARE_OFF_HHMM", "AUTO_TRADE_ON_BOOT",
+    )
+    orig_env = {k: os.environ.get(k) for k in env_keys}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            paper_engine.STATE_FILE = Path(tmp) / "state_g50.json"
+            paper_engine.TRADES_CSV = Path(tmp) / "trades_g50.csv"
+
+            # 1) Simulate stale blank 1L_PRO reset state (like Tuesday 15:25:53) -> DEFAULT_PROFILE=GAMMA_50K MUST upgrade cleanly!
+            paper_engine.STATE_FILE.write_text(json.dumps({
+                "starting_capital": 100000.0, "cash": 100000.0, "strategy_mode": "AGY_QUANT",
+                "auto_trade_enabled": False, "closed_trades": [], "open_position": None, "open_position_2": None,
+                "config": {"gamma_budget_inr": 6500.0, "daily_profit_goal": 7500.0, "car1_sell_enabled": True},
+            }), encoding="utf-8")
+            os.environ["DEFAULT_PROFILE"] = "GAMMA_50K"
+            os.environ["GAMMA_CAPITAL"] = "50000"
+            os.environ["GAMMA_SHOT_BUDGET"] = "50000"
+            os.environ["CAR1_SELL_ENABLED"] = "0"
+            os.environ["GAMMA_NIFTY_ONLY"] = "1"
+            os.environ["DAILY_GOAL"] = "25000"
+            os.environ["MAX_DAILY_LOSS"] = "15000"
+            os.environ["MAX_ENTRIES"] = "50"
+            os.environ["SQUARE_OFF_HHMM"] = "15:25"
+            os.environ["AUTO_TRADE_ON_BOOT"] = "1"
+
+            eng = paper_engine.PaperTradeEngine(demo_mode=False)
+            assert eng.state["starting_capital"] == 50000.0
+            assert eng.state["cash"] == 50000.0
+            assert eng.state["strategy_mode"] == "GAMMA_BLAST"
+            assert eng.state["auto_trade_enabled"] is True
+            assert eng.state["config"]["gamma_pool_inr"] == 50000.0
+            assert eng.state["config"]["gamma_budget_inr"] == 50000.0
+            assert eng.state["config"]["car1_sell_enabled"] is False
+            assert eng.state["config"]["f1_team_enabled"] is True
+            assert eng.state["config"]["gamma_nifty_only"] is True
+            assert eng.state["config"]["daily_profit_goal"] == 25000.0
+            assert eng.state["config"]["max_daily_loss"] == 15000.0
+            assert eng.state["config"]["max_auto_trades_per_day"] == 50
+            assert eng.state["config"]["square_off_hhmm"] == "15:25"
+
+            # 2) Max affordable lots inside Rs.50,000 (96% eff_budget = Rs.48,000 -> Rs.30 x 65 = Rs.1,950/lot -> 24 lots = Rs.46,800!)
+            ch_50k = {
+                "spotLtp": 25400.0,
+                "pcr": 1.15,
+                "maxPutOiStrike": 25200,
+                "maxCallOiStrike": 25700,
+                "strikes": [
+                    {"strike": 25400, "callLtp": 30.0, "putLtp": 32.0, "callOiChg": -80000, "putOiChg": 120000},
+                ],
+            }
+            pick = eng._pick_gamma_blast_strike("NIFTY", ch_50k, "CE", 50000.0, budget=50000.0, z_score=0.9)
+            assert pick is not None and pick[3] == 24 and pick[2] == 24 * 65 and round(pick[1] * pick[2], 2) == 46800.0
+
+            # 3) Reset & GAMMA toggle MUST preserve Rs.50,000 budget (never downgrade to Rs.5,500 / Rs.6,500!)
+            g_tog = eng.configure_gamma_blast(reset_trades=False, budget_inr=None, keep_quant=True, enable=True)
+            assert g_tog["config"]["gamma_budget_inr"] == 50000.0
+            assert g_tog["strategy_mode"] == "GAMMA_BLAST"
+            g_rst = eng.reset_wallet(starting_capital=50000.0)
+            assert g_rst["starting_capital"] if "starting_capital" in g_rst else g_rst["wallet"]["starting_capital"] == 50000.0
+            assert g_rst["config"]["gamma_budget_inr"] == 50000.0
+            assert g_rst["config"]["car1_sell_enabled"] is False
+            assert g_rst["strategy_mode"] == "GAMMA_BLAST"
+
+            # 4) HTTP /api/car1, /api/gamma50k, /api/gamma & Telegram commands (/gamma50k, /car1_off, /car1_on, /gamma)
+            eng.notifier._get_creds = lambda: ("", "")
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), paper_server.make_handler(eng, {"pc": "http://127.0.0.1", "mobile": "http://127.0.0.1"}))
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                def _post(path, payload):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with opener.open(req, timeout=5) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                r_c1_on = _post("/api/car1", {"enabled": True})
+                assert r_c1_on["car1_sell_enabled"] is True and r_c1_on["config"]["selling_pool_inr"] == 50000.0
+                r_c1_off = _post("/api/car1", {"enabled": False})
+                assert r_c1_off["car1_sell_enabled"] is False
+                assert "OFFLINE" in r_c1_off["f1_telemetry"]["car1_status"]
+                r_g50 = _post("/api/gamma50k", {"reset_trades": True})
+                assert r_g50["wallet"]["starting_capital"] == 50000.0 and r_g50["config"]["gamma_budget_inr"] == 50000.0
+                r_gt = _post("/api/gamma", {"reset_trades": False, "keep_quant": True, "enable": True})
+                assert r_gt["config"]["gamma_budget_inr"] == 50000.0
+
+                assert "PURE GAMMA 50K" in paper_server.handle_telegram_command(eng, "https://cloud.test", "/gamma50k")
+                assert "OFFLINE" in paper_server.handle_telegram_command(eng, "https://cloud.test", "/car1_off")
+                assert "ONLINE" in paper_server.handle_telegram_command(eng, "https://cloud.test", "/car1_on")
+                paper_server.handle_telegram_command(eng, "https://cloud.test", "/car1_off")
+                rep_g = paper_server.handle_telegram_command(eng, "https://cloud.test", "/gamma")
+                assert "50,000" in rep_g and "-18%" in rep_g
+                rep_st = paper_server.handle_telegram_command(eng, "https://cloud.test", "/status")
+                assert "Car1: OFF" in rep_st
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 5) Car #1 OFF strictly blocks selling even on perfect spread setup + Single-index NIFTY isolation from SENSEX chop!
+            class _Fixed1230(_dt):
+                @classmethod
+                def now(cls, tz=None):
+                    return _dt(2026, 12, 23, 12, 30, 0)
+
+            paper_engine.datetime = _Fixed1230
+            orig_open = eng.is_live_market_open
+            eng.is_live_market_open = lambda *a, **kw: True
+            try:
+                with eng.lock:
+                    eng.state["auto_trade_enabled"] = True
+                    eng.state["config"]["car1_sell_enabled"] = False
+                    eng.mtf_trends["NIFTY"] = {"alignment": "STRONG_BEAR"}
+                    eng.mtf_trends["SENSEX"] = {"alignment": "MIXED_SIDEWAYS"}
+                    eng.vwap_acc["NIFTY"] = {"num": 25500.0, "den": 1.0, "last_spot": 25430.0, "val": 25500.0}
+                    eng.vwap_acc["SENSEX"] = {"num": 83000.0, "den": 1.0, "last_spot": 83000.0, "val": 83000.0}
+                    eng.spot_histories["SENSEX"].clear()
+                    eng.spot_histories["SENSEX"].extend([{"ts": _t.time() - 10 * i, "time": "12:30", "spot": 83000.0, "vwap": 83000.0, "pcr": 1.0} for i in range(6)])
+                    eng.latest_chains["SENSEX"] = {"spotLtp": 83000.0, "pcr": 1.0, "strikes": [{"strike": 83000, "callLtp": 100.0, "putLtp": 100.0}]}
+                    eng.spot_histories["NIFTY"].clear()
+                    now_ep = _t.time()
+                    # Short warmup burst (2 ticks) -> must log GAMMA WARMUP, NEVER "Range 0 > 48"!
+                    eng.spot_histories["NIFTY"].append({"ts": now_ep - 5.0, "time": "12:29", "spot": 25480.0, "vwap": 25500.0, "pcr": 0.9})
+                    eng.spot_histories["NIFTY"].append({"ts": now_ep - 1.0, "time": "12:30", "spot": 25440.0, "vwap": 25500.0, "pcr": 0.85})
+                    ch_mid = {
+                        "spotLtp": 25440.0, "pcr": 0.80, "maxPutOiStrike": 25200, "maxCallOiStrike": 25600,
+                        "strikes": [
+                            {"strike": 25400, "callLtp": 80.0, "putLtp": 35.0, "callOiChg": 18000000, "putOiChg": 4000000},
+                            {"strike": 25450, "callLtp": 55.0, "putLtp": 55.0, "callOiChg": 22000000, "putOiChg": 5000000},
+                            {"strike": 25500, "callLtp": 35.0, "putLtp": 90.0, "callOiChg": 25000000, "putOiChg": 5000000},
+                        ],
+                    }
+                    eng.latest_chains["NIFTY"] = ch_mid
+                    assert eng._try_gamma_blast_signal_locked(
+                        "NIFTY", ch_mid, list(eng.spot_histories["NIFTY"]), 25440.0, 25480.0, False, True, 25500.0, eng.state["config"], eng.state["metrics"], standalone=True
+                    ) is False
+                    assert "GAMMA WARMUP" in eng.last_gamma_status and "Range 0" not in eng.last_gamma_status
+
+                    # Midday 12:30 STRONG_BEAR trend with Mini-Flag compression MUST unlock & fire PE Gamma while Car #1 stays NONE!
+                    eng.spot_histories["NIFTY"].clear()
+                    for k in range(6):
+                        eng.spot_histories["NIFTY"].append({"ts": now_ep - 180 + k * 25, "time": "12:28", "spot": 25465.0 + (k % 2) * 8.0, "vwap": 25500.0, "pcr": 0.8})
+                    eng.spot_histories["NIFTY"].append({"ts": now_ep, "time": "12:30", "spot": 25440.0, "vwap": 25500.0, "pcr": 0.78})
+                    eng._evaluate_f1_team_locked("NIFTY")
+                    assert eng.state["open_position"] is None, "Car #1 MUST remain empty when car1_sell_enabled=False"
+                    assert "OFFLINE" in eng.f1_telemetry["car1_status"]
+                    assert eng.state["open_position_2"] is not None and eng.state["open_position_2"]["kind"] == "GAMMA_BLAST"
+                    assert eng.f1_telemetry["driver_iq"]["allow_mini_flag"] is True
+
+                    # 6) Standard BUY_OPTION TARGET_1_HALF deducts real Kotak charges + slippage (> 0)
+                    eng._append_trade_csv = lambda row: None
+                    eng.state["open_position"] = {
+                        "id": "PT-TEST-CHG", "kind": "BUY_OPTION", "date": eng.state["last_trade_date"], "symbol": "NIFTY",
+                        "contract": "NIFTY 25450 CE", "strike": 25450, "opt_type": "CE", "qty": 130, "lot_size": 65, "lots": 2,
+                        "entry_time": "12:30:00", "entry_ltp": 50.0, "current_ltp": 50.0, "peak_ltp": 50.0,
+                        "sl_ltp": 40.0, "target1_ltp": 60.0, "target2_ltp": 75.0, "target_ltp": 75.0,
+                        "t1_hit": False, "trail_active": False, "cost": 6500.0, "mode": "MANUAL", "deduct_charges": True,
+                    }
+                    eng._update_open_position_locked({"spotLtp": 25480.0, "strikes": [{"strike": 25450, "callLtp": 62.0}]}, "NIFTY", slot_key="open_position")
+                    t1_row = eng.state["closed_trades"][0]
+                    assert t1_row["exit_reason"] == "TARGET_1_HALF"
+                    assert float(t1_row["charges"]) > 0.0 and float(t1_row["slippage_inr"]) > 0.0
+                    assert float(t1_row["pnl"]) < float(t1_row["gross_pnl"])
+            finally:
+                paper_engine.datetime = orig_dt_cls
+                eng.is_live_market_open = orig_open
+
+            # 7) Static Dashboard Audit: zero legacy 5500/6500/7500/25 downgrade payloads + Car #1 & GAMMA 50K buttons present!
+            html = (Path(paper_engine.__file__).resolve().parent / "paper_dashboard.html").read_text(encoding="utf-8")
+            for forbidden in ("budget: 5500", "gamma_shot_budget: 6500", "daily_goal: 7500", "max_entries: 25"):
+                assert forbidden not in html, f"Forbidden hardcoded legacy value left in dashboard: {forbidden}"
+            for required in ("/api/gamma50k", "/api/car1", "applyGamma50k", "toggleCar1", "btnCar1Toggle", "btnStratGamma50k"):
+                assert required in html, f"Missing required UI hook in dashboard: {required}"
+    finally:
+        paper_engine.STATE_FILE = orig_state
+        paper_engine.TRADES_CSV = orig_csv
+        paper_engine.datetime = orig_dt_cls
+        for k, v in orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 if __name__ == "__main__":
     test_healthcheck_and_lot_sizes()
     test_t1_t2_daily_goal_and_telegram_alerts()
@@ -1866,4 +2068,5 @@ if __name__ == "__main__":
     test_nifty_cvd_chart_and_half_hourly_schedule()
     test_anti_machine_gun_quote_glitch_and_audit_ledger()
     test_f1_racecraft_driver_iq_and_25k_milestones()
+    test_gamma_50k_car1_toggle_and_regression_fixes()
     print("ALL TESTS PASSED")

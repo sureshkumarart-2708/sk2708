@@ -50,6 +50,8 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
             "/cvd - Send NIFTY Supply/Demand + CVD Chart PNG\n"
             "/morning - Today S/R, EOD Max Zone & M/W Patterns\n"
             "/quant - Activate Antigravity AGY_QUANT Engine\n"
+            "/gamma50k - Activate Rs.50,000 Pure Gamma Mode (Car #1 OFF)\n"
+            "/car1_off | /car1_on - Turn Car #1 Option Sell OFF / ON\n"
             "/safe75k - Apply Rs.75,000 Safe Selling Profile\n"
             "/compound - Daily Auto-Compounding Status & Lot Tier\n"
             "/summary - Daily P&L & 30D Strategy Leaderboard\n"
@@ -131,13 +133,31 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
 
     if cmd in ("/gamma", "/gamma_blast"):
         parts = raw_text.strip().split()
-        bgt = float(parts[1]) if (len(parts) > 1 and parts[1].replace(".", "", 1).isdigit()) else 5500.0
-        gb = engine.configure_gamma_blast(reset_trades=False, budget_inr=bgt)
+        bgt = float(parts[1]) if (len(parts) > 1 and parts[1].replace(".", "", 1).isdigit()) else None
+        gb = engine.configure_gamma_blast(reset_trades=False, budget_inr=bgt, enable=True)
         return (
             f"⚡ GAMMA_BLAST Hunter Activated! ({gb['active_symbol']})\n"
-            f"Budget/Shot: Rs.{gb['config'].get('gamma_budget_inr', 5500):,.0f} | Micro SL: -{gb['config'].get('gamma_sl_pct', 32):.0f}%\n"
-            f"Engine: Volatility Squeeze + VWAP + OI Short-Covering -> Uncapped 2x-5x Rocket Trail!"
+            f"Budget/Shot: Rs.{gb['config'].get('gamma_budget_inr', 50000):,.0f} | Micro SL: -{gb['config'].get('gamma_sl_pct', 18):.0f}%\n"
+            f"Car #1 Sell: {'ON' if gb.get('car1_sell_enabled') else 'OFFLINE'} | T1 (+30%) Partial + 1.25x Lock -> T2 (2x+) Trail!"
         )
+
+    if cmd in ("/gamma50k", "/gamma_50k"):
+        g50 = engine.configure_gamma_50k(reset_trades=True)
+        return (
+            f"⚡ PURE GAMMA 50K ACTIVE! (NIFTY ONLY)\n"
+            f"Capital: Rs.{g50['wallet']['starting_capital']:,.0f} | Max-Lot Budget: Rs.{g50['config']['gamma_budget_inr']:,.0f} (96% eff)\n"
+            f"Car #1 Sell: {'ON' if g50.get('car1_sell_enabled') else 'OFFLINE'} | SL: -{g50['config'].get('gamma_sl_pct', 18):.0f}% | Max {g50['config']['gamma_max_shots_day']} Shots\n"
+            f"Goal +Rs.{g50['config']['daily_profit_goal']:,.0f} | Risk Lock -Rs.{g50['config']['max_daily_loss']:,.0f} | Till {g50['config']['square_off_hhmm']} IST"
+            + (f"\n🌐 Cloud Dashboard: {mobile_url}" if mobile_url else "")
+        )
+
+    if cmd in ("/car1_off",):
+        s_c = engine.set_car1_enabled(False)
+        return f"🔴 Car #1 Sell Driver -> OFFLINE (Gamma Only Mode | Cap Rs.{s_c['wallet']['starting_capital']:,.0f})"
+
+    if cmd in ("/car1_on",):
+        s_c = engine.set_car1_enabled(True)
+        return f"🟢 Car #1 Sell Driver -> ONLINE (Auto Selling Re-Enabled | Cap Rs.{s_c['wallet']['starting_capital']:,.0f})"
 
     if cmd in ("/quant", "/agy_quant"):
         parts = raw_text.strip().split()
@@ -246,7 +266,7 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
     return (
         f"📊 AGENT LIVE STATUS ({'ON' if ag['running'] else 'PAUSED'})\n"
         f"🏁 {snap.get('f1_telemetry', {}).get('pace_mode', 'F1')}: {snap.get('f1_telemetry', {}).get('radio_call', '--')}\n"
-        f"Symbol: {snap['active_symbol']} | Mode: {snap['strategy_mode']} ({'DEMO' if snap['demo_mode'] else 'LIVE'})\n"
+        f"Symbol: {snap['active_symbol']} | Mode: {snap['strategy_mode']} ({'DEMO' if snap['demo_mode'] else 'LIVE'}) | Car1: {'ON' if snap.get('car1_sell_enabled', True) else 'OFF'}\n"
         f"⚡ Conviction: {snap.get('quant_regime', {}).get('conviction_score', 0)}/100 ({snap.get('quant_regime', {}).get('conviction_verdict', '--')}) | VWAP: {snap.get('vwap', '--')} ({snap.get('vwap_bias', '--')})\n"
         f"Phase: {ag['phase']}\n"
         f"Scans: {ag['scans_total']} | Signals: {ag['signals_detected']} | Executed: {ag['entries_executed']} | Skipped: {ag['skipped_signals']}\n"
@@ -409,8 +429,37 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                 self._send_json(200, {"ok": ok, "message": msg, "state": engine.get_snapshot()})
                 return
 
+            if self.path == "/api/car1":
+                en = data.get("enabled") if "enabled" in data else None
+                snap = engine.set_car1_enabled(enabled=en)
+                self._send_json(200, snap)
+                return
+
+            if self.path == "/api/gamma50k":
+                snap = engine.configure_gamma_50k(
+                    reset_trades=bool(data.get("reset_trades", True)),
+                    capital=float(data.get("capital", os.getenv("GAMMA_CAPITAL", "50000")) or 50000.0),
+                    budget_inr=float(data.get("budget", os.getenv("GAMMA_SHOT_BUDGET", "50000")) or 50000.0),
+                    daily_goal=float(data.get("daily_goal", os.getenv("DAILY_GOAL", "25000")) or 25000.0),
+                    max_daily_loss=float(data.get("max_daily_loss", os.getenv("MAX_DAILY_LOSS", "15000")) or 15000.0),
+                    max_entries=int(data.get("max_entries", os.getenv("MAX_ENTRIES", "50")) or 50),
+                    car1_sell_enabled=bool(data.get("car1_sell_enabled", False)),
+                    gamma_nifty_only=bool(data.get("gamma_nifty_only", True)),
+                    square_off_hhmm=str(data.get("square_off_hhmm", os.getenv("SQUARE_OFF_HHMM", "15:25")) or "15:25"),
+                )
+                self._send_json(200, snap)
+                return
+
             if self.path == "/api/gamma":
-                if data.get("expiry_25k"):
+                if data.get("expiry_50k"):
+                    snap = engine.configure_gamma_50k(
+                        reset_trades=bool(data.get("reset_trades", True)),
+                        capital=float(data.get("capital", 50000.0) or 50000.0),
+                        budget_inr=float(data.get("budget", 50000.0) or 50000.0),
+                        max_entries=int(data.get("max_entries", 50) or 50),
+                        car1_sell_enabled=bool(data.get("car1_sell_enabled", False)),
+                    )
+                elif data.get("expiry_25k"):
                     snap = engine.configure_gamma_25k_expiry(
                         reset_trades=bool(data.get("reset_trades", True)),
                         capital=float(data.get("capital", 25000.0) or 25000.0),
@@ -418,9 +467,10 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                         max_entries=int(data.get("max_entries", 50) or 50),
                     )
                 else:
+                    req_bgt = float(data["budget"]) if data.get("budget") is not None else None
                     snap = engine.configure_gamma_blast(
                         reset_trades=bool(data.get("reset_trades", False)),
-                        budget_inr=float(data.get("budget", 20000.0) or 20000.0),
+                        budget_inr=req_bgt,
                         keep_quant=data.get("keep_quant") if "keep_quant" in data else None,
                         enable=data.get("enable") if "enable" in data else None,
                     )
@@ -465,7 +515,7 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                     capital=float(data.get("capital", 100000.0) or 100000.0),
                     gamma_pool=float(data.get("gamma_pool", 25000.0) or 25000.0),
                     gamma_shot_budget=float(data.get("gamma_shot_budget", 20000.0) or 20000.0),
-                    daily_goal=float(data.get("daily_goal", 7500.0) or 7500.0),
+                    daily_goal=float(data.get("daily_goal", 25000.0) or 25000.0),
                     max_daily_loss=float(data.get("max_daily_loss", 15000.0) or 15000.0),
                     max_entries=int(data.get("max_entries", 50) or 50),
                     auto_index_switch=bool(data.get("auto_index_switch", True)),
