@@ -1239,7 +1239,7 @@ class PaperTradeEngine:
         climax_bull = bool(z_sc > 2.30 and dist_vwap >= climax_pts and not (z_sc <= 5.0 and ce_unwinding))
         climax_bear = bool(z_sc < -2.30 and dist_vwap >= climax_pts and not (z_sc >= -5.0 and pe_unwinding))
 
-        # Skill C: Same-day Supply/Demand Zone + CVD Alignment (NIFTY, auto-populated every 30 mins)
+        # Skill C: Same-day Supply/Demand Zone + CVD Alignment (fixed substring match for 'BEARISH SELL FLOW' / 'BULLISH BUY FLOW'!)
         cvd_warn_bull = False
         cvd_warn_bear = False
         cvd_note = "CVD_WAIT"
@@ -1247,25 +1247,28 @@ class PaperTradeEngine:
         today = datetime.now().strftime("%Y-%m-%d")
         if symbol == "NIFTY" and snap_cvd and str(snap_cvd.get("generated_at", ""))[:10] == today:
             bias = str(snap_cvd.get("cvd_bias") or "").upper()
+            dec_code = str(snap_cvd.get("decision_code") or "").upper()
+            is_bear_flow = ("BEAR" in bias) or ("SELLERS" in dec_code) or (dec_code == "PE_SIDE_BIAS")
+            is_bull_flow = ("BULL" in bias) or ("BUYERS" in dec_code) or (dec_code == "CE_SIDE_BIAS")
             try:
                 sup_lo, sup_hi = (float(x) for x in str(snap_cvd.get("supply_zone", "")).split("-"))
-                if (sup_lo - 15.0) <= spot_now <= (sup_hi + 10.0) and bias == "BEARISH" and not ce_unwinding:
+                if (sup_lo - 15.0) <= spot_now <= (sup_hi + 10.0) and is_bear_flow and not ce_unwinding:
                     cvd_warn_bull = True
                     cvd_note = "SUPPLY+BEAR_CVD"
             except Exception:
                 pass
             try:
                 dem_lo, dem_hi = (float(x) for x in str(snap_cvd.get("demand_zone", "")).split("-"))
-                if (dem_lo - 10.0) <= spot_now <= (dem_hi + 15.0) and bias == "BULLISH" and not pe_unwinding:
+                if (dem_lo - 10.0) <= spot_now <= (dem_hi + 15.0) and is_bull_flow and not pe_unwinding:
                     cvd_warn_bear = True
                     cvd_note = "DEMAND+BULL_CVD"
             except Exception:
                 pass
             if cvd_note == "CVD_WAIT" and bias:
-                if (conv.get("direction") == "BULL" and bias == "BULLISH") or (conv.get("direction") == "BEAR" and bias == "BEARISH"):
-                    cvd_note = f"CVD_ALIGNED_{bias}"
+                if (conv.get("direction") == "BULL" and is_bull_flow and not is_bear_flow) or (conv.get("direction") == "BEAR" and is_bear_flow and not is_bull_flow):
+                    cvd_note = f"CVD_ALIGNED_{dec_code or bias}"
                 else:
-                    cvd_note = f"CVD_{bias}"
+                    cvd_note = dec_code or f"CVD_{bias}"
 
         mtf = self.mtf_trends.get(symbol) or {}
         al = str(mtf.get("alignment", "MIXED_SIDEWAYS"))
@@ -2916,23 +2919,35 @@ class PaperTradeEngine:
         ok, detail = self.notifier.send_photo_sync(png_bytes, caption=caption, filename=fname)
         z = snap["zones"]
         with self.lock:
+            cf = snap.get("confluence") or {}
             self.last_cvd_snapshot = {
                 "generated_at": snap["generated_at"],
                 "spot": snap["spot"],
                 "cvd_value": snap["cvd_value"],
                 "cvd_bias": snap["cvd_bias"],
+                "decision_code": snap.get("decision_code", ""),
+                "confluence_score": cf.get("conf_score", 0),
+                "confluence_dir": cf.get("conf_dir", "MIXED"),
+                "oi_vote": cf.get("oi_vote", "NONE"),
+                "vwap_vote": cf.get("vwap_vote", "FLAT"),
+                "flow_vote": cf.get("flow_vote", "MIXED"),
+                "session_buy_pct": snap.get("session_buy_pct", 50.0),
+                "session_sell_pct": snap.get("session_sell_pct", 50.0),
+                "last_15m_delta": snap.get("last_15m_delta", 0),
                 "cvd_source": snap["cvd_source"],
                 "supply_zone": f"{z['supply_low']}-{z['supply_high']}",
                 "demand_zone": f"{z['demand_low']}-{z['demand_high']}",
             }
             self._log_signal_locked(
-                f"📊 CVD CHART ({snap['last_bar_time']}): Sup {z['supply_low']}-{z['supply_high']} | Dem {z['demand_low']}-{z['demand_high']} | CVD {snap['cvd_value']:+,} [{detail}]"
+                f"📊 15M 3-PILLAR ({snap['last_bar_time']}): {cf.get('conf_score', 0)}/3 {cf.get('conf_dir', 'MIXED')} "
+                f"[OI:{cf.get('oi_vote', 'NONE')}|VW:{cf.get('vwap_vote', 'FLAT')}|15M:{cf.get('flow_vote', 'MIXED')}] "
+                f"| {snap.get('decision_code', '')} | Buy {snap.get('session_buy_pct', 50):.0f}% / Sell {snap.get('session_sell_pct', 50):.0f}% [{detail}]"
             )
             self._save_state_locked()
         return ok, detail, {k: v for k, v in snap.items() if k != "bars"}
 
     def _maybe_send_cvd_chart_locked(self, now: Optional[datetime] = None) -> bool:
-        """Auto-send NIFTY Supply/Demand + CVD PNG chart every 30 mins (09:30-15:30 IST, Mon-Fri)."""
+        """Auto-send NIFTY 15m Decision + Supply/Demand + CVD PNG chart every 15 mins (09:30-15:30 IST, Mon-Fri)."""
         if self.state.get("demo_mode"):
             return False
         from morning_briefing import ist_now
@@ -2943,9 +2958,9 @@ class PaperTradeEngine:
         hhmm_val = cur.hour * 60 + cur.minute
         if hhmm_val < 570 or hhmm_val > 932:
             return False
-        if not (cur.minute <= 2 or 30 <= cur.minute <= 32):
+        if (cur.minute % 15) > 2:
             return False
-        slot_min = 0 if cur.minute < 30 else 30
+        slot_min = (cur.minute // 15) * 15
         slot_key = f"{cur.strftime('%Y-%m-%d')} {cur.hour:02d}:{slot_min:02d}"
         if self.state.get("last_cvd_chart_slot") == slot_key:
             return False

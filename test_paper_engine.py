@@ -1422,6 +1422,37 @@ def test_nifty_cvd_chart_and_half_hourly_schedule() -> None:
             assert snap_cvd["zones"]["demand_high"] > snap_cvd["zones"]["demand_low"]
             assert snap_cvd["zones"]["supply_low"] > snap_cvd["zones"]["demand_high"]
             assert snap_cvd["cvd_value"] != 0
+            assert snap_cvd["timeframe"] == "15m"
+            assert snap_cvd["decision_code"] in (
+                "A+_CE_SETUP", "A+_PE_SETUP", "OI_CALL_WALL_CAREFUL", "OI_PUT_WALL_CAREFUL",
+                "CE_SIDE_BIAS", "PE_SIDE_BIAS", "SUPPLY_SELLERS_CAREFUL",
+                "DEMAND_BUYERS_CAREFUL", "REVERSAL_BUYERS_ENTERING",
+                "REVERSAL_SELLERS_ENTERING", "SIDEWAYS_WAIT",
+            )
+            assert "confluence" in snap_cvd and snap_cvd["confluence"]["conf_score"] in (0, 1, 2, 3)
+            assert -200 <= snap_cvd["last_15m_score"] <= 200
+            assert all(-200 <= b["delta_score"] <= 200 for b in snap_cvd["bars"])
+            assert max(abs(b["delta_score"]) for b in snap_cvd["bars"]) == 200
+            # Explicit 3/3 A+ Bearish & Call-Wall Block unit checks
+            cf_bear = cvd_chart._evaluate_three_pillar_confluence(
+                spot=25520.0, vwap=25600.0,
+                zones={"call_wall": 25700, "put_wall": 25300},
+                sess_buy_pct=34.0, sess_sell_pct=66.0,
+                last_bar={"delta": -45000, "buy_pct": 25.0, "sell_pct": 75.0},
+                cvd_current=-180000,
+                chain={"maxCallOiStrike": 25700, "maxPutOiStrike": 25300, "pcr": 0.72, "strikes": []},
+            )
+            assert cf_bear["bear_pts"] == 3 and cf_bear["conf_dir"] == "PE"
+            cf_wall = cvd_chart._evaluate_three_pillar_confluence(
+                spot=25588.0, vwap=25550.0,
+                zones={"call_wall": 25600, "put_wall": 25400},
+                sess_buy_pct=62.0, sess_sell_pct=38.0,
+                last_bar={"delta": 35000, "buy_pct": 68.0, "sell_pct": 32.0},
+                cvd_current=120000,
+                chain={"maxCallOiStrike": 25600, "maxPutOiStrike": 25400, "pcr": 1.15, "strikes": [{"strike": 25600, "callOiChg": 80000}]},
+            )
+            assert cf_wall["at_call_wall"] is True and cf_wall["oi_vote"] == "WALL_CE"
+            assert abs((snap_cvd["session_buy_pct"] + snap_cvd["session_sell_pct"]) - 100.0) <= 0.2
             assert "NIFTYBEES" in snap_cvd["cvd_source"]
 
             png_bytes = cvd_chart.render_nifty_cvd_png(snap_cvd)
@@ -1445,11 +1476,13 @@ def test_nifty_cvd_chart_and_half_hourly_schedule() -> None:
             ok, detail, out_snap = eng.send_cvd_supply_demand_chart(bars_5m=sample_bars, vol_bars_5m=sample_vol_bars)
             assert ok and "Mock Photo Sent" in detail and out_snap is not None
             assert len(sent_photos) == 1
+            assert "15M DECISION" in sent_photos[0][3]
+            assert "Buyers vs Sellers" in sent_photos[0][3]
             assert "Strongest Supply Zone" in sent_photos[0][3]
             assert "Strongest Demand Zone" in sent_photos[0][3]
             assert "CVD Value:" in sent_photos[0][3]
 
-            # 30-min Schedule check: Mon 10:00 triggers once, Mon 10:00 repeat skips, Mon 10:30 triggers, Sun skips
+            # 15-min Schedule check: Mon 10:00, 10:15, 10:30, 10:45, 11:00 trigger once; 10:01 & 10:07 skip; Sun skips
             orig_fetch = cvd_chart.fetch_niftybees_5m_bars
             orig_y = cvd_chart.fetch_yahoo_ohlc
             cvd_chart.fetch_yahoo_ohlc = lambda *a, **kw: sample_bars
@@ -1459,18 +1492,20 @@ def test_nifty_cvd_chart_and_half_hourly_schedule() -> None:
 
                 with eng.lock:
                     assert eng._maybe_send_cvd_chart_locked(_dt(2026, 12, 20, 10, 0)) is False, "Sunday must skip"
-                    assert eng._maybe_send_cvd_chart_locked(_dt(2026, 12, 21, 10, 15)) is False, "10:15 not half-hour"
+                    assert eng._maybe_send_cvd_chart_locked(_dt(2026, 12, 21, 10, 7)) is False, "10:07 not 15m close"
                     assert eng._maybe_send_cvd_chart_locked(_dt(2026, 12, 21, 10, 0)) is True, "Mon 10:00 must fire"
                     assert eng._maybe_send_cvd_chart_locked(_dt(2026, 12, 21, 10, 1)) is False, "Mon 10:01 repeat must skip"
+                    assert eng._maybe_send_cvd_chart_locked(_dt(2026, 12, 21, 10, 15)) is True, "Mon 10:15 must fire"
                     assert eng._maybe_send_cvd_chart_locked(_dt(2026, 12, 21, 10, 30)) is True, "Mon 10:30 must fire"
+                    assert eng._maybe_send_cvd_chart_locked(_dt(2026, 12, 21, 10, 45)) is True, "Mon 10:45 must fire"
                     assert eng._maybe_send_cvd_chart_locked(_dt(2026, 12, 21, 11, 0)) is True, "Mon 11:00 must fire"
 
                 import time as _t
                 for _ in range(40):
-                    if len(sent_photos) >= 4:
+                    if len(sent_photos) >= 6:
                         break
                     _t.sleep(0.05)
-                assert len(sent_photos) >= 4, f"Expected >=4 sent_photos, got {len(sent_photos)}"
+                assert len(sent_photos) >= 6, f"Expected >=6 sent_photos, got {len(sent_photos)}"
                 _t.sleep(0.1)
             finally:
                 cvd_chart.fetch_niftybees_5m_bars = orig_fetch
@@ -1551,15 +1586,27 @@ def test_anti_machine_gun_quote_glitch_and_audit_ledger() -> None:
                 )
                 assert fired_fast is False, "10-sec tick burst must NOT fire Gamma Blast"
 
-                # Cooldown blocks re-entry right after a Gamma exit even when squeezed
-                eng_live.spot_histories["NIFTY"].clear()
-                for k in range(8):
-                    eng_live.spot_histories["NIFTY"].append({"ts": now_ep - 300 + k * 35, "time": "10:30", "spot": 25590.0 + (k % 2) * 8.0, "vwap": 25650.0, "pcr": 0.9})
-                eng_live.last_gamma_exit_ts = now_ep - 20.0  # only 20s since last Gamma exit (< 180s)
-                fired_cd = eng_live._try_gamma_blast_signal_locked(
-                    "NIFTY", ch_bear, list(eng_live.spot_histories["NIFTY"]), 25560.0, 25590.0, False, True, 25650.0, eng_live.state["config"], eng_live.state["metrics"], standalone=True
-                )
-                assert fired_cd is False and "GAMMA COOLDOWN" in eng_live.state["metrics"]["last_skip_reason"]
+                # Cooldown blocks re-entry right after a Gamma exit even when squeezed (pin clock to 10:30 IST so test passes 24/7)
+                from datetime import datetime as _dtt
+                orig_dt_cls = paper_engine.datetime
+
+                class _Fixed1030(_dtt):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return _dtt(2026, 12, 22, 10, 30, 0)
+
+                paper_engine.datetime = _Fixed1030
+                try:
+                    eng_live.spot_histories["NIFTY"].clear()
+                    for k in range(8):
+                        eng_live.spot_histories["NIFTY"].append({"ts": now_ep - 300 + k * 35, "time": "10:30", "spot": 25590.0 + (k % 2) * 8.0, "vwap": 25650.0, "pcr": 0.9})
+                    eng_live.last_gamma_exit_ts = now_ep - 20.0  # only 20s since last Gamma exit (< 60s)
+                    fired_cd = eng_live._try_gamma_blast_signal_locked(
+                        "NIFTY", ch_bear, list(eng_live.spot_histories["NIFTY"]), 25560.0, 25590.0, False, True, 25650.0, eng_live.state["config"], eng_live.state["metrics"], standalone=True
+                    )
+                    assert fired_cd is False and "GAMMA COOLDOWN" in eng_live.state["metrics"]["last_skip_reason"]
+                finally:
+                    paper_engine.datetime = orig_dt_cls
 
             # 5) Upgraded Gamma Profit Lock (1.35x -> 1.15x floor, 1.60x -> 1.32x floor, NEVER exits on STALL_PROFIT_HARVEST!)
             eng_rl = paper_engine.PaperTradeEngine(demo_mode=True)
