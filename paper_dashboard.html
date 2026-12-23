@@ -139,6 +139,9 @@
       <span>⚛️⚡ AGENT · QUANTUM · GAMMA</span>
       <span class="pill safe">BUYING ONLY</span>
       <span class="pill cyan">100% PAPER</span>
+      <span id="focusBadge" class="pill cyan">SENSEX ONLY</span>
+      <span id="strikeModeBadge" class="pill cyan">HYBRID ATM+OTM</span>
+      <span id="startTimeBadge" class="pill pass">START 09:16:30</span>
       <span id="healthBadge" class="pill warn">Health: --</span>
       <span id="tgBadge" class="pill warn">TG: --</span>
       <span id="feedBadge" class="pill">--</span>
@@ -189,6 +192,7 @@
         <div class="idx-foot">
           <span id="sxMeta">PCR -- | MP --</span>
           <span id="sxVel">Vel: --</span>
+          <span id="sxEst" style="color:var(--cyan); font-weight:700;">Est: --</span>
         </div>
       </div>
 
@@ -223,6 +227,7 @@
         <div class="idx-foot">
           <span id="nfMeta">PCR -- | MP --</span>
           <span id="nfVel">Vel: --</span>
+          <span id="nfEst" style="color:var(--cyan); font-weight:700;">Est: --</span>
         </div>
       </div>
     </div>
@@ -452,8 +457,8 @@
     async function toggleDemo() { if (currentState) { await api("/api/control", { demo_mode: !currentState.demo_mode }); await refreshState(); } }
     async function toggleAuto() { if (currentState) { await api("/api/control", { auto_trade_enabled: !currentState.auto_trade_enabled }); await refreshState(); } }
     async function applyQuantGamma1L() {
-      if (!confirm("Activate ₹1,00,000 BUYING-ONLY Mode?\n• Agent + Quantum Engine + GAMMA BLAST\n• Option Selling: OFF (Removed)\n• Target: +₹5,00,000 | SL: -₹50,000 | Max 25 Shots\n• Markets: SENSEX + NIFTY (No Brakes) | Till 15:25 IST")) return;
-      await api("/api/quant_gamma", { reset_trades: true, capital: 100000, budget: 100000, daily_goal: 500000, max_daily_loss: 50000, max_entries: 25, gamma_nifty_only: false, active_symbol: "SENSEX", square_off_hhmm: "15:25" });
+      if (!confirm("Activate ₹1,00,000 BUYING-ONLY Mode?\n• Focus: SENSEX ONLY (Expiry Priority)\n• Strike: HYBRID (ATM/±1 + OTM+2 @ Q≥70 / 13:00+)\n• Start: 09:16:30 IST – 15:25 IST | No Brakes\n• Target: +₹5,00,000 | SL: -₹50,000 | Max 25 Shots")) return;
+      await api("/api/quant_gamma", { reset_trades: true, capital: 100000, budget: 100000, daily_goal: 500000, max_daily_loss: 50000, max_entries: 25, gamma_nifty_only: false, gamma_sensex_only: true, gamma_strike_mode: "HYBRID", gamma_start_hhmmss: "09:16:30", active_symbol: "SENSEX", square_off_hhmm: "15:25" });
       await refreshState();
     }
     async function resetWallet() {
@@ -507,8 +512,14 @@
       bar.style.width = Math.min(100, Math.max(0, conv)) + "%";
       bar.className = "bar-fill " + (d.direction === "BEAR" ? "bear" : "");
       document.getElementById(pfx + "Z").textContent = `Z: ${Number(d.z_score || 0).toFixed(2)}`;
-      document.getElementById(pfx + "Meta").textContent = `PCR ${d.pcr || "--"} | MP ${d.max_pain || "--"}`;
+      document.getElementById(pfx + "Meta").textContent = `PCR ${d.pcr || "--"} | MP ${d.max_pain || "--"}` + (d.vix_exp_move ? ` | ±${d.vix_exp_move}p` : "") + (d.atm_straddle ? ` | Str ₹${d.atm_straddle}` : "");
       document.getElementById(pfx + "Vel").textContent = `Vel: ${Number(d.velocity_1t || 0) >= 0 ? "+" : ""}${d.velocity_1t || 0} / ${Number(d.velocity_3t || 0) >= 0 ? "+" : ""}${d.velocity_3t || 0}`;
+      const estEl = document.getElementById(pfx + "Est");
+      if (estEl) {
+        const ceTxt = d.est_ce_lots > 0 ? `${d.est_ce_strike} CE ~${d.est_ce_lots}L` : "--";
+        const peTxt = d.est_pe_lots > 0 ? `${d.est_pe_strike} PE ~${d.est_pe_lots}L` : "--";
+        estEl.textContent = `Next Lots: ${ceTxt} | ${peTxt}`;
+      }
     }
 
     function renderEquityCurve(curve, startCap) {
@@ -650,6 +661,9 @@
       document.getElementById("btnResetWallet").textContent = `↺ Reset ₹${Math.round(capStart / 1000)}k`;
 
       document.getElementById("feedBadge").textContent = s.feed_status || "--";
+      document.getElementById("focusBadge").textContent = qg.sensex_only ? "🎯 SENSEX ONLY" : (qg.nifty_only ? "🎯 NIFTY ONLY" : "SENSEX+NIFTY");
+      document.getElementById("strikeModeBadge").textContent = qg.strike_mode === "HYBRID" ? "HYBRID ATM+OTM" : "ATM/±1 ONLY";
+      document.getElementById("startTimeBadge").textContent = `START ${qg.start_hhmmss || "09:16:30"}`;
       const tg = s.telegram || {};
       const tgB = document.getElementById("tgBadge");
       tgB.textContent = tg.configured ? "TG: ON" : "TG: OFF";

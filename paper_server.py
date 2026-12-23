@@ -143,11 +143,12 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
 
     if cmd in ("/qg", "/quant_gamma", "/buy1l"):
         qg = engine.configure_quant_gamma_1l(reset_trades=True)
+        _idx_qg = "SENSEX ONLY" if qg["config"].get("gamma_sensex_only") else ("NIFTY ONLY" if qg["config"].get("gamma_nifty_only") else "SENSEX + NIFTY")
         return (
             f"⚛️⚡ QUANT + GAMMA 1L ACTIVE! (BUYING ONLY — SELLING OFF)\n"
             f"Capital: Rs.{qg['wallet']['starting_capital']:,.0f} | Max-Lot Budget: Rs.{qg['config']['gamma_budget_inr']:,.0f} (96% eff)\n"
             f"Target: +Rs.{qg['config']['daily_profit_goal']:,.0f} | SL: -Rs.{qg['config']['max_daily_loss']:,.0f} | Max {qg['config']['gamma_max_shots_day']} Shots\n"
-            f"Markets: SENSEX + NIFTY (No-Brakes Clean) | Till {qg['config']['square_off_hhmm']} IST"
+            f"Focus: {_idx_qg} | Strike: {qg['config'].get('gamma_strike_mode', 'HYBRID')} | Start: {qg['config'].get('gamma_start_hhmmss', '09:16:30')}–{qg['config']['square_off_hhmm']} IST"
             + (f"\n🌐 Cloud Dashboard: {mobile_url}" if mobile_url else "")
         )
 
@@ -457,6 +458,9 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                 _me_raw = data.get("max_entries")
                 _me_val = int(_me_raw) if _me_raw is not None else int(os.getenv("MAX_ENTRIES", "25") or 25)
                 _gn_def = os.getenv("GAMMA_NIFTY_ONLY", "0").strip() in ("1", "true", "True")
+                _gs_def = os.getenv("GAMMA_SENSEX_ONLY", "1").strip() in ("1", "true", "True")
+                _gsm_def = os.getenv("GAMMA_STRIKE_MODE", "HYBRID").strip().upper() or "HYBRID"
+                _gst_def = os.getenv("GAMMA_START_HHMMSS", "09:16:30").strip() or "09:16:30"
                 snap = engine.configure_quant_gamma_1l(
                     reset_trades=bool(data.get("reset_trades", True)),
                     capital=float(data.get("capital", os.getenv("GAMMA_CAPITAL", "100000")) or 100000.0),
@@ -465,6 +469,9 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                     max_daily_loss=_ml_val,
                     max_entries=_me_val,
                     gamma_nifty_only=bool(data["gamma_nifty_only"]) if "gamma_nifty_only" in data else _gn_def,
+                    gamma_sensex_only=bool(data["gamma_sensex_only"]) if "gamma_sensex_only" in data else _gs_def,
+                    gamma_strike_mode=str(data.get("gamma_strike_mode", _gsm_def) or _gsm_def),
+                    gamma_start_hhmmss=str(data.get("gamma_start_hhmmss", _gst_def) or _gst_def),
                     active_symbol=data.get("active_symbol"),
                     square_off_hhmm=str(data.get("square_off_hhmm", os.getenv("SQUARE_OFF_HHMM", "15:25")) or "15:25"),
                 )

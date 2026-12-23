@@ -2088,48 +2088,76 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
             assert qg_snap["config"]["quant_buy_enabled"] is True
             assert qg_snap["config"]["gamma_no_brakes"] is True
             assert qg_snap["config"]["gamma_nifty_only"] is False
+            assert qg_snap["config"]["gamma_sensex_only"] is True
+            assert qg_snap["config"]["gamma_strike_mode"] == "HYBRID"
+            assert qg_snap["config"]["gamma_start_hhmmss"] == "09:16:30"
+            assert qg_snap["quantum_gamma"]["sensex_only"] is True
+            assert qg_snap["quantum_gamma"]["strike_mode"] == "HYBRID"
+            assert qg_snap["quantum_gamma"]["start_hhmmss"] == "09:16:30"
             assert "indices" in qg_snap["quantum_gamma"] and "equity_curve" in qg_snap["quantum_gamma"]
-            assert "QUANT + GAMMA 1L" in paper_server.handle_telegram_command(eng, "https://cloud.test", "/qg")
+            assert "SENSEX ONLY" in paper_server.handle_telegram_command(eng, "https://cloud.test", "/qg")
 
-            # 7) Verify Quantum Option Buy Priority 2 fires cleanly (no selling, shares Gamma exits/budget/slots)
+            # 7) Verify #1 SENSEX ONLY, #2 HYBRID ATM/±1+OTM+2, #4 09:16:30 start & Quantum Priority 2
             eng.is_live_market_open = lambda **kwargs: True
             eng.state["auto_trade_enabled"] = True
-            q_dt = type("FakeDtQ", (datetime,), {"now": classmethod(lambda cls, tz=None: datetime(2026, 12, 24, 11, 20, 0))})
-            paper_engine.datetime = q_dt
             with eng.lock:
+                ch_hyb = {
+                    "spotLtp": 83180.0, "pcr": 1.25, "maxPutOiStrike": 82900, "maxCallOiStrike": 83600,
+                    "strikes": [
+                        {"strike": 83100, "callLtp": 220.0, "putLtp": 130.0, "callOiChg": 120000, "putOiChg": 650000},
+                        {"strike": 83200, "callLtp": 165.0, "putLtp": 175.0, "callOiChg": 140000, "putOiChg": 550000},
+                        {"strike": 83300, "callLtp": 115.0, "putLtp": 235.0, "callOiChg": -80000, "putOiChg": 400000},
+                        {"strike": 83400, "callLtp": 72.0, "putLtp": 310.0, "callOiChg": -60000, "putOiChg": 300000},
+                    ],
+                }
+                # Low Q=50 at 11:20 -> ATM/±1 (83200 or 83100/83300 <= 1.25 steps)
+                paper_engine.datetime = type("FakeDtM", (datetime,), {"now": classmethod(lambda cls, tz=None: datetime(2026, 12, 24, 11, 20, 0))})
+                p_low = eng._pick_gamma_blast_strike("SENSEX", ch_hyb, "CE", 100000.0, budget=100000.0, quant_score=50)
+                assert p_low is not None and abs(p_low[0] - 83180.0) <= 125.0 and p_low[3] >= 5, f"Expected ATM/±1 on Q=50, got {p_low}"
+                # High Q=75 at 11:20 -> HYBRID allows OTM+2 (83300/83400 CE, multi-lot >= 20!)
+                p_hi = eng._pick_gamma_blast_strike("SENSEX", ch_hyb, "CE", 100000.0, budget=100000.0, quant_score=75)
+                assert p_hi is not None and p_hi[0] in (83300, 83400) and p_hi[3] >= 20, f"Expected OTM+2 multi-lot on Q=75, got {p_hi}"
+                # 09:16:25 blocked, 09:16:30 allowed!
+                now_q = paper_engine.time.time()
                 eng.last_gamma_exit_ts = 0.0
                 eng.last_exit_ts_2 = 0.0
                 eng.state["open_position"] = None
                 eng.state["open_position_2"] = None
-                now_q = paper_engine.time.time()
                 eng.market_ticker["VIX"] = {"ltp": 13.5, "prev_close": 14.0, "chg": -0.5, "pct": -3.5}
-                eng.latest_chains["NIFTY"] = None
-                eng.spot_histories["NIFTY"].clear()
-                eng.latest_chains["SENSEX"] = {
-                    "spotLtp": 83180.0, "pcr": 1.25, "maxPutOiStrike": 82900, "maxCallOiStrike": 83500,
-                    "strikes": [
-                        {"strike": 83000, "callLtp": 290.0, "putLtp": 95.0, "callOiChg": 100000, "putOiChg": 450000},
-                        {"strike": 83100, "callLtp": 220.0, "putLtp": 130.0, "callOiChg": 120000, "putOiChg": 650000},
-                        {"strike": 83200, "callLtp": 165.0, "putLtp": 175.0, "callOiChg": 140000, "putOiChg": 550000},
-                        {"strike": 83300, "callLtp": 115.0, "putLtp": 235.0, "callOiChg": 110000, "putOiChg": 400000},
-                    ],
-                }
+                eng.latest_chains["SENSEX"] = ch_hyb
                 eng.vwap_acc["SENSEX"]["val"] = 83020.0
                 eng.mtf_trends["SENSEX"] = {"alignment": "STRONG_BULL"}
                 eng.spot_histories["SENSEX"].clear()
                 for k in range(12):
-                    sp_k = 83100.0 + k * 7.2
-                    eng.spot_histories["SENSEX"].append({"ts": now_q - 240 + k * 20, "time": "11:18", "spot": sp_k, "vwap": 83020.0, "pcr": 1.25})
-                # Prevent Gamma Pass 1 breakout trigger by keeping spot inside window? Actually make last tick == prev hi so Pass 1 stays quiet & Quantum Pass 2 fires!
+                    eng.spot_histories["SENSEX"].append({"ts": now_q - 240 + k * 20, "time": "09:16", "spot": 83100.0 + k * 7.2, "vwap": 83020.0, "pcr": 1.25})
                 eng.spot_histories["SENSEX"][-2]["spot"] = 83182.0
                 eng.spot_histories["SENSEX"][-1]["spot"] = 83180.0
+                paper_engine.datetime = type("FakeDtPre", (datetime,), {"now": classmethod(lambda cls, tz=None: datetime(2026, 12, 24, 9, 16, 25))})
                 eng._evaluate_f1_team_locked("SENSEX")
+                assert eng.state["open_position_2"] is None, "Must block before 09:16:30 IST"
+
+                # Populate NIFTY strongly too -> SENSEX ONLY must STILL pick SENSEX, never NIFTY!
+                eng.latest_chains["NIFTY"] = {
+                    "spotLtp": 25650.0, "pcr": 1.8, "maxPutOiStrike": 25500, "maxCallOiStrike": 26000,
+                    "strikes": [{"strike": 25650, "callLtp": 90.0, "putLtp": 95.0, "callOiChg": -200000, "putOiChg": 900000}],
+                }
+                eng.vwap_acc["NIFTY"]["val"] = 25500.0
+                eng.mtf_trends["NIFTY"] = {"alignment": "STRONG_BULL"}
+                eng.spot_histories["NIFTY"].clear()
+                for k in range(12):
+                    eng.spot_histories["NIFTY"].append({"ts": now_q - 240 + k * 20, "time": "09:16", "spot": 25590.0 + k * 5.5, "vwap": 25500.0, "pcr": 1.8})
+                paper_engine.datetime = type("FakeDtGo", (datetime,), {"now": classmethod(lambda cls, tz=None: datetime(2026, 12, 24, 9, 16, 30))})
+                eng._evaluate_f1_team_locked("NIFTY")
                 assert eng.state["open_position"] is None, "Car #1 MUST stay OFF in Buying-Only QUANT+GAMMA 1L"
-                assert eng.state["open_position_2"] is not None, "Quantum Pass 2 or Gamma Pass 1 should fire on strong aligned trend"
+                assert eng.state["open_position_2"] is not None, "Should fire right at 09:16:30 IST!"
+                assert eng.state["open_position_2"]["symbol"] == "SENSEX", f"SENSEX ONLY violated! Got {eng.state['open_position_2']['symbol']}"
                 assert eng.state["open_position_2"]["kind"] == "GAMMA_BLAST"
                 assert eng.state["open_position_2"]["opt_type"] == "CE", f"Got pos: {eng.state['open_position_2']}"
                 assert "QUANTUM BUY CE" in eng.state["open_position_2"]["reason"], f"Expected Quantum Pass 2 trigger, got: {eng.state['open_position_2']['reason']}"
                 assert eng.state["open_position_2"]["cost"] <= 98000.0
+                # Telemetry live lot preview + VIX move + straddle populated
+                tel_sx = eng._build_quantum_gamma_telemetry_locked(100000.0)["indices"]["SENSEX"]
+                assert tel_sx["est_ce_lots"] >= 5 and tel_sx["est_pe_lots"] >= 5 and tel_sx["vix_exp_move"] > 400 and tel_sx["atm_straddle"] > 100
             paper_engine.datetime = orig_dt_cls
 
             html = (Path(paper_engine.__file__).resolve().parent / "paper_dashboard.html").read_text(encoding="utf-8")
