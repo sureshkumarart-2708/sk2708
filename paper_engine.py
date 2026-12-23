@@ -3162,8 +3162,9 @@ class PaperTradeEngine:
         self,
         bars_5m: Optional[List[dict]] = None,
         vol_bars_5m: Optional[List[dict]] = None,
+        symbol: Optional[str] = None,
     ) -> Tuple[bool, str, Optional[dict]]:
-        """Build NIFTY 5m Supply/Demand Zone + CVD PNG chart and send to Telegram."""
+        """Build SENSEX/NIFTY 15m Decision + Supply/Demand Zone + CVD PNG chart and send to Telegram."""
         from cvd_chart import (
             compute_nifty_cvd_snapshot,
             format_cvd_telegram_caption,
@@ -3171,15 +3172,26 @@ class PaperTradeEngine:
         )
 
         with self.lock:
-            chain = self.latest_chains.get("NIFTY")
-            brief = self.morning_briefings.get("NIFTY")
+            cfg = self.state.get("config", {})
+            if symbol and str(symbol).upper().strip() in SYMBOL_SPECS:
+                sym = str(symbol).upper().strip()
+            elif cfg.get("gamma_sensex_only"):
+                sym = "SENSEX"
+            elif cfg.get("gamma_nifty_only"):
+                sym = "NIFTY"
+            else:
+                sym = str(self.state.get("active_symbol", "SENSEX")).upper().strip()
+                if sym not in SYMBOL_SPECS:
+                    sym = "SENSEX"
+            chain = self.latest_chains.get(sym)
+            brief = self.morning_briefings.get(sym)
             live_fut_cvd = None
             if (
                 hasattr(self, "kotak_bridge")
                 and self.kotak_bridge.authenticated
                 and self.kotak_bridge.ws_state == "CONNECTED"
             ):
-                tk = self.kotak_bridge.live_ticks.get("NIFTY", {})
+                tk = self.kotak_bridge.live_ticks.get(sym, {})
                 if tk.get("fut_cvd") is not None:
                     live_fut_cvd = float(tk["fut_cvd"])
 
@@ -3190,18 +3202,20 @@ class PaperTradeEngine:
                 chain=chain,
                 briefing=brief,
                 live_fut_cvd=live_fut_cvd,
+                symbol=sym,
             )
             png_bytes = render_nifty_cvd_png(snap)
             caption = format_cvd_telegram_caption(snap)
         except Exception as exc:
             return False, f"Chart build error: {type(exc).__name__}: {exc}", None
 
-        fname = f"nifty_cvd_{snap['session_date']}_{snap['last_bar_time'].replace(':', '')}.png"
+        fname = f"{sym.lower()}_cvd_{snap['session_date']}_{snap['last_bar_time'].replace(':', '')}.png"
         ok, detail = self.notifier.send_photo_sync(png_bytes, caption=caption, filename=fname)
         z = snap["zones"]
         with self.lock:
             cf = snap.get("confluence") or {}
             self.last_cvd_snapshot = {
+                "symbol": sym,
                 "generated_at": snap["generated_at"],
                 "spot": snap["spot"],
                 "cvd_value": snap["cvd_value"],
@@ -3220,7 +3234,7 @@ class PaperTradeEngine:
                 "demand_zone": f"{z['demand_low']}-{z['demand_high']}",
             }
             self._log_signal_locked(
-                f"📊 15M 3-PILLAR ({snap['last_bar_time']}): {cf.get('conf_score', 0)}/3 {cf.get('conf_dir', 'MIXED')} "
+                f"📊 {sym} 15M 3-PILLAR ({snap['last_bar_time']}): {cf.get('conf_score', 0)}/3 {cf.get('conf_dir', 'MIXED')} "
                 f"[OI:{cf.get('oi_vote', 'NONE')}|VW:{cf.get('vwap_vote', 'FLAT')}|15M:{cf.get('flow_vote', 'MIXED')}] "
                 f"| {snap.get('decision_code', '')} | Buy {snap.get('session_buy_pct', 50):.0f}% / Sell {snap.get('session_sell_pct', 50):.0f}% [{detail}]"
             )
@@ -3228,7 +3242,7 @@ class PaperTradeEngine:
         return ok, detail, {k: v for k, v in snap.items() if k != "bars"}
 
     def _maybe_send_cvd_chart_locked(self, now: Optional[datetime] = None) -> bool:
-        """Auto-send NIFTY 15m Decision + Supply/Demand + CVD PNG chart every 15 mins (09:30-15:30 IST, Mon-Fri)."""
+        """Auto-send active (SENSEX) 15m Decision + Supply/Demand + CVD PNG chart every 15 mins (09:30-15:30 IST, Mon-Fri)."""
         if self.state.get("demo_mode"):
             return False
         from morning_briefing import ist_now

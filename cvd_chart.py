@@ -192,9 +192,9 @@ class _RGBCanvas:
         )
 
 
-def fetch_niftybees_5m_bars(range_str: str = "5d") -> List[Dict[str, Any]]:
-    """Fetch real NSE 5m NIFTYBEES ETF volume bars from Yahoo Finance for honest Volume Delta proxy."""
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/NIFTYBEES.NS?range={range_str}&interval=5m"
+def fetch_etf_vol_5m_bars(ticker: str = "NIFTYBEES.NS", range_str: str = "5d") -> List[Dict[str, Any]]:
+    """Fetch real NSE 5m ETF volume bars from Yahoo Finance for honest Volume Delta proxy."""
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{urllib.request.quote(ticker, safe='')}?range={range_str}&interval=5m"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=8) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
@@ -231,78 +231,86 @@ def fetch_niftybees_5m_bars(range_str: str = "5d") -> List[Dict[str, Any]]:
     return out
 
 
+def fetch_niftybees_5m_bars(range_str: str = "5d") -> List[Dict[str, Any]]:
+    """Fetch real NSE 5m NIFTYBEES ETF volume bars from Yahoo Finance for honest Volume Delta proxy."""
+    return fetch_etf_vol_5m_bars("NIFTYBEES.NS", range_str=range_str)
+
+
 def _compute_supply_demand_zones(
     session_bars: List[Dict[str, Any]],
     spot: float,
     chain: Optional[dict] = None,
     briefing: Optional[dict] = None,
+    symbol: str = "NIFTY",
 ) -> Dict[str, Any]:
     """Identify Strongest Supply Zone (Upper Resistance/Rejection) and Strongest Demand Zone (Lower Support/Absorption)."""
+    sc = 3.0 if "SENSEX" in symbol.upper() else 1.0
     highs = [float(b["high"]) for b in session_bars]
     lows = [float(b["low"]) for b in session_bars]
-    day_high = max(highs) if highs else spot + 60.0
-    day_low = min(lows) if lows else spot - 60.0
+    day_high = max(highs) if highs else spot + 60.0 * sc
+    day_low = min(lows) if lows else spot - 60.0 * sc
+    vol_norm = 2000.0 if sc > 1.5 else 80000.0
 
     # Score candidate bearish order-blocks / swing rejection highs for Supply Zone
     best_sup_score = -1.0
-    sup_low, sup_high = round(day_high - 25.0, 1), round(day_high + 15.0, 1)
+    sup_low, sup_high = round(day_high - 25.0 * sc, 1), round(day_high + 15.0 * sc, 1)
     for i, b in enumerate(session_bars):
         o, h, l, c = float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"])
         rng = max(1.0, h - l)
         upper_wick = h - max(o, c)
         bear_body = max(0.0, o - c)
         next_drop = max(0.0, c - float(session_bars[i + 1]["close"])) if i + 1 < len(session_bars) else 0.0
-        vol_boost = 1.0 + min(1.5, float(b.get("bar_vol") or 0) / 80000.0)
+        vol_boost = 1.0 + min(1.5, float(b.get("bar_vol") or 0) / vol_norm)
         score = (upper_wick * 1.3 + bear_body + next_drop * 1.4) * vol_boost
-        if h >= spot - 15.0 and score > best_sup_score:
+        if h >= spot - 15.0 * sc and score > best_sup_score:
             best_sup_score = score
-            zone_bot = max(min(o, c), h - max(18.0, rng * 0.65))
-            sup_low = round(min(zone_bot, h - 18.0), 1)
-            sup_high = round(h + 8.0, 1)
+            zone_bot = max(min(o, c), h - max(18.0 * sc, rng * 0.65))
+            sup_low = round(min(zone_bot, h - 18.0 * sc), 1)
+            sup_high = round(h + 8.0 * sc, 1)
 
     # Score candidate bullish order-blocks / swing rejection lows for Demand Zone
     best_dem_score = -1.0
-    dem_low, dem_high = round(day_low - 15.0, 1), round(day_low + 25.0, 1)
+    dem_low, dem_high = round(day_low - 15.0 * sc, 1), round(day_low + 25.0 * sc, 1)
     for i, b in enumerate(session_bars):
         o, h, l, c = float(b["open"]), float(b["high"]), float(b["low"]), float(b["close"])
         rng = max(1.0, h - l)
         lower_wick = min(o, c) - l
         bull_body = max(0.0, c - o)
         next_push = max(0.0, float(session_bars[i + 1]["close"]) - c) if i + 1 < len(session_bars) else 0.0
-        vol_boost = 1.0 + min(1.5, float(b.get("bar_vol") or 0) / 80000.0)
+        vol_boost = 1.0 + min(1.5, float(b.get("bar_vol") or 0) / vol_norm)
         score = (lower_wick * 1.3 + bull_body + next_push * 1.4) * vol_boost
-        if l <= spot + 15.0 and score > best_dem_score:
+        if l <= spot + 15.0 * sc and score > best_dem_score:
             best_dem_score = score
-            zone_top = min(max(o, c), l + max(18.0, rng * 0.65))
-            dem_low = round(l - 8.0, 1)
-            dem_high = round(max(zone_top, l + 18.0), 1)
+            zone_top = min(max(o, c), l + max(18.0 * sc, rng * 0.65))
+            dem_low = round(l - 8.0 * sc, 1)
+            dem_high = round(max(zone_top, l + 18.0 * sc), 1)
 
     # Blend OI Wall & Briefing S/R confluence when tight to intraday structure
     call_wall = (chain or {}).get("maxCallOiStrike")
     put_wall = (chain or {}).get("maxPutOiStrike")
-    if call_wall and float(call_wall) >= spot - 20.0 and abs(float(call_wall) - sup_high) <= 140.0:
-        sup_low = round(min(sup_low, float(call_wall) - 18.0), 1)
-        sup_high = round(max(sup_high, float(call_wall) + 12.0), 1)
-    if put_wall and float(put_wall) <= spot + 20.0 and abs(float(put_wall) - dem_low) <= 140.0:
-        dem_low = round(min(dem_low, float(put_wall) - 12.0), 1)
-        dem_high = round(max(dem_high, float(put_wall) + 18.0), 1)
+    if call_wall and float(call_wall) >= spot - 20.0 * sc and abs(float(call_wall) - sup_high) <= 140.0 * sc:
+        sup_low = round(min(sup_low, float(call_wall) - 18.0 * sc), 1)
+        sup_high = round(max(sup_high, float(call_wall) + 12.0 * sc), 1)
+    if put_wall and float(put_wall) <= spot + 20.0 * sc and abs(float(put_wall) - dem_low) <= 140.0 * sc:
+        dem_low = round(min(dem_low, float(put_wall) - 12.0 * sc), 1)
+        dem_high = round(max(dem_high, float(put_wall) + 18.0 * sc), 1)
 
     if briefing and briefing.get("levels"):
         lv = briefing["levels"]
         r1 = float(lv.get("minor_resistance") or 0.0)
         s1 = float(lv.get("minor_support") or 0.0)
         if r1 > spot and sup_high < spot:
-            sup_low, sup_high = round(r1 - 15.0, 1), round(float(lv.get("minor_resistance_high") or (r1 + 25.0)), 1)
+            sup_low, sup_high = round(r1 - 15.0 * sc, 1), round(float(lv.get("minor_resistance_high") or (r1 + 25.0 * sc)), 1)
         if 0 < s1 < spot and dem_low > spot:
-            dem_low, dem_high = round(float(lv.get("minor_support_low") or (s1 - 25.0)), 1), round(s1 + 15.0, 1)
+            dem_low, dem_high = round(float(lv.get("minor_support_low") or (s1 - 25.0 * sc)), 1), round(s1 + 15.0 * sc, 1)
 
     # Ensure clean separation Supply > Demand
     if sup_low <= dem_high:
         mid = round((sup_low + dem_high) / 2.0, 1)
-        sup_low = max(mid + 12.0, round(day_high - 28.0, 1))
-        sup_high = max(sup_low + 20.0, round(day_high + 10.0, 1))
-        dem_high = min(mid - 12.0, round(day_low + 28.0, 1))
-        dem_low = min(dem_high - 20.0, round(day_low - 10.0, 1))
+        sup_low = max(mid + 12.0 * sc, round(day_high - 28.0 * sc, 1))
+        sup_high = max(sup_low + 20.0 * sc, round(day_high + 10.0 * sc, 1))
+        dem_high = min(mid - 12.0 * sc, round(day_low + 28.0 * sc, 1))
+        dem_low = min(dem_high - 20.0 * sc, round(day_low - 10.0 * sc, 1))
 
     return {
         "supply_low": int(round(sup_low)),
@@ -373,8 +381,13 @@ def _evaluate_three_pillar_confluence(
     last_bar: Dict[str, Any],
     cvd_current: int,
     chain: Optional[dict] = None,
+    symbol: str = "NIFTY",
 ) -> Dict[str, Any]:
     """Combine 3 pillars: (1) 15m Flow/CVD, (2) VWAP side, (3) OI Walls + PCR/OI change."""
+    is_sx = "SENSEX" in symbol.upper()
+    vw_buf = 8.0 if is_sx else 2.0
+    wall_near = 85.0 if is_sx else 25.0
+    wall_past = 50.0 if is_sx else 15.0
     last_d = int(last_bar.get("delta") or 0)
     last_bp = float(last_bar.get("buy_pct") or 50.0)
     last_sp = float(last_bar.get("sell_pct") or 50.0)
@@ -393,9 +406,9 @@ def _evaluate_three_pillar_confluence(
         flow_vote = "MIXED"
 
     # Pillar 2: VWAP Position
-    if spot > vwap + 2.0:
+    if spot > vwap + vw_buf:
         vwap_vote = "BULL"
-    elif spot < vwap - 2.0:
+    elif spot < vwap - vw_buf:
         vwap_vote = "BEAR"
     else:
         vwap_vote = "FLAT"
@@ -409,8 +422,8 @@ def _evaluate_three_pillar_confluence(
     pw_oi_chg = int(pw_row.get("putOiChg") or 0)
     ce_unwind = (cw_oi_chg < 0) or (ce_chg < -5000)
     pe_unwind = (pw_oi_chg < 0) or (pe_chg < -5000)
-    at_call_wall = bool(call_wall > 0 and (call_wall - 25.0) <= spot <= (call_wall + 15.0) and not ce_unwind)
-    at_put_wall = bool(put_wall > 0 and (put_wall - 15.0) <= spot <= (put_wall + 25.0) and not pe_unwind)
+    at_call_wall = bool(call_wall > 0 and (call_wall - wall_near) <= spot <= (call_wall + wall_past) and not ce_unwind)
+    at_put_wall = bool(put_wall > 0 and (put_wall - wall_past) <= spot <= (put_wall + wall_near) and not pe_unwind)
 
     has_oi = bool(call_wall or put_wall or pcr_val > 0 or strikes)
     if not has_oi:
@@ -465,8 +478,12 @@ def _build_trade_opinion(
     cvd_current: int,
     pcr: Optional[float] = None,
     confluence: Optional[Dict[str, Any]] = None,
+    symbol: str = "NIFTY",
 ) -> Dict[str, str]:
-    """Generate sharp 3-Pillar (OI Walls + VWAP + 15m Flow) decision in ASCII banner & Tamil caption."""
+    """Generate sharp 3-Pillar (OI Walls + VWAP + 15m Flow) decision in ASCII banner & neat Tamil action plan."""
+    is_sx = "SENSEX" in symbol.upper()
+    near_pad = 70.0 if is_sx else 22.0
+    past_pad = 50.0 if is_sx else 15.0
     sup_l, sup_h = int(zones["supply_low"]), int(zones["supply_high"])
     dem_l, dem_h = int(zones["demand_low"]), int(zones["demand_high"])
     last_d = int(last_bar.get("delta") or 0)
@@ -474,8 +491,8 @@ def _build_trade_opinion(
     last_sp = float(last_bar.get("sell_pct") or 50.0)
     last_t = str(last_bar.get("time") or "--:--")
 
-    near_supply = (sup_l - 22.0) <= spot <= (sup_h + 15.0)
-    near_demand = (dem_l - 15.0) <= spot <= (dem_h + 22.0)
+    near_supply = (sup_l - near_pad) <= spot <= (sup_h + past_pad)
+    near_demand = (dem_l - past_pad) <= spot <= (dem_h + near_pad)
     pcr_note = f" | PCR {pcr}" if pcr else ""
     cf = confluence or {}
     oi_v = str(cf.get("oi_vote", "NONE"))
@@ -493,8 +510,9 @@ def _build_trade_opinion(
         return {
             "code": "OI_CALL_WALL_CAREFUL",
             "color": "AMBER",
-            "banner": f"BLOCKED: CALL WALL {cw} | CE CAREFUL | OI:{oi_v} VWAP:{vw_v} 15M:{fl_v}",
-            "title": f"🛑 CALL WALL {cw}-ல SELLERS தடுக்குறாங்க! (CE-ல Careful)",
+            "banner": f"CE SKIP: CALL WALL {cw} | OI:{oi_v} VWAP:{vw_v} 15M:{fl_v}",
+            "title": f"🛑 CE SKIP — Call Wall {cw:,} Sellers Defend",
+            "action_plan": f"{cw:,} மேல Break + Unwinding ஆனா மட்டும் CE | Rejection வந்தா PE",
             "tamil": (
                 f"Call Wall {cw} பக்கத்துல Call Writers strong-ஆ defend பண்றாங்க (Unwinding இல்ல)."
                 f" புது CE-ல Careful! {cw} மேல break + Short Covering ஆனா மட்டும் CE.{pcr_note}"
@@ -504,8 +522,9 @@ def _build_trade_opinion(
         return {
             "code": "OI_PUT_WALL_CAREFUL",
             "color": "AMBER",
-            "banner": f"BLOCKED: PUT WALL {pw} | PE CAREFUL | OI:{oi_v} VWAP:{vw_v} 15M:{fl_v}",
-            "title": f"🛑 PUT WALL {pw}-ல BUYERS தடுக்குறாங்க! (PE-ல Careful)",
+            "banner": f"PE SKIP: PUT WALL {pw} | OI:{oi_v} VWAP:{vw_v} 15M:{fl_v}",
+            "title": f"🛑 PE SKIP — Put Wall {pw:,} Buyers Defend (Bounce Watch)",
+            "action_plan": f"Bounce hold ஆனா CE | {pw:,} கீழ Break + Unwinding ஆனா மட்டும் PE",
             "tamil": (
                 f"Put Wall {pw} பக்கத்துல Put Writers strong-ஆ defend பண்றாங்க (Unwinding இல்ல)."
                 f" புது PE-ல Careful! {pw} கீழ break + Unwinding ஆனா மட்டும் PE.{pcr_note}"
@@ -515,8 +534,9 @@ def _build_trade_opinion(
         return {
             "code": "SUPPLY_SELLERS_CAREFUL",
             "color": "AMBER",
-            "banner": f"CAUTION: SELLERS AT SUPPLY {sup_l}-{sup_h} | CE CAREFUL | {r_pts}/3 BEAR",
-            "title": f"⚠️ SUPPLY ZONE-ல SELLERS என்ட்ரி! (CE Careful | {r_pts}/3 BEAR)",
+            "banner": f"CE SKIP: SELLERS AT SUPPLY {sup_l}-{sup_h} | {r_pts}/3 BEAR",
+            "title": f"⚠️ CE SKIP — Supply ({sup_l:,}–{sup_h:,}) Sellers Entry",
+            "action_plan": f"{sup_l:,} கீழ Reject உறுதி ஆனா PE | {sup_h:,} மேல Hold ஆனா CE",
             "tamil": (
                 f"Supply ({sup_l}–{sup_h}) பக்கத்துல Sellers என்ட்ரி ஆயிட்டாங்க (Last 15m {last_t}: {_fmt_compact(last_d)} | Sell {last_sp:.0f}%)."
                 f" புது CE-ல Careful! Rejection உறுதி ஆனா PE பார்க்கலாம்.{pcr_note}"
@@ -526,8 +546,9 @@ def _build_trade_opinion(
         return {
             "code": "DEMAND_BUYERS_CAREFUL",
             "color": "AMBER",
-            "banner": f"CAUTION: BUYERS AT DEMAND {dem_l}-{dem_h} | PE CAREFUL | {b_pts}/3 BULL",
-            "title": f"⚠️ DEMAND ZONE-ல BUYERS என்ட்ரி! (PE Careful | {b_pts}/3 BULL)",
+            "banner": f"BOUNCE WATCH: DEMAND {dem_l}-{dem_h} | PE SKIP | {b_pts}/3 BULL",
+            "title": f"⚠️ PE SKIP — Demand ({dem_l:,}–{dem_h:,}) Bounce Watch",
+            "action_plan": f"{dem_h:,} மேல Bounce Hold ஆனா CE | {dem_l:,} கீழ Break ஆனா PE",
             "tamil": (
                 f"Demand ({dem_l}–{dem_h}) பக்கத்துல Buyers தடுக்குறாங்க (Last 15m {last_t}: {_fmt_compact(last_d)} | Buy {last_bp:.0f}%)."
                 f" புது PE-ல Careful! Bounce உறுதி ஆனா CE பார்க்கலாம்.{pcr_note}"
@@ -536,24 +557,26 @@ def _build_trade_opinion(
 
     # 2. Sharp 3/3 A+ Confluence Signals (OI Walls + VWAP + 15m Flow ALL AGREE!)
     if b_pts == 3:
-        cw_txt = f" | CW {cw}" if cw else ""
+        cw_txt = f" | CW {cw:,}" if cw else ""
         return {
             "code": "A+_CE_SETUP",
             "color": "GREEN",
-            "banner": f"A+ CE (3/3) | OI+VWAP+15M BULL | BUY {sess_buy_pct:.0f}%{cw_txt}",
-            "title": "🔥🟢 3/3 A+ CE SETUP! (OI + VWAP + 15m மூணுமே BULL)",
+            "banner": f"A+ CE BUY (3/3) | OI+VWAP+15M BULL | BUY {sess_buy_pct:.0f}%",
+            "title": "🔥🟢 CE BUY (3/3 A+) — OI + VWAP + 15m BULL",
+            "action_plan": f"Strong CE Setup | VWAP {vwap:,.0f} மேல hold | Supply {sup_l:,}–{sup_h:,}{cw_txt}-ல book",
             "tamil": (
                 f"15m Buyers ({sess_buy_pct:.0f}%, Last {_fmt_compact(last_d)}) + VWAP மேல + OI Bullish மூணும் ஒண்ணா align ஆயிருக்கு!"
                 f" Strong CE Side வாய்ப்பு! (Supply {sup_l}–{sup_h}{cw_txt} பக்கத்துல profit book).{pcr_note}"
             ),
         }
     if r_pts == 3:
-        pw_txt = f" | PW {pw}" if pw else ""
+        pw_txt = f" | PW {pw:,}" if pw else ""
         return {
             "code": "A+_PE_SETUP",
             "color": "RED",
-            "banner": f"A+ PE (3/3) | OI+VWAP+15M BEAR | SELL {sess_sell_pct:.0f}%{pw_txt}",
-            "title": "🔥🔴 3/3 A+ PE SETUP! (OI + VWAP + 15m மூணுமே BEAR)",
+            "banner": f"A+ PE BUY (3/3) | OI+VWAP+15M BEAR | SELL {sess_sell_pct:.0f}%",
+            "title": "🔥🔴 PE BUY (3/3 A+) — OI + VWAP + 15m BEAR",
+            "action_plan": f"Strong PE Setup | VWAP {vwap:,.0f} கீழ hold | Demand {dem_l:,}–{dem_h:,}{pw_txt}-ல book",
             "tamil": (
                 f"15m Sellers ({sess_sell_pct:.0f}%, Last {_fmt_compact(last_d)}) + VWAP கீழ + OI Bearish மூணும் ஒண்ணா align ஆயிருக்கு!"
                 f" Strong PE Side வாய்ப்பு! (Demand {dem_l}–{dem_h}{pw_txt} பக்கத்துல profit book).{pcr_note}"
@@ -565,8 +588,9 @@ def _build_trade_opinion(
         return {
             "code": "REVERSAL_BUYERS_ENTERING",
             "color": "AMBER",
-            "banner": f"SHIFT: BUYERS IN (15M {last_bp:.0f}%) | PE CAREFUL | {b_pts}/3 BULL",
-            "title": f"🔄 SELLERS இருந்தாலும் BUYERS உள்ள வர்றாங்க! ({b_pts}/3 BULL)",
+            "banner": f"BOUNCE SHIFT: BUYERS IN ({last_bp:.0f}%) | PE SKIP | {b_pts}/3 BULL",
+            "title": f"🔄 PE SKIP — Fresh Buyers Entry ({last_bp:.0f}%)",
+            "action_plan": f"VWAP {vwap:,.0f} மேல cross + hold ஆனா CE | இல்லனா Wait",
             "tamil": (
                 f"மொத்த Session Sell {sess_sell_pct:.0f}%, ஆனா Last 15m ({last_t})-ல Buyers {_fmt_compact(last_d)} ({last_bp:.0f}%) வந்துருக்காங்க!"
                 f" புது PE-ல Careful; VWAP ({vwap:,.0f}) மேல & OI confirm ஆனா CE வாய்ப்பு.{pcr_note}"
@@ -576,8 +600,9 @@ def _build_trade_opinion(
         return {
             "code": "REVERSAL_SELLERS_ENTERING",
             "color": "AMBER",
-            "banner": f"SHIFT: SELLERS IN (15M {last_sp:.0f}%) | CE CAREFUL | {r_pts}/3 BEAR",
-            "title": f"🔄 BUYERS இருந்தாலும் SELLERS உள்ள வர்றாங்க! ({r_pts}/3 BEAR)",
+            "banner": f"REJECTION SHIFT: SELLERS IN ({last_sp:.0f}%) | CE SKIP | {r_pts}/3 BEAR",
+            "title": f"🔄 CE SKIP — Fresh Sellers Entry ({last_sp:.0f}%)",
+            "action_plan": f"VWAP {vwap:,.0f} கீழ cross + hold ஆனா PE | இல்லனா Wait",
             "tamil": (
                 f"மொத்த Session Buy {sess_buy_pct:.0f}%, ஆனா Last 15m ({last_t})-ல Sellers {_fmt_compact(last_d)} ({last_sp:.0f}%) வந்துருக்காங்க!"
                 f" புது CE-ல Careful; VWAP ({vwap:,.0f}) கீழ & OI confirm ஆனா PE வாய்ப்பு.{pcr_note}"
@@ -590,8 +615,9 @@ def _build_trade_opinion(
         return {
             "code": "CE_SIDE_BIAS",
             "color": "GREEN",
-            "banner": f"CE BIAS (2/3) | WAIT {miss} | BUY {sess_buy_pct:.0f}% | 15M {_fmt_compact(last_d)}",
-            "title": f"🟢 2/3 CE SIDE BIAS ({miss} Confirm இன்னும் வரல)",
+            "banner": f"CE BIAS (2/3) | WAIT {miss} | BUY {sess_buy_pct:.0f}%",
+            "title": f"🟢 CE BIAS (2/3) — {miss} Confirm Pending",
+            "action_plan": f"{sup_l:,}–{sup_h:,} நோக்கி CE (light) | {miss} align ஆனா full 3/3 CE!",
             "tamil": (
                 f"2/3 Pillars BULLISH (OI:{oi_v} | VWAP:{vw_v} | 15M:{fl_v})."
                 f" சின்ன size-ல CE வாய்ப்பு; {miss} align ஆனா 3/3 A+ ஆகும்! (Supply {sup_l}–{sup_h}).{pcr_note}"
@@ -602,8 +628,9 @@ def _build_trade_opinion(
         return {
             "code": "PE_SIDE_BIAS",
             "color": "RED",
-            "banner": f"PE BIAS (2/3) | WAIT {miss} | SELL {sess_sell_pct:.0f}% | 15M {_fmt_compact(last_d)}",
-            "title": f"🔴 2/3 PE SIDE BIAS ({miss} Confirm இன்னும் வரல)",
+            "banner": f"PE BIAS (2/3) | WAIT {miss} | SELL {sess_sell_pct:.0f}%",
+            "title": f"🔴 PE BIAS (2/3) — {miss} Confirm Pending",
+            "action_plan": f"{dem_l:,}–{dem_h:,} நோக்கி PE (light) | {miss} align ஆனா full 3/3 PE!",
             "tamil": (
                 f"2/3 Pillars BEARISH (OI:{oi_v} | VWAP:{vw_v} | 15M:{fl_v})."
                 f" சின்ன size-ல PE வாய்ப்பு; {miss} align ஆனா 3/3 A+ ஆகும்! (Demand {dem_l}–{dem_h}).{pcr_note}"
@@ -614,7 +641,8 @@ def _build_trade_opinion(
         "code": "SIDEWAYS_WAIT",
         "color": "AMBER",
         "banner": f"WAIT ({max(b_pts, r_pts)}/3) | OI:{oi_v} VWAP:{vw_v} 15M:{fl_v}",
-        "title": f"🟡 MIXED / SIDEWAYS ({max(b_pts, r_pts)}/3) — BREAKOUT வரை WAIT!",
+        "title": f"🟡 WAIT / MIXED ({max(b_pts, r_pts)}/3) — No Clean Trend",
+        "action_plan": f"{sup_h:,} மேல Break = CE | {dem_l:,} கீழ Break = PE | நடுவுல Skip!",
         "tamil": (
             f"3 Pillars ஒண்ணா align ஆகல (OI:{oi_v} | VWAP:{vw_v} | 15M:{fl_v})."
             f" {sup_h} மேல break ஆனா CE | {dem_l} கீழ break ஆனா PE — அதுவரை Wait!{pcr_note}"
@@ -628,16 +656,20 @@ def compute_nifty_cvd_snapshot(
     chain: Optional[dict] = None,
     briefing: Optional[dict] = None,
     live_fut_cvd: Optional[float] = None,
+    symbol: str = "NIFTY",
 ) -> Dict[str, Any]:
-    """Build NIFTY 15m decision candles, Supply/Demand zones, Buyers% vs Sellers% & CVD opinion."""
+    """Build SENSEX or NIFTY 15m decision candles, Supply/Demand zones, Buyers% vs Sellers% & CVD opinion."""
+    sym = "SENSEX" if "SENSEX" in str(symbol or "NIFTY").upper() else "NIFTY"
+    etf_ticker = "HDFCSENSEX.NS" if sym == "SENSEX" else "NIFTYBEES.NS"
+    etf_label = "HDFCSENSEX 15M VOL PROXY" if sym == "SENSEX" else "NIFTYBEES 15M VOL PROXY"
     if bars_5m is None:
-        bars_5m = fetch_yahoo_ohlc("NIFTY", range_str="5d", interval="5m")
+        bars_5m = fetch_yahoo_ohlc(sym, range_str="5d", interval="5m")
     if not bars_5m:
-        raise ValueError("No NIFTY 5m bars available for chart generation")
+        raise ValueError(f"No {sym} 5m bars available for chart generation")
 
     if vol_bars_5m is None:
         try:
-            vol_bars_5m = fetch_niftybees_5m_bars("5d")
+            vol_bars_5m = fetch_etf_vol_5m_bars(etf_ticker, "5d") if sym == "SENSEX" else fetch_niftybees_5m_bars("5d")
         except Exception:
             vol_bars_5m = []
 
@@ -729,20 +761,20 @@ def compute_nifty_cvd_snapshot(
     sess_sell_pct = round((tot_sell / tot_all) * 100.0, 1)
 
     spot = float((chain or {}).get("spotLtp") or session_bars[-1]["close"])
-    cvd_source = "NIFTYBEES 15M VOL PROXY"
+    cvd_source = etf_label
     cvd_current = int(session_bars[-1]["cvd"])
     if live_fut_cvd is not None and abs(float(live_fut_cvd)) > 0:
         cvd_source = "KOTAK FUTURES LIVE WS"
         cvd_current = int(round(float(live_fut_cvd)))
     elif matched_vol_count == 0:
-        cvd_source = "INTRADAY 15M PRICE DELTA"
+        cvd_source = f"{sym} 15M PRICE FLOW"
 
     # Last 30m (last 2 x 15m candles) + Last 15m candle
     recent_delta_sum = sum(int(x["delta"]) for x in session_bars[-2:])
     last_bar = session_bars[-1]
     last_15m_delta = int(last_bar["delta"])
 
-    zones = _compute_supply_demand_zones(session_bars, spot, chain=chain, briefing=briefing)
+    zones = _compute_supply_demand_zones(session_bars, spot, chain=chain, briefing=briefing, symbol=sym)
     confluence = _evaluate_three_pillar_confluence(
         spot=spot,
         vwap=float(last_bar["vwap"]),
@@ -752,6 +784,7 @@ def compute_nifty_cvd_snapshot(
         last_bar=last_bar,
         cvd_current=cvd_current,
         chain=chain,
+        symbol=sym,
     )
     opinion = _build_trade_opinion(
         spot=spot,
@@ -763,6 +796,7 @@ def compute_nifty_cvd_snapshot(
         cvd_current=cvd_current,
         pcr=(chain or {}).get("pcr"),
         confluence=confluence,
+        symbol=sym,
     )
 
     if opinion["code"] in ("A+_CE_SETUP", "CE_SIDE_BIAS"):
@@ -784,7 +818,7 @@ def compute_nifty_cvd_snapshot(
     last_bar_time = str(session_bars[-1].get("time") or now.strftime("%H:%M"))
 
     return {
-        "symbol": "NIFTY",
+        "symbol": sym,
         "timeframe": "15m",
         "generated_at": now.strftime("%Y-%m-%d %H:%M IST"),
         "session_date": session_date,
@@ -807,6 +841,7 @@ def compute_nifty_cvd_snapshot(
         "decision_color": opinion["color"],
         "decision_banner": opinion["banner"],
         "decision_title": opinion["title"],
+        "action_plan": opinion.get("action_plan", ""),
         "decision_tamil": opinion["tamil"],
         "confluence": confluence,
         "cvd_bias": cvd_bias,
@@ -856,9 +891,11 @@ def render_nifty_cvd_png(snapshot: Dict[str, Any]) -> bytes:
     last_15d = int(snapshot.get("last_15m_delta", 0))
 
     # Header bar
+    sym_hdr = "SENSEX" if "SENSEX" in str(snapshot.get("symbol", "NIFTY")).upper() else "NIFTY 50"
+    is_sx = sym_hdr == "SENSEX"
     cv.fill_rect(12, 10, W - 12, 74, C_PANEL)
     cv.draw_rect_border(12, 10, W - 12, 74, C_BORDER, 1)
-    cv.draw_text(24, 16, f"NIFTY 50  15M DECISION CHART  ({snapshot['session_date']} {snapshot['last_bar_time']} IST)", C_TEXT, scale=2)
+    cv.draw_text(24, 16, f"{sym_hdr}  15M DECISION CHART  ({snapshot['session_date']} {snapshot['last_bar_time']} IST)", C_TEXT, scale=2)
     cv.draw_text(24, 34, f"SRC: {snapshot['cvd_source']} | VWAP: {snapshot['vwap']} | 15M DELTA: {_fmt_compact(last_15d)}", C_MUTED, scale=1)
 
     # 4 KPI Cards inside Header bottom strip
@@ -889,9 +926,10 @@ def render_nifty_cvd_png(snapshot: Dict[str, Any]) -> bytes:
     cv.draw_rect_border(px1, py1, px2, py2, C_BORDER, 1)
 
     all_prices = [float(b["high"]) for b in bars] + [float(b["low"]) for b in bars] + [sup_h, dem_l, spot]
-    p_max = max(all_prices) + 18.0
-    p_min = min(all_prices) - 18.0
-    p_span = max(25.0, p_max - p_min)
+    p_pad = 55.0 if is_sx else 18.0
+    p_max = max(all_prices) + p_pad
+    p_min = min(all_prices) - p_pad
+    p_span = max(80.0 if is_sx else 25.0, p_max - p_min)
 
     def py(price: float) -> int:
         ratio = (price - p_min) / p_span
@@ -1065,14 +1103,15 @@ def render_nifty_cvd_png(snapshot: Dict[str, Any]) -> bytes:
 
     cv.draw_text(
         20, H - 18,
-        "15M PROXY FLOW (NIFTYBEES) - CONFIRM WITH OI AND VWAP | RED=SUPPLY/SELLERS  GREEN=DEMAND/BUYERS  AMBER=VWAP",
+        f"15M PROXY FLOW ({'HDFCSENSEX' if is_sx else 'NIFTYBEES'}) - CONFIRM WITH OI AND VWAP | RED=SUPPLY/SELLERS  GREEN=DEMAND/BUYERS  AMBER=VWAP",
         C_MUTED, scale=1,
     )
     return cv.to_png_bytes()
 
 
 def format_cvd_telegram_caption(snap: Dict[str, Any]) -> str:
-    """Short & Sweet 5-line NIFTY 15m Decision + CVD Telegram Caption."""
+    """Clean, accurate 7-line SENSEX/NIFTY 15m Decision + Supply/Demand + OI + CVD Telegram card."""
+    sym = "SENSEX" if "SENSEX" in str(snap.get("symbol", "NIFTY")).upper() else "NIFTY"
     z = snap["zones"]
     buy_pct = float(snap.get("session_buy_pct", 50.0))
     sell_pct = float(snap.get("session_sell_pct", 50.0))
@@ -1083,15 +1122,24 @@ def format_cvd_telegram_caption(snap: Dict[str, Any]) -> str:
         f"{str(b.get('time', ''))}:{'+' if int(b.get('delta_score', 0)) > 0 else ''}{int(b.get('delta_score', 0))}"
         for b in (snap.get("bars") or [])[-4:]
     )
-    pw = f"PW {z['put_wall']}" if z.get("put_wall") else ""
-    cw = f"CW {z['call_wall']}" if z.get("call_wall") else ""
+    pw = f"PW {int(z['put_wall']):,}" if z.get("put_wall") else ""
+    cw = f"CW {int(z['call_wall']):,}" if z.get("call_wall") else ""
     pcr = f"PCR {snap['pcr']}" if snap.get("pcr") else ""
     wall_pcr = " | ".join(x for x in (pw, cw, pcr) if x)
     title = str(snap.get("decision_title", snap["cvd_bias"])).strip()
+    plan = str(snap.get("action_plan") or "").strip() or f"{int(z['supply_high']):,} மேல CE | {int(z['demand_low']):,} கீழ PE"
+    vw_arr = "▲" if float(snap["spot"]) >= float(snap["vwap"]) else "▼"
+    src_short = "HDFCSENSEX ETF" if "HDFCSENSEX" in str(snap.get("cvd_source", "")) else ("NIFTYBEES ETF" if "NIFTYBEES" in str(snap.get("cvd_source", "")) else "15M FLOW")
     return (
-        f"📊 NIFTY 15M ({snap['last_bar_time']}) | {snap['spot']:,.0f} (VWAP {snap['vwap']:,.0f})\n"
+        f"📊 {sym} 15M ({snap['last_bar_time']} IST) | {snap['spot']:,.0f} | VWAP {snap['vwap']:,.0f} {vw_arr}\n"
         f"{title} ({cf.get('conf_score', 0)}/3 {cf.get('conf_dir', 'MIXED')})\n"
-        f"🔢 Score: {sc_icon} {last_sc:+d}  ({score_strip})\n"
-        f"📍 Supply {z['supply_low']}–{z['supply_high']} | Demand {z['demand_low']}–{z['demand_high']}\n"
-        f"🏦 {wall_pcr + ' | ' if wall_pcr else ''}Buy {buy_pct:.0f}% / Sell {sell_pct:.0f}%"
+        f"✅ Plan: {plan}\n"
+        f"🔢 Score (-200..+200): {sc_icon} {last_sc:+d}  ({score_strip})\n"
+        f"📍 Supply: {int(z['supply_low']):,}–{int(z['supply_high']):,} (Skip CE) | Demand: {int(z['demand_low']):,}–{int(z['demand_high']):,} (Bounce)\n"
+        f"🏦 {wall_pcr + ' | ' if wall_pcr else ''}Buy {buy_pct:.0f}% / Sell {sell_pct:.0f}%\n"
+        f"ℹ️ OI={cf.get('oi_vote', 'NONE')} | VWAP={cf.get('vwap_vote', 'FLAT')} | 15M={cf.get('flow_vote', 'MIXED')} [{src_short}]"
     )
+
+
+compute_cvd_snapshot = compute_nifty_cvd_snapshot
+render_cvd_png = render_nifty_cvd_png

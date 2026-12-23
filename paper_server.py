@@ -47,7 +47,7 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
         return (
             "🤖 Kotak Safe Paper-Trade Agent Commands:\n"
             "/status - Live Agent, Scans, Entries & P&L\n"
-            "/cvd - Send NIFTY Supply/Demand + CVD Chart PNG\n"
+            "/cvd - Send SENSEX/NIFTY 15m Supply/Demand + CVD Chart PNG\n"
             "/morning - Today S/R, EOD Max Zone & M/W Patterns\n"
             "/quant - Activate Antigravity AGY_QUANT Engine\n"
             "/gamma50k - Activate Rs.50,000 Pure Gamma Mode (Car #1 OFF)\n"
@@ -70,17 +70,20 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
         )
 
     if cmd in ("/cvd", "/chart", "/sd"):
-        ok, detail, snap_cvd = engine.send_cvd_supply_demand_chart()
+        cvd_parts = raw_text.strip().upper().split()
+        sym_req = cvd_parts[1] if (len(cvd_parts) >= 2 and cvd_parts[1] in ("SENSEX", "NIFTY")) else None
+        ok, detail, snap_cvd = engine.send_cvd_supply_demand_chart(symbol=sym_req)
         if ok:
             return ""
         if snap_cvd:
             z = snap_cvd["zones"]
+            sym_s = snap_cvd.get("symbol", "SENSEX")
             return (
                 f"⚠️ Chart upload issue ({detail}), metrics:\n"
-                f"NIFTY {snap_cvd['spot']} | Supply {z['supply_low']}-{z['supply_high']} | "
+                f"{sym_s} {snap_cvd['spot']} | Supply {z['supply_low']}-{z['supply_high']} | "
                 f"Demand {z['demand_low']}-{z['demand_high']} | CVD {snap_cvd['cvd_value']:+,}"
             )
-        return f"⚠️ Could not generate NIFTY CVD chart: {detail}"
+        return f"⚠️ Could not generate CVD chart: {detail}"
 
     if cmd in ("/morning", "/levels", "/prep"):
         from morning_briefing import format_morning_telegram

@@ -1477,11 +1477,36 @@ def test_nifty_cvd_chart_and_half_hourly_schedule() -> None:
             assert ok and "Mock Photo Sent" in detail and out_snap is not None
             assert len(sent_photos) == 1
             cap_txt = sent_photos[0][3]
-            assert len(cap_txt.splitlines()) == 5, f"Expected short 5-line caption, got:\n{cap_txt}"
+            assert len(cap_txt.splitlines()) == 7, f"Expected clean 7-line caption, got:\n{cap_txt}"
             assert "NIFTY 15M" in cap_txt
-            assert "Score:" in cap_txt
-            assert "Supply " in cap_txt and "Demand " in cap_txt
+            assert "Plan:" in cap_txt
+            assert "Score (-200..+200):" in cap_txt
+            assert "Supply:" in cap_txt and "Demand:" in cap_txt
             assert "Buy " in cap_txt and "Sell " in cap_txt
+
+            # SENSEX 15m chart scaling + HDFCSENSEX proxy + auto-follow gamma_sensex_only!
+            sx_bars = [
+                {
+                    "ts": b["ts"], "date": b["date"], "time": b["time"],
+                    "open": round(b["open"] * 3.25, 1), "high": round(b["high"] * 3.25, 1),
+                    "low": round(b["low"] * 3.25, 1), "close": round(b["close"] * 3.25, 1),
+                    "volume": 0,
+                }
+                for b in sample_bars
+            ]
+            sx_chain = {
+                "spotLtp": 83000.0, "pcr": 1.12, "maxCallOiStrike": 83200, "maxPutOiStrike": 82800,
+                "strikes": [{"strike": 83200, "callOiChg": 50000}, {"strike": 82800, "putOiChg": 60000}],
+            }
+            eng.state["config"]["gamma_sensex_only"] = True
+            eng.latest_chains["SENSEX"] = sx_chain
+            ok_sx, _, snap_sx = eng.send_cvd_supply_demand_chart(bars_5m=sx_bars, vol_bars_5m=sample_vol_bars)
+            assert ok_sx and snap_sx["symbol"] == "SENSEX" and "HDFCSENSEX" in snap_sx["cvd_source"]
+            sx_cap = sent_photos[-1][3]
+            assert "SENSEX 15M" in sx_cap and len(sx_cap.splitlines()) == 7 and "Plan:" in sx_cap
+            assert sent_photos[-1][4].startswith("sensex_cvd_")
+            assert (snap_sx["zones"]["supply_high"] - snap_sx["zones"]["supply_low"]) >= 50
+            eng.state["config"]["gamma_sensex_only"] = False
 
             # 15-min Schedule check: Mon 10:00, 10:15, 10:30, 10:45, 11:00 trigger once; 10:01 & 10:07 skip; Sun skips
             orig_fetch = cvd_chart.fetch_niftybees_5m_bars
