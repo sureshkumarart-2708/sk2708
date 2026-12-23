@@ -2125,11 +2125,11 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
                 eng.state["open_position_2"] = None
                 eng.market_ticker["VIX"] = {"ltp": 13.5, "prev_close": 14.0, "chg": -0.5, "pct": -3.5}
                 eng.latest_chains["SENSEX"] = ch_hyb
-                eng.vwap_acc["SENSEX"]["val"] = 83020.0
+                eng.vwap_acc["SENSEX"]["val"] = 83150.0
                 eng.mtf_trends["SENSEX"] = {"alignment": "STRONG_BULL"}
                 eng.spot_histories["SENSEX"].clear()
                 for k in range(12):
-                    eng.spot_histories["SENSEX"].append({"ts": now_q - 240 + k * 20, "time": "09:16", "spot": 83100.0 + k * 7.2, "vwap": 83020.0, "pcr": 1.25})
+                    eng.spot_histories["SENSEX"].append({"ts": now_q - 240 + k * 20, "time": "09:16", "spot": 83100.0 + k * 7.2, "vwap": 83150.0, "pcr": 1.25})
                 eng.spot_histories["SENSEX"][-2]["spot"] = 83182.0
                 eng.spot_histories["SENSEX"][-1]["spot"] = 83180.0
                 paper_engine.datetime = type("FakeDtPre", (datetime,), {"now": classmethod(lambda cls, tz=None: datetime(2026, 12, 24, 9, 16, 25))})
@@ -2154,7 +2154,73 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
                 assert eng.state["open_position_2"]["kind"] == "GAMMA_BLAST"
                 assert eng.state["open_position_2"]["opt_type"] == "CE", f"Got pos: {eng.state['open_position_2']}"
                 assert "QUANTUM BUY CE" in eng.state["open_position_2"]["reason"], f"Expected Quantum Pass 2 trigger, got: {eng.state['open_position_2']['reason']}"
+                assert "[OI-FUEL]" in eng.state["open_position_2"]["reason"], f"Expected [OI-FUEL] tag, got: {eng.state['open_position_2']['reason']}"
                 assert eng.state["open_position_2"]["cost"] <= 98000.0
+                # Upgrade #5: Exact T1/T2 log label check (never print T1 as 2x=)
+                assert any("T1=" in lg and "T2=" in lg and "(2x)" in lg for lg in eng.state.get("signal_logs", [])), "Missing fixed T1/T2 log label"
+
+                # Upgrade #1: Anti-Chase blocks QUANTUM BUY when |Z| > 1.40
+                eng.state["open_position_2"] = None
+                eng.last_gamma_exit_ts = 0.0
+                eng.last_exit_ts_2 = 0.0
+                eng.vwap_acc["SENSEX"]["val"] = 82800.0
+                eng.spot_histories["SENSEX"].clear()
+                for k in range(12):
+                    eng.spot_histories["SENSEX"].append({"ts": now_q - 240 + k * 20, "time": "09:16", "spot": 83100.0 + k * 7.2, "vwap": 82800.0, "pcr": 1.25})
+                eng.spot_histories["SENSEX"][-2]["spot"] = 83182.0
+                eng.spot_histories["SENSEX"][-1]["spot"] = 83180.0
+                eng._evaluate_f1_team_locked("SENSEX")
+                assert eng.state["open_position_2"] is None, f"Anti-Chase MUST block |Z|>1.40 spike! Got {eng.state['open_position_2']}"
+
+                # Upgrade #3: QUANTUM_FLIP_CUT exits red CE (-10%) when Quantum flips strong BEAR (Q>=68)
+                eng.state["open_position_2"] = {
+                    "id": "GB-FLIP-TEST", "kind": "GAMMA_BLAST", "driver": "BUY_DRIVER", "gamma_mode": True,
+                    "deduct_charges": True, "date": eng.state["last_trade_date"], "symbol": "SENSEX",
+                    "contract": "SENSEX 83200 CE GAMMA", "strike": 83200, "opt_type": "CE",
+                    "qty": 200, "initial_qty": 200, "lot_size": 20, "lots": 10,
+                    "entry_ts": now_q - 30.0, "entry_time": "10:00:00", "entry_ltp": 100.0,
+                    "current_ltp": 100.0, "peak_ltp": 102.0, "sl_ltp": 82.0,
+                    "target1_ltp": 130.0, "target2_ltp": 200.0, "target_ltp": 200.0,
+                    "t1_hit": False, "trail_active": False, "cost": 20000.0, "mode": "AUTO", "reason": "Test",
+                }
+                ch_bear = {
+                    "spotLtp": 82920.0, "pcr": 0.65, "maxPutOiStrike": 82500, "maxCallOiStrike": 83200,
+                    "strikes": [{"strike": 83200, "callLtp": 90.0, "putLtp": 320.0, "callOiChg": 900000, "putOiChg": 100000}],
+                }
+                eng.vwap_acc["SENSEX"]["val"] = 83080.0
+                eng.mtf_trends["SENSEX"] = {"alignment": "STRONG_BEAR"}
+                eng.spot_histories["SENSEX"].clear()
+                for k in range(12):
+                    eng.spot_histories["SENSEX"].append({"ts": now_q - 240 + k * 20, "time": "10:00", "spot": 83040.0 - k * 11.0, "vwap": 83080.0, "pcr": 0.65})
+                eng._update_open_position_locked(ch_bear, "SENSEX", slot_key="open_position_2")
+                assert eng.state["open_position_2"] is None, "QUANTUM_FLIP_CUT should close losing CE on strong BEAR flip"
+                assert eng.state["closed_trades"][0]["exit_reason"] == "QUANTUM_FLIP_CUT"
+
+                # Upgrade #4: Quantum Rocket Hold widens trail (0.70*peak vs 0.78*peak) while Q>=65 stays aligned!
+                eng.state["open_position_2"] = {
+                    "id": "GB-HOLD-TEST", "kind": "GAMMA_BLAST", "driver": "BUY_DRIVER", "gamma_mode": True,
+                    "deduct_charges": True, "date": eng.state["last_trade_date"], "symbol": "SENSEX",
+                    "contract": "SENSEX 83200 CE GAMMA", "strike": 83200, "opt_type": "CE",
+                    "qty": 200, "initial_qty": 200, "lot_size": 20, "lots": 10,
+                    "entry_ts": now_q - 40.0, "entry_time": "10:05:00", "entry_ltp": 100.0,
+                    "current_ltp": 180.0, "peak_ltp": 180.0, "sl_ltp": 125.0,
+                    "target1_ltp": 130.0, "target2_ltp": 200.0, "target_ltp": 200.0,
+                    "t1_hit": True, "trail_active": True, "cost": 20000.0, "mode": "AUTO", "reason": "Test",
+                }
+                ch_bull = {
+                    "spotLtp": 83260.0, "pcr": 1.45, "maxPutOiStrike": 82900, "maxCallOiStrike": 83600,
+                    "strikes": [{"strike": 83200, "callLtp": 180.0, "putLtp": 90.0, "callOiChg": -200000, "putOiChg": 900000}],
+                }
+                eng.vwap_acc["SENSEX"]["val"] = 83080.0
+                eng.mtf_trends["SENSEX"] = {"alignment": "STRONG_BULL"}
+                eng.spot_histories["SENSEX"].clear()
+                for k in range(12):
+                    eng.spot_histories["SENSEX"].append({"ts": now_q - 240 + k * 20, "time": "10:05", "spot": 83150.0 + k * 10.0, "vwap": 83080.0, "pcr": 1.45})
+                eng._update_open_position_locked(ch_bull, "SENSEX", slot_key="open_position_2")
+                assert eng.state["open_position_2"] is not None
+                assert eng.state["open_position_2"]["quantum_hold"] is True
+                assert eng.state["open_position_2"]["sl_ltp"] == 132.0, f"Expected widened 1.32x hold floor, got {eng.state['open_position_2']['sl_ltp']}"
+
                 # Telemetry live lot preview + VIX move + straddle populated
                 tel_sx = eng._build_quantum_gamma_telemetry_locked(100000.0)["indices"]["SENSEX"]
                 assert tel_sx["est_ce_lots"] >= 5 and tel_sx["est_pe_lots"] >= 5 and tel_sx["vix_exp_move"] > 400 and tel_sx["atm_straddle"] > 100

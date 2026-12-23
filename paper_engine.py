@@ -1257,9 +1257,9 @@ class PaperTradeEngine:
                 lots = int(eff_budget // (ltp * lot_size))
                 if lots < 1:
                     continue
-                oi_cover_bonus = 8.0 if int(row.get(oi_chg_key) or 0) < 0 else 0.0
+                oi_cover_bonus = 22.0 if int(row.get(oi_chg_key) or 0) < 0 else 0.0
                 if hybrid_otm_on and is_otm and 0.9 <= steps_dist <= 2.35:
-                    # Prefer OTM +1/+2 high-gamma rocket with strong multi-lot leverage when Q>=70 or 0DTE afternoon
+                    # Prefer OTM +1/+2 high-gamma rocket with strong multi-lot leverage & OI short-covering fuel
                     otm_bonus = 18.0 if int(quant_score) >= 70 else 10.0
                     score = otm_bonus + oi_cover_bonus + min(14.0, lots * 0.35) - abs(steps_dist - 1.5) * 8.0
                 else:
@@ -1511,9 +1511,12 @@ class PaperTradeEngine:
                     strike, ltp, qty, lots = pick
                     st_step = SYMBOL_SPECS[symbol]["strike_step"]
                     st_tag = "OTM" if (abs(strike - spot_now) / max(1.0, st_step) > 1.25) else "ATM/±1"
-                    self.last_gamma_status = f"ACTIVE {symbol} {strike} {ot} [{st_tag}]"
+                    oi_k = "callOiChg" if ot == "CE" else "putOiChg"
+                    st_row = next((r for r in (chain.get("strikes") or []) if int(r.get("strike") or 0) == int(strike)), {})
+                    fuel_tag = " [OI-FUEL]" if int(st_row.get(oi_k) or 0) < 0 else ""
+                    self.last_gamma_status = f"ACTIVE {symbol} {strike} {ot} [{st_tag}]{fuel_tag}"
                     self._open_gamma_blast_position_locked(
-                        symbol, strike, ot, ltp, qty, lots, f"Clean Breakout {ot} [{st_tag}] (Spot {spot_now:.0f} vs VWAP {vwap:.0f}, Rng {rng_show:.0f}, Q={quant_score})", "AUTO",
+                        symbol, strike, ot, ltp, qty, lots, f"Clean Breakout {ot} [{st_tag}]{fuel_tag} (Spot {spot_now:.0f} vs VWAP {vwap:.0f}, Rng {rng_show:.0f}, Q={quant_score})", "AUTO",
                         slot_key=slot_key,
                     )
                     return True
@@ -1971,7 +1974,7 @@ class PaperTradeEngine:
             "reason": reason,
             "mode": mode,
         }
-        self._log_signal_locked(f"⚡ GAMMA BLAST {contract} x{qty} ({lots}L) @ Rs.{ltp:.2f} | Budget Rs.{cost:,.0f} | 2x={t1_ltp} | SL={sl_ltp}")
+        self._log_signal_locked(f"⚡ GAMMA BLAST {contract} x{qty} ({lots}L) @ Rs.{ltp:.2f} | Budget Rs.{cost:,.0f} | T1={t1_ltp} (+30%) | T2={t2_ltp} (2x) | SL={sl_ltp}")
         self._save_state_locked()
         self._notify(
             f"⚡ GAMMA BLAST ROCKET ({mode})\n"
@@ -2683,20 +2686,38 @@ class PaperTradeEngine:
                         f"T1 Profit Locked @ Rs.{round(entry_ltp * 1.25, 2):.2f} -> Chasing T2!"
                     )
 
-            # Profit Run & T1/T2 Ladder: T1 (+30%) locks T1 Profit Floor (+25%), rides T1->T2 & Unlimited past T2!
+            # Live Quantum conviction for active Gamma management (Upgrade #3 Flip Cut + #4 Rocket Hold)
+            q_live_score = 0
+            q_live_dir = ""
+            pos_sym = str(pos.get("symbol", "SENSEX"))
+            if len(self.spot_histories.get(pos_sym, [])) >= 4:
+                sp_q = float(chain.get("spotLtp") or 0.0)
+                vw_q = float(self.vwap_acc[pos_sym]["val"] or sp_q)
+                if sp_q > 0:
+                    z_q = self._compute_spot_zscore_locked(pos_sym, sp_q, vw_q)
+                    inst_q = self._evaluate_institutional_secrets_locked(pos_sym, chain)
+                    conv_q = self._compute_quant_conviction_locked(pos_sym, chain, sp_q, vw_q, z_q, inst_q)
+                    q_live_score = int(conv_q["score"])
+                    q_live_dir = str(conv_q["direction"])
+            want_dir = "BULL" if pos["opt_type"] == "CE" else "BEAR"
+            opp_dir = "BEAR" if pos["opt_type"] == "CE" else "BULL"
+            q_aligned_strong = (q_live_dir == want_dir and q_live_score >= 65)
+            pos["quantum_hold"] = bool(q_aligned_strong and peak_mult >= 1.30)
+
+            # Profit Run & T1/T2 Ladder: T1 (+30%) locks +25% floor; Quantum Rocket Hold widens trail on strong Q>=65 trend!
             cur_sl = float(pos["sl_ltp"])
             if peak_mult >= 4.0:
-                new_sl = max(round(entry_ltp * 3.20, 2), round(peak_ltp * 0.82, 2))
+                new_sl = max(round(entry_ltp * (3.15 if q_aligned_strong else 3.20), 2), round(peak_ltp * (0.76 if q_aligned_strong else 0.82), 2))
             elif peak_mult >= 3.0:
-                new_sl = max(round(entry_ltp * 2.30, 2), round(peak_ltp * 0.78, 2))
+                new_sl = max(round(entry_ltp * (2.25 if q_aligned_strong else 2.30), 2), round(peak_ltp * (0.72 if q_aligned_strong else 0.78), 2))
             elif peak_mult >= 2.0:
-                new_sl = max(round(entry_ltp * 1.65, 2), round(peak_ltp * 0.75, 2))
+                new_sl = max(round(entry_ltp * (1.60 if q_aligned_strong else 1.65), 2), round(peak_ltp * (0.68 if q_aligned_strong else 0.75), 2))
                 if not pos.get("t2_hit"):
                     pos["t2_hit"] = True
                     self.state["metrics"]["t2_hits"] = int(self.state["metrics"].get("t2_hits", 0)) + 1
                     self._notify(f"🚀 GAMMA T2 (2X) HIT! {pos['contract']} @ Rs.{live_ltp:.2f} (+Rs.{pnl:,.0f}) | Trail Locked at Rs.{new_sl:.2f}")
             elif peak_mult >= 1.60:
-                new_sl = max(round(entry_ltp * 1.38, 2), round(peak_ltp * 0.78, 2))
+                new_sl = max(round(entry_ltp * (1.32 if q_aligned_strong else 1.38), 2), round(peak_ltp * (0.70 if q_aligned_strong else 0.78), 2))
             elif peak_mult >= 1.30:
                 new_sl = round(entry_ltp * 1.25, 2)
             else:
@@ -2712,6 +2733,14 @@ class PaperTradeEngine:
             sq_hhmm = str(self.state["config"].get("square_off_hhmm", "15:25"))
             if live_ltp <= float(pos["sl_ltp"]):
                 exit_reason = f"ROCKET_TRAIL_{peak_mult:.1f}x" if pos.get("trail_active") else "GAMMA_MICRO_SL"
+            elif (
+                held_sec >= 20.0
+                and (not pos.get("trail_active"))
+                and (-16.0 <= pnl_pct <= -8.0)
+                and q_live_dir == opp_dir
+                and q_live_score >= 68
+            ):
+                exit_reason = "QUANTUM_FLIP_CUT"
             elif held_sec >= 900.0 and live_ltp < (entry_ltp * 0.90) and peak_mult < 1.20:
                 exit_reason = "THETA_TIME_STOP_15M"
             elif held_sec >= 1200.0 and live_ltp <= entry_ltp and peak_mult < 1.15:
@@ -4062,21 +4091,28 @@ class PaperTradeEngine:
                     for conv_sc, s, ch_s, sp, vw, zp, inst, conv, iq in cand_list:
                         if conv_sc < 70:
                             continue
+                        z_val_q = float(zp["z"])
+                        # Upgrade #1: Anti-Chase Guard — fire QUANTUM BUY only on fresh moves (0.45 <= |Z| <= 1.40), never top/bottom spikes!
+                        if not (0.45 <= abs(z_val_q) <= 1.40):
+                            continue
                         want_q_ce = sp > vw and conv.get("direction") == "BULL"
                         want_q_pe = sp < vw and conv.get("direction") == "BEAR"
                         if not (want_q_ce or want_q_pe):
                             continue
                         ot_q = "CE" if want_q_ce else "PE"
-                        pick_q = self._pick_gamma_blast_strike(s, ch_s, ot_q, float(self.state["cash"]), budget=q_bgt, z_score=float(zp["z"]), quant_score=int(conv_sc))
+                        pick_q = self._pick_gamma_blast_strike(s, ch_s, ot_q, float(self.state["cash"]), budget=q_bgt, z_score=z_val_q, quant_score=int(conv_sc))
                         if pick_q:
                             st_q, ltp_q, qty_q, lots_q = pick_q
                             st_step_q = SYMBOL_SPECS[s]["strike_step"]
                             st_tag_q = "OTM" if (abs(st_q - sp) / max(1.0, st_step_q) > 1.25) else "ATM/±1"
+                            oi_kq = "callOiChg" if ot_q == "CE" else "putOiChg"
+                            st_row_q = next((r for r in (ch_s.get("strikes") or []) if int(r.get("strike") or 0) == int(st_q)), {})
+                            fuel_tag_q = " [OI-FUEL]" if int(st_row_q.get(oi_kq) or 0) < 0 else ""
                             m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
-                            self.last_gamma_status = f"ACTIVE {s} {st_q} {ot_q} [QUANT {conv_sc} {st_tag_q}]"
+                            self.last_gamma_status = f"ACTIVE {s} {st_q} {ot_q} [QUANT {conv_sc} {st_tag_q}]{fuel_tag_q}"
                             self._open_gamma_blast_position_locked(
                                 s, st_q, ot_q, ltp_q, qty_q, lots_q,
-                                f"QUANTUM BUY {ot_q} [{st_tag_q}] (Q={conv_sc}/100, Z={float(zp['z']):+.2f}, Spot {sp:.0f} vs VWAP {vw:.0f})",
+                                f"QUANTUM BUY {ot_q} [{st_tag_q}]{fuel_tag_q} (Q={conv_sc}/100, Z={z_val_q:+.2f}, Spot {sp:.0f} vs VWAP {vw:.0f})",
                                 "AUTO", slot_key="open_position_2",
                             )
                             entered_car2 = True

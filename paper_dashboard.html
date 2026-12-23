@@ -563,6 +563,7 @@
             <span class="tag ${pos.mode === 'AUTO' ? 'auto' : 'man'}">${pos.mode}</span>
             <span class="pill" style="margin-left:4px;">${pos.lots || 1}L (${pos.qty})</span>
             ${pos.t1_hit ? '<span class="pill pass" style="margin-left:4px;">🎯 T1 LOCKED</span>' : ''}
+            ${pos.quantum_hold ? '<span class="pill cyan" style="margin-left:4px;">🚀 Q-HOLD</span>' : ''}
           </div>
           <div style="display:flex; align-items:center; gap:8px;">
             <span class="${cls}" style="font-size:16px; font-weight:800;">${fmtInr(pos.unrealized_pnl)} (${pos.pnl_pct >= 0 ? "+" : ""}${pos.pnl_pct}%)</span>
