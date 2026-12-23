@@ -3265,6 +3265,78 @@ class PaperTradeEngine:
         threading.Thread(target=self.send_cvd_supply_demand_chart, daemon=True).start()
         return True
 
+    def send_checkpoint_telegram(self, slot_hhmm: str) -> Tuple[bool, str]:
+        """Send concise Buying-Only live health/entries/P&L checkpoint report to Telegram (09:10/10:00/12:00/14:00/14:45 IST)."""
+        with self.lock:
+            snap = self.get_snapshot_locked()
+            w = snap["wallet"]
+            qg = snap["quantum_gamma"]
+            cfg = snap["config"]
+            sx = qg["indices"]["SENSEX"]
+            age = int(qg.get("last_tick_age_sec") or 0)
+            auto_on = bool(snap.get("auto_trade_enabled"))
+            shots = int(qg.get("auto_shots") or 0)
+            max_s = int(cfg.get("max_auto_trades_per_day") or 25)
+            wins = int(qg.get("auto_wins") or 0)
+            rows = int(qg.get("auto_trades") or 0)
+            pnl = float(qg.get("auto_pnl") or 0.0)
+            pos2 = snap.get("open_position_2")
+            last_log = (snap.get("signal_logs") or ["--"])[0][:100]
+            issues = []
+            if not auto_on:
+                issues.append("AUTO_OFF")
+            if float(sx.get("spot") or 0) <= 0:
+                issues.append("NO_SENSEX_SPOT")
+            if slot_hhmm != "09:10" and age > 45:
+                issues.append(f"STALE_TICK_{age}s")
+            hdr = f"⚠️ CHECK NEEDED ({', '.join(issues)})" if issues else "✅ ALL RUNNING CLEAN"
+            open_txt = f"{pos2['contract']} ({pos2.get('lots',1)}L | {pos2.get('pnl_pct',0):+.1f}%)" if pos2 else "None (Scanning)"
+            sup_z = sx.get("supply_zone") or "--"
+            dem_z = sx.get("demand_zone") or "--"
+            mode_lbl = "PRE-MARKET CHECK" if slot_hhmm == "09:10" else "LIVE CHECK"
+            msg = (
+                f"🩺 SENSEX {mode_lbl} ({slot_hhmm} IST) — {hdr}\n"
+                f"Spot: {sx['spot']:,.0f} | VWAP: {sx['vwap']:,.0f} | Est: {sx['est_ce_strike']}CE~{sx['est_ce_lots']}L / {sx['est_pe_strike']}PE~{sx['est_pe_lots']}L\n"
+                f"Zones: 🔴 Sup {sup_z} | 🟢 Dem {dem_z}\n"
+                f"AUTO: {'ON' if auto_on else 'OFF'} | Shots: {shots}/{max_s} | Wins: {wins}/{rows} | Day NET: Rs.{pnl:+,.0f}\n"
+                f"Open: {open_txt} | Tick Age: {age}s\n"
+                f"Last: {last_log}"
+            )
+        return self.notifier.send_sync(msg)
+
+    def _maybe_send_checkpoint_report_locked(self, now: Optional[datetime] = None) -> bool:
+        """Auto-send Telegram health & trade check at 09:10, 10:00, 12:00, 14:00, 14:45 IST (Mon-Fri, once per slot)."""
+        if self.state.get("demo_mode"):
+            return False
+        from morning_briefing import ist_now
+
+        cur = now or ist_now()
+        if cur.weekday() >= 5:
+            return False
+        targets = (
+            (9, 10, "09:10"),
+            (10, 0, "10:00"),
+            (12, 0, "12:00"),
+            (14, 0, "14:00"),
+            (14, 45, "14:45"),
+        )
+        hit_lbl = None
+        cur_m = cur.hour * 60 + cur.minute
+        for th, tm, lbl in targets:
+            tgt_m = th * 60 + tm
+            if 0 <= (cur_m - tgt_m) <= 2:
+                hit_lbl = lbl
+                break
+        if not hit_lbl:
+            return False
+        slot_key = f"{cur.strftime('%Y-%m-%d')} {hit_lbl}"
+        if self.state.get("last_checkpoint_slot") == slot_key:
+            return False
+        self.state["last_checkpoint_slot"] = slot_key
+        self._save_state_locked()
+        threading.Thread(target=self.send_checkpoint_telegram, args=(hit_lbl,), daemon=True).start()
+        return True
+
     def _record_skip_locked(self, reason: str) -> None:
         m = self.state.setdefault("metrics", {})
         m["skipped_signals"] = int(m.get("skipped_signals", 0)) + 1
@@ -4398,6 +4470,7 @@ class PaperTradeEngine:
                 self._refresh_morning_briefing_async(symbol)
             self._maybe_send_morning_briefing_locked()
             self._maybe_send_cvd_chart_locked()
+            self._maybe_send_checkpoint_report_locked()
             self._maybe_send_eod_summary_locked()
             return chain
 
@@ -5336,6 +5409,26 @@ class PaperTradeEngine:
             atm_row = next((r for r in (ch_s.get("strikes") or []) if int(r.get("strike") or 0) == atm_k), None) if atm_k else None
             atm_straddle = round(float(atm_row.get("callLtp") or 0.0) + float(atm_row.get("putLtp") or 0.0), 1) if atm_row else 0.0
             vix_exp_move = int(round(sp * (vix_val / 100.0) / math.sqrt(252.0))) if sp > 0 else 0
+            # Supply / Demand Zone preview (15m CVD snapshot -> Morning Briefing -> Live OI Wall fallback)
+            sup_zone_txt, dem_zone_txt, zone_src = "--", "--", ""
+            last_cvd = getattr(self, "last_cvd_snapshot", None) or {}
+            if last_cvd.get("symbol") == s and last_cvd.get("supply_zone") and last_cvd.get("demand_zone"):
+                sup_zone_txt = str(last_cvd["supply_zone"]).replace("-", "–")
+                dem_zone_txt = str(last_cvd["demand_zone"]).replace("-", "–")
+                zone_src = "15M"
+            else:
+                mb_lv = (self.morning_briefings.get(s) or {}).get("levels") or {}
+                if mb_lv.get("minor_resistance") and mb_lv.get("minor_support"):
+                    sup_zone_txt = f"{int(round(float(mb_lv['minor_resistance'])))}–{int(round(float(mb_lv.get('minor_resistance_high') or mb_lv['minor_resistance'])))}"
+                    dem_zone_txt = f"{int(round(float(mb_lv.get('minor_support_low') or mb_lv['minor_support'])))}–{int(round(float(mb_lv['minor_support'])))}"
+                    zone_src = "BRIEF"
+                elif ch_s.get("maxCallOiStrike") and ch_s.get("maxPutOiStrike"):
+                    zw = 50 if s == "SENSEX" else 20
+                    cw_z = int(ch_s["maxCallOiStrike"])
+                    pw_z = int(ch_s["maxPutOiStrike"])
+                    sup_zone_txt = f"{cw_z - zw}–{cw_z + zw}"
+                    dem_zone_txt = f"{pw_z - zw}–{pw_z + zw}"
+                    zone_src = "OI WALL"
             indices[s] = {
                 "spot": round(sp, 2),
                 "chg": round(float(tk_s.get("chg") or 0.0), 2),
@@ -5365,6 +5458,9 @@ class PaperTradeEngine:
                 "est_pe_lots": est_pe[3] if est_pe else 0,
                 "atm_straddle": atm_straddle,
                 "vix_exp_move": vix_exp_move,
+                "supply_zone": sup_zone_txt,
+                "demand_zone": dem_zone_txt,
+                "zone_src": zone_src,
             }
 
         today_trades = list(self._trades_today_locked())

@@ -2248,9 +2248,17 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
                 assert eng.state["open_position_2"]["quantum_hold"] is True
                 assert eng.state["open_position_2"]["sl_ltp"] == 132.0, f"Expected widened 1.32x hold floor, got {eng.state['open_position_2']['sl_ltp']}"
 
-                # Telemetry live lot preview + VIX move + straddle populated
+                # Telemetry live lot preview + VIX move + straddle + Supply/Demand Zones populated
                 tel_sx = eng._build_quantum_gamma_telemetry_locked(100000.0)["indices"]["SENSEX"]
                 assert tel_sx["est_ce_lots"] >= 5 and tel_sx["est_pe_lots"] >= 5 and tel_sx["vix_exp_move"] > 400 and tel_sx["atm_straddle"] > 100
+                assert tel_sx["supply_zone"] != "--" and tel_sx["demand_zone"] != "--"
+                # Cloud Telegram Checkpoint slots: 09:10, 10:00, 12:00, 14:00, 14:45 fire once; 10:05 & Sun skip
+                eng.state["last_checkpoint_slot"] = ""
+                assert eng._maybe_send_checkpoint_report_locked(datetime(2026, 12, 20, 9, 10)) is False
+                assert eng._maybe_send_checkpoint_report_locked(datetime(2026, 12, 24, 10, 5)) is False
+                for hh, mm in ((9, 10), (10, 0), (12, 0), (14, 0), (14, 45)):
+                    assert eng._maybe_send_checkpoint_report_locked(datetime(2026, 12, 24, hh, mm)) is True
+                    assert eng._maybe_send_checkpoint_report_locked(datetime(2026, 12, 24, hh, mm + 1)) is False
 
                 # Continuous-loss block check: 4 consecutive losses (-Rs.60,000) MUST NOT trigger RED_FLAG_RISK or PIT_STOP_RESET!
                 td_lc = eng.state["last_trade_date"]

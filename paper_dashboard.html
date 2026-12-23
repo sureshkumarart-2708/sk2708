@@ -182,6 +182,16 @@
             <div id="sxPeDist" style="color:var(--muted);">--</div>
           </div>
         </div>
+        <div class="trig-row" style="margin-top:6px;">
+          <div class="trig-box pe" style="padding:5px 8px;">
+            <div style="color:#fca5a5; font-size:10px;">🔴 SUPPLY ZONE <span id="sxZSrc" style="opacity:0.75;"></span></div>
+            <div style="font-size:13px; font-weight:800; color:#fecaca;" id="sxSupZone">--</div>
+          </div>
+          <div class="trig-box ce" style="padding:5px 8px;">
+            <div style="color:#86efac; font-size:10px;">🟢 DEMAND ZONE</div>
+            <div style="font-size:13px; font-weight:800; color:#bbf7d0;" id="sxDemZone">--</div>
+          </div>
+        </div>
         <div class="qbar-wrap">
           <div class="qbar-meta">
             <span>⚛️ Quantum Conviction: <strong id="sxConv" style="color:var(--cyan);">--/100</strong></span>
@@ -215,6 +225,16 @@
             <div style="color:#fca5a5;">▼ PE BUY TRIGGER</div>
             <div class="tv neg" id="nfPeTrig">--</div>
             <div id="nfPeDist" style="color:var(--muted);">--</div>
+          </div>
+        </div>
+        <div class="trig-row" style="margin-top:6px;">
+          <div class="trig-box pe" style="padding:5px 8px;">
+            <div style="color:#fca5a5; font-size:10px;">🔴 SUPPLY ZONE <span id="nfZSrc" style="opacity:0.75;"></span></div>
+            <div style="font-size:13px; font-weight:800; color:#fecaca;" id="nfSupZone">--</div>
+          </div>
+          <div class="trig-box ce" style="padding:5px 8px;">
+            <div style="color:#86efac; font-size:10px;">🟢 DEMAND ZONE</div>
+            <div style="font-size:13px; font-weight:800; color:#bbf7d0;" id="nfDemZone">--</div>
           </div>
         </div>
         <div class="qbar-wrap">
@@ -520,6 +540,12 @@
         const peTxt = d.est_pe_lots > 0 ? `${d.est_pe_strike} PE ~${d.est_pe_lots}L` : "--";
         estEl.textContent = `Next Lots: ${ceTxt} | ${peTxt}`;
       }
+      const supEl = document.getElementById(pfx + "SupZone");
+      const demEl = document.getElementById(pfx + "DemZone");
+      const zsrcEl = document.getElementById(pfx + "ZSrc");
+      if (supEl) supEl.textContent = d.supply_zone || "--";
+      if (demEl) demEl.textContent = d.demand_zone || "--";
+      if (zsrcEl) zsrcEl.textContent = d.zone_src ? `(${d.zone_src})` : "";
     }
 
     function renderEquityCurve(curve, startCap) {
