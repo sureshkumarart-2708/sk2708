@@ -125,7 +125,7 @@ def test_credit_spread_and_http_endpoints() -> None:
                 base = f"http://127.0.0.1:{port}"
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
                 html = opener.open(base + "/").read().decode("utf-8")
-                assert "Auto Paper-Trade Agent Activity" in html and "Future Roadmap" in html
+                assert "AGENT · QUANTUM · GAMMA" in html and "BUYING ONLY" in html
                 state = json.loads(opener.open(base + "/api/state").read().decode("utf-8"))
                 assert state["urls"]["mobile"] == "http://10.0.0.5:0"
                 assert state["agent"]["scans_total"] >= 1
@@ -2078,10 +2078,64 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
             assert "daily_goal_unlimited" in (Path(paper_engine.__file__).resolve().parent / "paper_dashboard.html").read_text(encoding="utf-8")
             assert "UNLIMITED" in paper_server.handle_telegram_command(eng, "https://cloud.test", "/status")
             assert "UNLIMITED" in paper_server.handle_telegram_command(eng, "https://cloud.test", "/gamma50k")
+            qg_snap = eng.configure_quant_gamma_1l(reset_trades=True)
+            assert qg_snap["wallet"]["starting_capital"] == 100000.0
+            assert qg_snap["config"]["gamma_budget_inr"] == 100000.0
+            assert qg_snap["config"]["daily_profit_goal"] == 500000.0
+            assert qg_snap["config"]["max_daily_loss"] == 50000.0
+            assert qg_snap["config"]["max_auto_trades_per_day"] == 25
+            assert qg_snap["config"]["car1_sell_enabled"] is False
+            assert qg_snap["config"]["quant_buy_enabled"] is True
+            assert qg_snap["config"]["gamma_no_brakes"] is True
+            assert qg_snap["config"]["gamma_nifty_only"] is False
+            assert "indices" in qg_snap["quantum_gamma"] and "equity_curve" in qg_snap["quantum_gamma"]
+            assert "QUANT + GAMMA 1L" in paper_server.handle_telegram_command(eng, "https://cloud.test", "/qg")
+
+            # 7) Verify Quantum Option Buy Priority 2 fires cleanly (no selling, shares Gamma exits/budget/slots)
+            eng.is_live_market_open = lambda **kwargs: True
+            eng.state["auto_trade_enabled"] = True
+            q_dt = type("FakeDtQ", (datetime,), {"now": classmethod(lambda cls, tz=None: datetime(2026, 12, 24, 11, 20, 0))})
+            paper_engine.datetime = q_dt
+            with eng.lock:
+                eng.last_gamma_exit_ts = 0.0
+                eng.last_exit_ts_2 = 0.0
+                eng.state["open_position"] = None
+                eng.state["open_position_2"] = None
+                now_q = paper_engine.time.time()
+                eng.market_ticker["VIX"] = {"ltp": 13.5, "prev_close": 14.0, "chg": -0.5, "pct": -3.5}
+                eng.latest_chains["NIFTY"] = None
+                eng.spot_histories["NIFTY"].clear()
+                eng.latest_chains["SENSEX"] = {
+                    "spotLtp": 83180.0, "pcr": 1.25, "maxPutOiStrike": 82900, "maxCallOiStrike": 83500,
+                    "strikes": [
+                        {"strike": 83000, "callLtp": 290.0, "putLtp": 95.0, "callOiChg": 100000, "putOiChg": 450000},
+                        {"strike": 83100, "callLtp": 220.0, "putLtp": 130.0, "callOiChg": 120000, "putOiChg": 650000},
+                        {"strike": 83200, "callLtp": 165.0, "putLtp": 175.0, "callOiChg": 140000, "putOiChg": 550000},
+                        {"strike": 83300, "callLtp": 115.0, "putLtp": 235.0, "callOiChg": 110000, "putOiChg": 400000},
+                    ],
+                }
+                eng.vwap_acc["SENSEX"]["val"] = 83020.0
+                eng.mtf_trends["SENSEX"] = {"alignment": "STRONG_BULL"}
+                eng.spot_histories["SENSEX"].clear()
+                for k in range(12):
+                    sp_k = 83100.0 + k * 7.2
+                    eng.spot_histories["SENSEX"].append({"ts": now_q - 240 + k * 20, "time": "11:18", "spot": sp_k, "vwap": 83020.0, "pcr": 1.25})
+                # Prevent Gamma Pass 1 breakout trigger by keeping spot inside window? Actually make last tick == prev hi so Pass 1 stays quiet & Quantum Pass 2 fires!
+                eng.spot_histories["SENSEX"][-2]["spot"] = 83182.0
+                eng.spot_histories["SENSEX"][-1]["spot"] = 83180.0
+                eng._evaluate_f1_team_locked("SENSEX")
+                assert eng.state["open_position"] is None, "Car #1 MUST stay OFF in Buying-Only QUANT+GAMMA 1L"
+                assert eng.state["open_position_2"] is not None, "Quantum Pass 2 or Gamma Pass 1 should fire on strong aligned trend"
+                assert eng.state["open_position_2"]["kind"] == "GAMMA_BLAST"
+                assert eng.state["open_position_2"]["opt_type"] == "CE", f"Got pos: {eng.state['open_position_2']}"
+                assert "QUANTUM BUY CE" in eng.state["open_position_2"]["reason"], f"Expected Quantum Pass 2 trigger, got: {eng.state['open_position_2']['reason']}"
+                assert eng.state["open_position_2"]["cost"] <= 98000.0
+            paper_engine.datetime = orig_dt_cls
+
             html = (Path(paper_engine.__file__).resolve().parent / "paper_dashboard.html").read_text(encoding="utf-8")
-            for forbidden in ("budget: 5500", "gamma_shot_budget: 6500", "daily_goal: 7500"):
-                assert forbidden not in html, f"Forbidden hardcoded legacy value left in dashboard: {forbidden}"
-            for required in ("/api/gamma50k", "/api/car1", "applyGamma50k", "toggleCar1", "btnCar1Toggle", "btnStratGamma50k"):
+            for forbidden in ("budget: 5500", "gamma_shot_budget: 6500", "daily_goal: 7500", "IRON FLY", "BULL PUT", "BEAR CALL", "SAFE 75K", "SMART SPREAD", "CALENDAR", "STRADDLE", "btnCar1Toggle"):
+                assert forbidden not in html, f"Forbidden selling/legacy element left in buying-only dashboard: {forbidden}"
+            for required in ("/api/quant_gamma", "applyQuantGamma1L", "btnQuantGamma", "eqCurveSvg", "stAutoPnl", "stManualPnl", "posContainer2", "sxCeTrig", "nfCeTrig"):
                 assert required in html, f"Missing required UI hook in dashboard: {required}"
     finally:
         paper_engine.STATE_FILE = orig_state

@@ -141,6 +141,16 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
             f"Car #1 Sell: {'ON' if gb.get('car1_sell_enabled') else 'OFFLINE'} | T1 (+30%) Partial + 1.25x Lock -> T2 (2x+) Trail!"
         )
 
+    if cmd in ("/qg", "/quant_gamma", "/buy1l"):
+        qg = engine.configure_quant_gamma_1l(reset_trades=True)
+        return (
+            f"⚛️⚡ QUANT + GAMMA 1L ACTIVE! (BUYING ONLY — SELLING OFF)\n"
+            f"Capital: Rs.{qg['wallet']['starting_capital']:,.0f} | Max-Lot Budget: Rs.{qg['config']['gamma_budget_inr']:,.0f} (96% eff)\n"
+            f"Target: +Rs.{qg['config']['daily_profit_goal']:,.0f} | SL: -Rs.{qg['config']['max_daily_loss']:,.0f} | Max {qg['config']['gamma_max_shots_day']} Shots\n"
+            f"Markets: SENSEX + NIFTY (No-Brakes Clean) | Till {qg['config']['square_off_hhmm']} IST"
+            + (f"\n🌐 Cloud Dashboard: {mobile_url}" if mobile_url else "")
+        )
+
     if cmd in ("/gamma50k", "/gamma_50k"):
         g50 = engine.configure_gamma_50k(reset_trades=True)
         _dg = float(g50["config"]["daily_profit_goal"])
@@ -436,6 +446,28 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
             if self.path == "/api/car1":
                 en = data.get("enabled") if "enabled" in data else None
                 snap = engine.set_car1_enabled(enabled=en)
+                self._send_json(200, snap)
+                return
+
+            if self.path == "/api/quant_gamma":
+                _dg_raw = data.get("daily_goal")
+                _dg_val = float(_dg_raw) if _dg_raw is not None else float(os.getenv("DAILY_GOAL", "500000") or 500000.0)
+                _ml_raw = data.get("max_daily_loss")
+                _ml_val = float(_ml_raw) if _ml_raw is not None else float(os.getenv("MAX_DAILY_LOSS", "50000") or 50000.0)
+                _me_raw = data.get("max_entries")
+                _me_val = int(_me_raw) if _me_raw is not None else int(os.getenv("MAX_ENTRIES", "25") or 25)
+                _gn_def = os.getenv("GAMMA_NIFTY_ONLY", "0").strip() in ("1", "true", "True")
+                snap = engine.configure_quant_gamma_1l(
+                    reset_trades=bool(data.get("reset_trades", True)),
+                    capital=float(data.get("capital", os.getenv("GAMMA_CAPITAL", "100000")) or 100000.0),
+                    budget_inr=float(data.get("budget", os.getenv("GAMMA_SHOT_BUDGET", "100000")) or 100000.0),
+                    daily_goal=_dg_val,
+                    max_daily_loss=_ml_val,
+                    max_entries=_me_val,
+                    gamma_nifty_only=bool(data["gamma_nifty_only"]) if "gamma_nifty_only" in data else _gn_def,
+                    active_symbol=data.get("active_symbol"),
+                    square_off_hhmm=str(data.get("square_off_hhmm", os.getenv("SQUARE_OFF_HHMM", "15:25")) or "15:25"),
+                )
                 self._send_json(200, snap)
                 return
 
