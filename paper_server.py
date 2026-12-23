@@ -144,10 +144,11 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
     if cmd in ("/qg", "/quant_gamma", "/buy1l"):
         qg = engine.configure_quant_gamma_1l(reset_trades=True)
         _idx_qg = "SENSEX ONLY" if qg["config"].get("gamma_sensex_only") else ("NIFTY ONLY" if qg["config"].get("gamma_nifty_only") else "SENSEX + NIFTY")
+        _sl_qg = "OFF (NO LOCK)" if (qg["config"].get("disable_daily_loss_lock") or float(qg["config"]["max_daily_loss"]) <= 0) else f"-Rs.{qg['config']['max_daily_loss']:,.0f}"
         return (
             f"⚛️⚡ QUANT + GAMMA 1L ACTIVE! (BUYING ONLY — SELLING OFF)\n"
             f"Capital: Rs.{qg['wallet']['starting_capital']:,.0f} | Max-Lot Budget: Rs.{qg['config']['gamma_budget_inr']:,.0f} (96% eff)\n"
-            f"Target: +Rs.{qg['config']['daily_profit_goal']:,.0f} | SL: -Rs.{qg['config']['max_daily_loss']:,.0f} | Max {qg['config']['gamma_max_shots_day']} Shots\n"
+            f"Target: +Rs.{qg['config']['daily_profit_goal']:,.0f} | Loss Lock: {_sl_qg} | Max {qg['config']['gamma_max_shots_day']} Shots\n"
             f"Focus: {_idx_qg} | Strike: {qg['config'].get('gamma_strike_mode', 'HYBRID')} | Start: {qg['config'].get('gamma_start_hhmmss', '09:16:30')}–{qg['config']['square_off_hhmm']} IST"
             + (f"\n🌐 Cloud Dashboard: {mobile_url}" if mobile_url else "")
         )
@@ -453,8 +454,9 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
             if self.path == "/api/quant_gamma":
                 _dg_raw = data.get("daily_goal")
                 _dg_val = float(_dg_raw) if _dg_raw is not None else float(os.getenv("DAILY_GOAL", "500000") or 500000.0)
+                _nll_def = os.getenv("DISABLE_DAILY_LOSS_LOCK", "1").strip() in ("1", "true", "True")
                 _ml_raw = data.get("max_daily_loss")
-                _ml_val = float(_ml_raw) if _ml_raw is not None else float(os.getenv("MAX_DAILY_LOSS", "50000") or 50000.0)
+                _ml_val = float(_ml_raw) if _ml_raw is not None else float(os.getenv("MAX_DAILY_LOSS", "0" if _nll_def else "50000") or 0.0)
                 _me_raw = data.get("max_entries")
                 _me_val = int(_me_raw) if _me_raw is not None else int(os.getenv("MAX_ENTRIES", "25") or 25)
                 _gn_def = os.getenv("GAMMA_NIFTY_ONLY", "0").strip() in ("1", "true", "True")
@@ -472,6 +474,7 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                     gamma_sensex_only=bool(data["gamma_sensex_only"]) if "gamma_sensex_only" in data else _gs_def,
                     gamma_strike_mode=str(data.get("gamma_strike_mode", _gsm_def) or _gsm_def),
                     gamma_start_hhmmss=str(data.get("gamma_start_hhmmss", _gst_def) or _gst_def),
+                    disable_daily_loss_lock=bool(data["disable_daily_loss_lock"]) if "disable_daily_loss_lock" in data else _nll_def,
                     active_symbol=data.get("active_symbol"),
                     square_off_hhmm=str(data.get("square_off_hhmm", os.getenv("SQUARE_OFF_HHMM", "15:25")) or "15:25"),
                 )

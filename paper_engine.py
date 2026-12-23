@@ -347,6 +347,7 @@ class PaperTradeEngine:
                 "gamma_sensex_only": False,
                 "gamma_strike_mode": "ATM",
                 "gamma_start_hhmmss": "09:18:00",
+                "disable_daily_loss_lock": False,
                 "gamma_no_brakes": False,
                 "quant_buy_enabled": False,
                 "early_vwap_flip_ticks": 12,
@@ -388,7 +389,10 @@ class PaperTradeEngine:
                 _goal_raw = os.getenv("DAILY_GOAL")
                 goal_env = float(_goal_raw) if (_goal_raw is not None and _goal_raw.strip() != "") else 500000.0
                 _loss_raw = os.getenv("MAX_DAILY_LOSS")
-                loss_env = float(_loss_raw) if (_loss_raw is not None and _loss_raw.strip() != "") else 50000.0
+                no_loss_env = os.getenv("DISABLE_DAILY_LOSS_LOCK", "1").strip() in ("1", "true", "True")
+                loss_env = float(_loss_raw) if (_loss_raw is not None and _loss_raw.strip() != "") else (0.0 if no_loss_env else 50000.0)
+                if no_loss_env:
+                    loss_env = 0.0
                 max_e_env = int(os.getenv("MAX_ENTRIES", "25") or 25)
                 g_nifty_env = os.getenv("GAMMA_NIFTY_ONLY", "0").strip() in ("1", "true", "True")
                 g_sensex_env = os.getenv("GAMMA_SENSEX_ONLY", "1").strip() in ("1", "true", "True")
@@ -413,6 +417,7 @@ class PaperTradeEngine:
                     gamma_sensex_only=g_sensex_env,
                     gamma_strike_mode=g_strike_env,
                     gamma_start_hhmmss=g_start_env,
+                    disable_daily_loss_lock=no_loss_env,
                     active_symbol=sym_env if sym_env in SYMBOL_SPECS else None,
                     square_off_hhmm=sq_env,
                 )
@@ -498,6 +503,7 @@ class PaperTradeEngine:
                     target_g_st = (os.getenv("GAMMA_START_HHMMSS", "09:16:30").strip() or "09:16:30")
                     if len(target_g_st) == 5:
                         target_g_st += ":00"
+                    target_no_loss = os.getenv("DISABLE_DAILY_LOSS_LOCK", "1").strip() in ("1", "true", "True")
                     needs_qg_upgrade = (
                         env_qg1l
                         and no_active_trades
@@ -508,6 +514,7 @@ class PaperTradeEngine:
                             or bool(norm.get("config", {}).get("gamma_sensex_only", False)) != target_g_sx
                             or str(norm.get("config", {}).get("gamma_strike_mode", "ATM")).upper() != target_g_sm
                             or str(norm.get("config", {}).get("gamma_start_hhmmss", "09:18:00")) != target_g_st
+                            or bool(norm.get("config", {}).get("disable_daily_loss_lock", False)) != target_no_loss
                         )
                     )
                     if ((env_qg1l or env_g50 or env_1l or env_g25) and is_blank_default) or needs_g50_upgrade or needs_qg_upgrade:
@@ -1486,9 +1493,10 @@ class PaperTradeEngine:
             gamma_shots_today = {str(t.get("id", "")).split("-T1")[0] for t in gamma_trades_today if str(t.get("id", ""))}
             gamma_shot_count = len(gamma_shots_today) or len(gamma_trades_today)
             gamma_pnl_today = sum(float(t.get("pnl", 0.0)) for t in gamma_trades_today)
+            no_loss_lock = bool(cfg.get("disable_daily_loss_lock", False))
             cfg_max_loss = float(cfg.get("max_daily_loss", 50000.0))
-            loss_cap = min(cfg_max_loss, gamma_pool) if cfg_max_loss > 0 else gamma_pool
-            if gamma_shot_count >= gamma_max_shots or (loss_cap > 0 and gamma_pnl_today <= -loss_cap):
+            loss_cap = 0.0 if (no_loss_lock or cfg_max_loss <= 0.0) else min(cfg_max_loss, gamma_pool)
+            if gamma_shot_count >= gamma_max_shots or (loss_cap > 0.0 and gamma_pnl_today <= -loss_cap):
                 msg = f"GAMMA CAP COMPLETE: {gamma_shot_count}/{gamma_max_shots} Shots | Net Rs.{gamma_pnl_today:+,.0f}"
                 self.last_gamma_status = msg
                 if standalone:
@@ -3868,7 +3876,8 @@ class PaperTradeEngine:
             self.agent_phase = self.f1_telemetry["radio_call"]
             return
 
-        if daily_pnl <= -max_loss or comb_day <= -max_loss:
+        no_loss_lock_m = bool(cfg.get("disable_daily_loss_lock", False) or max_loss <= 0.0)
+        if (not no_loss_lock_m) and (daily_pnl <= -max_loss or comb_day <= -max_loss):
             _box_both("MASTER_RISK_LOCK")
             self.f1_telemetry = {
                 "enabled": True,
@@ -4083,10 +4092,13 @@ class PaperTradeEngine:
                 q_shots = len({str(t.get("id", "")).split("-T1")[0] for t in g_trades_q if str(t.get("id", ""))}) or len(g_trades_q)
                 q_pnl = sum(float(t.get("pnl", 0.0)) for t in g_trades_q)
                 q_max_e = max(1, int(cfg.get("gamma_max_shots_day", 25)))
-                q_loss_cap = min(float(cfg.get("max_daily_loss", 50000.0)), gamma_cap) if float(cfg.get("max_daily_loss", 0.0)) > 0 else gamma_cap
+                no_loss_lock_q = bool(cfg.get("disable_daily_loss_lock", False))
+                cfg_ml_q = float(cfg.get("max_daily_loss", 50000.0))
+                q_loss_cap = 0.0 if (no_loss_lock_q or cfg_ml_q <= 0.0) else min(cfg_ml_q, gamma_cap)
+                q_loss_ok = True if q_loss_cap <= 0.0 else (q_pnl > -q_loss_cap)
                 last_g_ts_q = float(getattr(self, "last_gamma_exit_ts", 0.0) or 0.0)
                 q_cd_ok = (last_g_ts_q <= 0.0) or ((now_ts - last_g_ts_q) >= buy_cool)
-                if (q_demo or now_hhmmss_q >= min_start_q) and q_shots < q_max_e and q_pnl > -q_loss_cap and q_cd_ok:
+                if (q_demo or now_hhmmss_q >= min_start_q) and q_shots < q_max_e and q_loss_ok and q_cd_ok:
                     q_bgt = min(float(self.state["cash"]), float(cfg.get("gamma_budget_inr", gamma_cap)))
                     for conv_sc, s, ch_s, sp, vw, zp, inst, conv, iq in cand_list:
                         if conv_sc < 70:
@@ -4527,6 +4539,7 @@ class PaperTradeEngine:
                     cfg["gamma_sensex_only"] = bool(keep_cfg.get("gamma_sensex_only", False))
                     cfg["gamma_strike_mode"] = str(keep_cfg.get("gamma_strike_mode", "ATM")).upper()
                     cfg["gamma_start_hhmmss"] = str(keep_cfg.get("gamma_start_hhmmss", "09:16:30"))
+                    cfg["disable_daily_loss_lock"] = bool(keep_cfg.get("disable_daily_loss_lock", False))
                     cfg["gamma_no_brakes"] = bool(keep_cfg.get("gamma_no_brakes", True))
                     cfg["quant_buy_enabled"] = bool(keep_cfg.get("quant_buy_enabled", False))
                     cfg["auto_index_switch"] = False
@@ -4558,6 +4571,7 @@ class PaperTradeEngine:
                 cfg["gamma_sensex_only"] = bool(keep_cfg.get("gamma_sensex_only", False))
                 cfg["gamma_strike_mode"] = str(keep_cfg.get("gamma_strike_mode", "ATM")).upper()
                 cfg["gamma_start_hhmmss"] = str(keep_cfg.get("gamma_start_hhmmss", "09:16:30"))
+                cfg["disable_daily_loss_lock"] = bool(keep_cfg.get("disable_daily_loss_lock", False))
                 cfg["gamma_no_brakes"] = bool(keep_cfg.get("gamma_no_brakes", True))
                 cfg["quant_buy_enabled"] = bool(keep_cfg.get("quant_buy_enabled", False))
                 cfg["f1_team_enabled"] = bool(keep_cfg.get("f1_team_enabled", True))
@@ -4725,16 +4739,17 @@ class PaperTradeEngine:
         capital: float = 100000.0,
         budget_inr: float = 100000.0,
         daily_goal: float = 500000.0,
-        max_daily_loss: float = 50000.0,
+        max_daily_loss: float = 0.0,
         max_entries: int = 25,
         gamma_nifty_only: bool = False,
         gamma_sensex_only: bool = True,
         gamma_strike_mode: str = "HYBRID",
         gamma_start_hhmmss: str = "09:16:30",
+        disable_daily_loss_lock: bool = True,
         active_symbol: Optional[str] = None,
         square_off_hhmm: str = "15:25",
     ) -> dict:
-        """Pure Option-Buying 1L Mode: Agent + Quantum Engine + GAMMA BLAST (Zero Selling, Goal +5L, SL -50k)."""
+        """Pure Option-Buying 1L Mode: Agent + Quantum Engine + GAMMA BLAST (Zero Selling, Zero Loss-Streak/Daily-Loss Block)."""
         cap = max(10000.0, round(float(capital), 2))
         bgt = max(2000.0, min(cap, round(float(budget_inr), 2)))
         max_e = max(10, min(100, int(max_entries)))
@@ -4764,6 +4779,7 @@ class PaperTradeEngine:
             cfg["gamma_blast_enabled"] = True
             cfg["quant_buy_enabled"] = True
             cfg["gamma_no_brakes"] = True
+            cfg["disable_daily_loss_lock"] = bool(disable_daily_loss_lock)
             cfg["gamma_nifty_only"] = bool(gamma_nifty_only)
             cfg["gamma_sensex_only"] = bool(gamma_sensex_only)
             cfg["gamma_strike_mode"] = sm
@@ -4781,7 +4797,7 @@ class PaperTradeEngine:
             cfg["live_cooldown_sec"] = 45
             cfg["square_off_hhmm"] = str(square_off_hhmm)
             cfg["daily_profit_goal"] = max(0.0, round(float(daily_goal), 2))
-            cfg["max_daily_loss"] = round(float(max_daily_loss), 2)
+            cfg["max_daily_loss"] = 0.0 if disable_daily_loss_lock else round(float(max_daily_loss), 2)
             cfg["day_ratchet_enabled"] = False
             cfg["day_profit_peak_inr"] = 0.0
             cfg["day_ratchet_floor_inr"] = 0.0
@@ -4792,9 +4808,10 @@ class PaperTradeEngine:
                 self.f1_telemetry["car1_sell_enabled"] = False
                 self.f1_telemetry["car1_status"] = "REMOVED (BUYING ONLY)"
             idx_lbl = "SENSEX ONLY" if gamma_sensex_only else ("NIFTY ONLY" if gamma_nifty_only else "SENSEX+NIFTY")
+            sl_lbl = "OFF (NO LOCK)" if (disable_daily_loss_lock or cfg["max_daily_loss"] <= 0) else f"-Rs.{cfg['max_daily_loss']:,.0f}"
             self._log_signal_locked(
                 f"⚛️⚡ QUANT + GAMMA 1L [BUYING ONLY] -> Cap Rs.{cap:,.0f} | Max-Lot Rs.{bgt:,.0f} (96% eff) | "
-                f"Target +Rs.{cfg['daily_profit_goal']:,.0f} | SL -Rs.{cfg['max_daily_loss']:,.0f} | "
+                f"Target +Rs.{cfg['daily_profit_goal']:,.0f} | Loss Lock {sl_lbl} | "
                 f"{max_e} Shots | {idx_lbl} | Strike={sm} | Start={st_time} | Selling=OFF | Till {square_off_hhmm} IST"
             )
             self._save_state_locked()
@@ -5355,6 +5372,7 @@ class PaperTradeEngine:
             "nifty_only": bool(cfg.get("gamma_nifty_only", False)),
             "strike_mode": str(cfg.get("gamma_strike_mode", "ATM")).upper(),
             "start_hhmmss": str(cfg.get("gamma_start_hhmmss", "09:16:30")),
+            "disable_daily_loss_lock": bool(cfg.get("disable_daily_loss_lock", False)),
             "cooldown_rem_sec": cooldown_rem,
             "last_tick_age_sec": int(max(0.0, now_ep - latest_tick_ts)) if latest_tick_ts > 0 else 0,
             "gamma_status": str(getattr(self, "last_gamma_status", "SCANNING")),

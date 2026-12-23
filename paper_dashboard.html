@@ -457,8 +457,8 @@
     async function toggleDemo() { if (currentState) { await api("/api/control", { demo_mode: !currentState.demo_mode }); await refreshState(); } }
     async function toggleAuto() { if (currentState) { await api("/api/control", { auto_trade_enabled: !currentState.auto_trade_enabled }); await refreshState(); } }
     async function applyQuantGamma1L() {
-      if (!confirm("Activate ₹1,00,000 BUYING-ONLY Mode?\n• Focus: SENSEX ONLY (Expiry Priority)\n• Strike: HYBRID (ATM/±1 + OTM+2 @ Q≥70 / 13:00+)\n• Start: 09:16:30 IST – 15:25 IST | No Brakes\n• Target: +₹5,00,000 | SL: -₹50,000 | Max 25 Shots")) return;
-      await api("/api/quant_gamma", { reset_trades: true, capital: 100000, budget: 100000, daily_goal: 500000, max_daily_loss: 50000, max_entries: 25, gamma_nifty_only: false, gamma_sensex_only: true, gamma_strike_mode: "HYBRID", gamma_start_hhmmss: "09:16:30", active_symbol: "SENSEX", square_off_hhmm: "15:25" });
+      if (!confirm("Activate ₹1,00,000 BUYING-ONLY Mode?\n• Focus: SENSEX ONLY (Expiry Priority)\n• Strike: HYBRID (ATM/±1 + OTM+2 @ Q≥70 / 13:00+)\n• Start: 09:16:30 IST – 15:25 IST | No Brakes\n• Target: +₹5,00,000 | Daily Loss Lock: OFF | Max 25 Shots")) return;
+      await api("/api/quant_gamma", { reset_trades: true, capital: 100000, budget: 100000, daily_goal: 500000, max_daily_loss: 0, disable_daily_loss_lock: true, max_entries: 25, gamma_nifty_only: false, gamma_sensex_only: true, gamma_strike_mode: "HYBRID", gamma_start_hhmmss: "09:16:30", active_symbol: "SENSEX", square_off_hhmm: "15:25" });
       await refreshState();
     }
     async function resetWallet() {
@@ -687,15 +687,17 @@
       const dPnl = Number(w.daily_realized_pnl || 0);
       const goalRaw = (w.daily_profit_goal === undefined || w.daily_profit_goal === null) ? 500000 : Number(w.daily_profit_goal);
       const goalUnlim = goalRaw <= 0 || !!w.daily_goal_unlimited;
-      const maxLoss = Number(cfg.max_daily_loss || 50000);
+      const maxLoss = Number(cfg.max_daily_loss || 0);
+      const lossOff = !!qg.disable_daily_loss_lock || maxLoss <= 0;
+      const lossLbl = lossOff ? "Loss Lock: OFF" : `SL -${fmtInr0(maxLoss)}`;
       const dgEl = document.getElementById("stDailyGoal");
       const gFill = document.getElementById("goalFill");
       if (goalUnlim) {
-        document.getElementById("lblGoalTitle").textContent = `Today P&L vs ∞ UNLIMITED (SL -${fmtInr0(maxLoss)})`;
+        document.getElementById("lblGoalTitle").textContent = `Today P&L vs ∞ UNLIMITED (${lossLbl})`;
         dgEl.textContent = `${fmtInr(dPnl)} / ∞`;
         gFill.style.width = dPnl > 0 ? "100%" : "0%";
       } else {
-        document.getElementById("lblGoalTitle").textContent = `Today P&L vs ${fmtInr0(goalRaw)} (SL -${fmtInr0(maxLoss)})`;
+        document.getElementById("lblGoalTitle").textContent = `Today P&L vs ${fmtInr0(goalRaw)} (${lossLbl})`;
         dgEl.textContent = `${fmtInr(dPnl)} / ${fmtInr0(goalRaw)}`;
         gFill.style.width = Math.min(100, Math.max(0, (dPnl / goalRaw) * 100)) + "%";
       }

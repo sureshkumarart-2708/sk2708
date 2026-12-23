@@ -2082,7 +2082,9 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
             assert qg_snap["wallet"]["starting_capital"] == 100000.0
             assert qg_snap["config"]["gamma_budget_inr"] == 100000.0
             assert qg_snap["config"]["daily_profit_goal"] == 500000.0
-            assert qg_snap["config"]["max_daily_loss"] == 50000.0
+            assert qg_snap["config"]["max_daily_loss"] == 0.0
+            assert qg_snap["config"]["disable_daily_loss_lock"] is True
+            assert qg_snap["quantum_gamma"]["disable_daily_loss_lock"] is True
             assert qg_snap["config"]["max_auto_trades_per_day"] == 25
             assert qg_snap["config"]["car1_sell_enabled"] is False
             assert qg_snap["config"]["quant_buy_enabled"] is True
@@ -2224,6 +2226,30 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
                 # Telemetry live lot preview + VIX move + straddle populated
                 tel_sx = eng._build_quantum_gamma_telemetry_locked(100000.0)["indices"]["SENSEX"]
                 assert tel_sx["est_ce_lots"] >= 5 and tel_sx["est_pe_lots"] >= 5 and tel_sx["vix_exp_move"] > 400 and tel_sx["atm_straddle"] > 100
+
+                # Continuous-loss block check: 4 consecutive losses (-Rs.60,000) MUST NOT trigger RED_FLAG_RISK or PIT_STOP_RESET!
+                td_lc = eng.state["last_trade_date"]
+                eng.state["closed_trades"] = [
+                    {"id": f"LC-{i}", "date": td_lc, "symbol": "SENSEX", "contract": "SENSEX 83200 CE GAMMA", "kind": "GAMMA_BLAST", "qty": 200, "entry_ltp": 100.0, "exit_ltp": 25.0, "pnl": -15000.0, "exit_reason": "GAMMA_MICRO_SL", "mode": "AUTO"}
+                    for i in range(4)
+                ]
+                eng.state["cash"] = 40000.0
+                eng.state["realized_pnl"] = -60000.0
+                eng.state["open_position_2"] = None
+                eng.last_gamma_exit_ts = 0.0
+                eng.last_exit_ts_2 = 0.0
+                eng.vwap_acc["SENSEX"]["val"] = 83150.0
+                eng.mtf_trends["SENSEX"] = {"alignment": "STRONG_BULL"}
+                eng.spot_histories["SENSEX"].clear()
+                for k in range(12):
+                    eng.spot_histories["SENSEX"].append({"ts": now_q - 240 + k * 20, "time": "10:10", "spot": 83100.0 + k * 7.2, "vwap": 83150.0, "pcr": 1.25})
+                eng.spot_histories["SENSEX"][-2]["spot"] = 83182.0
+                eng.spot_histories["SENSEX"][-1]["spot"] = 83180.0
+                paper_engine.datetime = type("FakeDtLC", (datetime,), {"now": classmethod(lambda cls, tz=None: datetime(2026, 12, 24, 10, 12, 0))})
+                eng.latest_chains["SENSEX"] = ch_hyb
+                eng._evaluate_f1_team_locked("SENSEX")
+                assert eng.f1_telemetry.get("pace_mode") not in ("RED_FLAG_RISK", "PIT_STOP_RESET"), f"Loss block still active! {eng.f1_telemetry}"
+                assert eng.state["open_position_2"] is not None, "Entry #5 MUST still fire after 4 consecutive losses when loss lock is OFF!"
             paper_engine.datetime = orig_dt_cls
 
             html = (Path(paper_engine.__file__).resolve().parent / "paper_dashboard.html").read_text(encoding="utf-8")
