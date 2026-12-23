@@ -1476,11 +1476,12 @@ def test_nifty_cvd_chart_and_half_hourly_schedule() -> None:
             ok, detail, out_snap = eng.send_cvd_supply_demand_chart(bars_5m=sample_bars, vol_bars_5m=sample_vol_bars)
             assert ok and "Mock Photo Sent" in detail and out_snap is not None
             assert len(sent_photos) == 1
-            assert "15M DECISION" in sent_photos[0][3]
-            assert "Buyers vs Sellers" in sent_photos[0][3]
-            assert "Strongest Supply Zone" in sent_photos[0][3]
-            assert "Strongest Demand Zone" in sent_photos[0][3]
-            assert "CVD Value:" in sent_photos[0][3]
+            cap_txt = sent_photos[0][3]
+            assert len(cap_txt.splitlines()) == 5, f"Expected short 5-line caption, got:\n{cap_txt}"
+            assert "NIFTY 15M" in cap_txt
+            assert "Score:" in cap_txt
+            assert "Supply " in cap_txt and "Demand " in cap_txt
+            assert "Buy " in cap_txt and "Sell " in cap_txt
 
             # 15-min Schedule check: Mon 10:00, 10:15, 10:30, 10:45, 11:00 trigger once; 10:01 & 10:07 skip; Sun skips
             orig_fetch = cvd_chart.fetch_niftybees_5m_bars
@@ -1861,7 +1862,7 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
     orig_dt_cls = paper_engine.datetime
     env_keys = (
         "DEFAULT_PROFILE", "GAMMA_CAPITAL", "GAMMA_SHOT_BUDGET", "CAR1_SELL_ENABLED",
-        "GAMMA_NIFTY_ONLY", "DAILY_GOAL", "MAX_DAILY_LOSS", "MAX_ENTRIES", "SQUARE_OFF_HHMM", "AUTO_TRADE_ON_BOOT",
+        "GAMMA_NIFTY_ONLY", "PURE_GAMMA_NO_BRAKES", "SYMBOL", "DAILY_GOAL", "MAX_DAILY_LOSS", "MAX_ENTRIES", "SQUARE_OFF_HHMM", "AUTO_TRADE_ON_BOOT",
     )
     orig_env = {k: os.environ.get(k) for k in env_keys}
     try:
@@ -1879,7 +1880,9 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
             os.environ["GAMMA_CAPITAL"] = "50000"
             os.environ["GAMMA_SHOT_BUDGET"] = "50000"
             os.environ["CAR1_SELL_ENABLED"] = "0"
-            os.environ["GAMMA_NIFTY_ONLY"] = "1"
+            os.environ["GAMMA_NIFTY_ONLY"] = "0"
+            os.environ["PURE_GAMMA_NO_BRAKES"] = "1"
+            os.environ["SYMBOL"] = "SENSEX"
             os.environ["DAILY_GOAL"] = "0"
             os.environ["MAX_DAILY_LOSS"] = "50000"
             os.environ["MAX_ENTRIES"] = "25"
@@ -1889,18 +1892,42 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
             eng = paper_engine.PaperTradeEngine(demo_mode=False)
             assert eng.state["starting_capital"] == 50000.0
             assert eng.state["cash"] == 50000.0
+            assert eng.state["active_symbol"] == "SENSEX"
             assert eng.state["strategy_mode"] == "GAMMA_BLAST"
             assert eng.state["auto_trade_enabled"] is True
             assert eng.state["config"]["gamma_pool_inr"] == 50000.0
             assert eng.state["config"]["gamma_budget_inr"] == 50000.0
             assert eng.state["config"]["car1_sell_enabled"] is False
             assert eng.state["config"]["f1_team_enabled"] is True
-            assert eng.state["config"]["gamma_nifty_only"] is True
+            assert eng.state["config"]["gamma_nifty_only"] is False
+            assert eng.state["config"]["gamma_no_brakes"] is True
             assert eng.state["config"]["daily_profit_goal"] == 0.0
             assert eng.state["config"]["max_daily_loss"] == 50000.0
             assert eng.state["config"]["max_auto_trades_per_day"] == 25
             assert eng.state["config"]["gamma_max_shots_day"] == 25
             assert eng.state["config"]["square_off_hhmm"] == "15:25"
+
+            # Manual PT-* losses MUST NOT poison auto loss_streak!
+            with eng.lock:
+                td_m = eng.state["last_trade_date"]
+                eng.state["closed_trades"] = [
+                    {"id": "PT-M1", "date": td_m, "symbol": "SENSEX", "contract": "SENSEX 82800 CE", "qty": 20, "entry_ltp": 300.0, "exit_ltp": 250.0, "pnl": -1000.0, "exit_reason": "MANUAL_EXIT", "mode": "MANUAL"},
+                    {"id": "PT-M2", "date": td_m, "symbol": "SENSEX", "contract": "SENSEX 82800 PE", "qty": 20, "entry_ltp": 300.0, "exit_ltp": 250.0, "pnl": -1000.0, "exit_reason": "MANUAL_EXIT", "mode": "MANUAL"},
+                    {"id": "PT-M3", "date": td_m, "symbol": "NIFTY", "contract": "NIFTY 25400 CE", "qty": 65, "entry_ltp": 150.0, "exit_ltp": 120.0, "pnl": -1950.0, "exit_reason": "MANUAL_EXIT", "mode": "MANUAL"},
+                ]
+                assert eng._recent_loss_streak_locked() == 0
+                eng.state["closed_trades"] = []
+
+            # Clean Gamma ATM/+-1 Strike Picker MUST choose ATM 25400 (NOT far-OTM 25550 @ Rs.85!)
+            ch_atm = {
+                "spotLtp": 25396.0, "pcr": 0.9, "maxPutOiStrike": 25300, "maxCallOiStrike": 25500,
+                "strikes": [
+                    {"strike": 25400, "callLtp": 165.0, "putLtp": 155.0, "callOiChg": 10000, "putOiChg": 10000},
+                    {"strike": 25550, "callLtp": 85.0, "putLtp": 260.0, "callOiChg": 10000, "putOiChg": 10000},
+                ],
+            }
+            pick_atm = eng._pick_gamma_blast_strike("NIFTY", ch_atm, "CE", 50000.0, budget=50000.0, z_score=1.5)
+            assert pick_atm is not None and pick_atm[0] == 25400, f"Expected ATM 25400, got {pick_atm}"
 
             # Verify UNLIMITED daily goal never triggers CHECKERED_FLAG_GOAL, GOAL_SNIPER_EXIT, or daily_goal_reached even at +Rs.60,000!
             with eng.lock:
@@ -1968,7 +1995,7 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
                 r_gt = _post("/api/gamma", {"reset_trades": False, "keep_quant": True, "enable": True})
                 assert r_gt["config"]["gamma_budget_inr"] == 50000.0
 
-                assert "PURE GAMMA 50K" in paper_server.handle_telegram_command(eng, "https://cloud.test", "/gamma50k")
+                assert "CLEAN GAMMA 50K" in paper_server.handle_telegram_command(eng, "https://cloud.test", "/gamma50k")
                 assert "OFFLINE" in paper_server.handle_telegram_command(eng, "https://cloud.test", "/car1_off")
                 assert "ONLINE" in paper_server.handle_telegram_command(eng, "https://cloud.test", "/car1_on")
                 paper_server.handle_telegram_command(eng, "https://cloud.test", "/car1_off")
@@ -2019,7 +2046,7 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
                     ) is False
                     assert "GAMMA WARMUP" in eng.last_gamma_status and "Range 0" not in eng.last_gamma_status
 
-                    # Midday 12:30 STRONG_BEAR trend with Mini-Flag compression MUST unlock & fire PE Gamma while Car #1 stays NONE!
+                    # Clean Gamma fires even during 12:30 midday & SENSEX+NIFTY unlocked with ZERO extra brakes!
                     eng.spot_histories["NIFTY"].clear()
                     for k in range(6):
                         eng.spot_histories["NIFTY"].append({"ts": now_ep - 180 + k * 25, "time": "12:28", "spot": 25465.0 + (k % 2) * 8.0, "vwap": 25500.0, "pcr": 0.8})
@@ -2028,7 +2055,7 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
                     assert eng.state["open_position"] is None, "Car #1 MUST remain empty when car1_sell_enabled=False"
                     assert "OFFLINE" in eng.f1_telemetry["car1_status"]
                     assert eng.state["open_position_2"] is not None and eng.state["open_position_2"]["kind"] == "GAMMA_BLAST"
-                    assert eng.f1_telemetry["driver_iq"]["allow_mini_flag"] is True
+                    assert eng.f1_telemetry["pace_mode"] == "CLEAN_GAMMA"
 
                     # 6) Standard BUY_OPTION TARGET_1_HALF deducts real Kotak charges + slippage (> 0)
                     eng._append_trade_csv = lambda row: None

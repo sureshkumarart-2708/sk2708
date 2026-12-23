@@ -1072,58 +1072,26 @@ def render_nifty_cvd_png(snapshot: Dict[str, Any]) -> bytes:
 
 
 def format_cvd_telegram_caption(snap: Dict[str, Any]) -> str:
-    """Format crisp Tamil + English 3-Pillar (OI Walls + VWAP + 15m Flow) Decision Caption."""
+    """Short & Sweet 5-line NIFTY 15m Decision + CVD Telegram Caption."""
     z = snap["zones"]
-    cvd_v = int(snap["cvd_value"])
-    d15 = int(snap.get("last_15m_delta", 0))
-    d30 = int(snap.get("recent_delta_30m", 0))
     buy_pct = float(snap.get("session_buy_pct", 50.0))
     sell_pct = float(snap.get("session_sell_pct", 50.0))
-    l15_bp = float(snap.get("last_15m_buy_pct", 50.0))
-    l15_sp = float(snap.get("last_15m_sell_pct", 50.0))
     cf = snap.get("confluence") or {}
-    def _icon(v: str) -> str:
-        if v == "BULL":
-            return "🟢 BULL"
-        if v == "BEAR":
-            return "🔴 BEAR"
-        if v == "WALL_CE":
-            return "🛑 CALL WALL"
-        if v == "WALL_PE":
-            return "🛑 PUT WALL"
-        return f"🟡 {v}"
-    pillar_line = (
-        f"🎯 3-Pillar Confluence ({cf.get('conf_score', 0)}/3 {cf.get('conf_dir', 'MIXED')}): "
-        f"OI={_icon(str(cf.get('oi_vote', 'NONE')))} | "
-        f"VWAP={_icon(str(cf.get('vwap_vote', 'FLAT')))} | "
-        f"15m={_icon(str(cf.get('flow_vote', 'MIXED')))}\n"
-    )
-    pcr_txt = f" | PCR: {snap['pcr']}" if snap.get("pcr") else ""
-    walls = []
-    if z.get("put_wall"):
-        walls.append(f"Put Wall {z['put_wall']}")
-    if z.get("call_wall"):
-        walls.append(f"Call Wall {z['call_wall']}")
     last_sc = int(snap.get("last_15m_score", 0))
-    last_sc_icon = "🟢" if last_sc > 0 else ("🔴" if last_sc < 0 else "⚪")
+    sc_icon = "🟢" if last_sc > 0 else ("🔴" if last_sc < 0 else "⚪")
     score_strip = " | ".join(
-        f"{str(b.get('time',''))}:{'🟢+' if int(b.get('delta_score',0))>0 else ('🔴' if int(b.get('delta_score',0))<0 else '⚪')}{int(b.get('delta_score',0))}"
-        for b in (snap.get("bars") or [])[-6:]
+        f"{str(b.get('time', ''))}:{'+' if int(b.get('delta_score', 0)) > 0 else ''}{int(b.get('delta_score', 0))}"
+        for b in (snap.get("bars") or [])[-4:]
     )
-    oi_line = f"\n🏦 OI Walls: {' | '.join(walls)}{pcr_txt}" if walls else ""
+    pw = f"PW {z['put_wall']}" if z.get("put_wall") else ""
+    cw = f"CW {z['call_wall']}" if z.get("call_wall") else ""
+    pcr = f"PCR {snap['pcr']}" if snap.get("pcr") else ""
+    wall_pcr = " | ".join(x for x in (pw, cw, pcr) if x)
+    title = str(snap.get("decision_title", snap["cvd_bias"])).strip()
     return (
-        f"📊 NIFTY 15M DECISION + CVD ({snap['session_date']} {snap['last_bar_time']} IST)\n"
-        f"{snap.get('decision_title', snap['cvd_bias'])}\n"
-        f"{pillar_line}"
-        f"💡 {snap.get('decision_tamil', '')}\n\n"
-        f"🔢 Last 15m Volume Score (-200..+200): {last_sc_icon} {last_sc:+d}\n"
-        f"📈 Recent 15m Scores: {score_strip}\n"
-        f"👥 Buyers vs Sellers (Session): 🟢 {buy_pct:.0f}% Buyers | 🔴 {sell_pct:.0f}% Sellers\n"
-        f"🕯️ Last 15m ({snap['last_bar_time']}): 🟢 {l15_bp:.0f}% / 🔴 {l15_sp:.0f}% (Delta: {d15:+,})\n"
-        f"📍 Spot: {snap['spot']:,.1f} | VWAP: {snap['vwap']:,.1f}\n"
-        f"🔴 Strongest Supply Zone: {z['supply_low']} – {z['supply_high']} (விற்பனை / தடை)\n"
-        f"🟢 Strongest Demand Zone: {z['demand_low']} – {z['demand_high']} (வாங்கும் / ஆதரவு)\n"
-        f"⚡ CVD Value: {cvd_v:+,} ({_fmt_compact(cvd_v)}) | 30m: {d30:+,} [{snap['cvd_source']}]"
-        f"{oi_line}\n"
-        f"ℹ️ Note: Spot ETF volume proxy — 3/3 OI+VWAP+15m gives sharpest conviction."
+        f"📊 NIFTY 15M ({snap['last_bar_time']}) | {snap['spot']:,.0f} (VWAP {snap['vwap']:,.0f})\n"
+        f"{title} ({cf.get('conf_score', 0)}/3 {cf.get('conf_dir', 'MIXED')})\n"
+        f"🔢 Score: {sc_icon} {last_sc:+d}  ({score_strip})\n"
+        f"📍 Supply {z['supply_low']}–{z['supply_high']} | Demand {z['demand_low']}–{z['demand_high']}\n"
+        f"🏦 {wall_pcr + ' | ' if wall_pcr else ''}Buy {buy_pct:.0f}% / Sell {sell_pct:.0f}%"
     )

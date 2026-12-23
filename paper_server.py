@@ -145,8 +145,10 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
         g50 = engine.configure_gamma_50k(reset_trades=True)
         _dg = float(g50["config"]["daily_profit_goal"])
         _dg_lbl = "UNLIMITED (∞)" if _dg <= 0 else f"+Rs.{_dg:,.0f}"
+        _idx_lbl = "NIFTY ONLY" if g50["config"].get("gamma_nifty_only") else "SENSEX + NIFTY"
+        _nb_lbl = "NO-BRAKES CLEAN" if g50["config"].get("gamma_no_brakes") else "FILTERED"
         return (
-            f"⚡ PURE GAMMA 50K ACTIVE! (NIFTY ONLY)\n"
+            f"⚡ CLEAN GAMMA 50K ACTIVE! ({_idx_lbl} | {_nb_lbl})\n"
             f"Capital: Rs.{g50['wallet']['starting_capital']:,.0f} | Max-Lot Budget: Rs.{g50['config']['gamma_budget_inr']:,.0f} (96% eff)\n"
             f"Car #1 Sell: {'ON' if g50.get('car1_sell_enabled') else 'OFFLINE'} | SL: -{g50['config'].get('gamma_sl_pct', 18):.0f}% | Max {g50['config']['gamma_max_shots_day']} Shots\n"
             f"Goal {_dg_lbl} | Risk Lock -Rs.{g50['config']['max_daily_loss']:,.0f} | Till {g50['config']['square_off_hhmm']} IST"
@@ -448,6 +450,8 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                 _ml_val = float(_ml_raw) if _ml_raw is not None else float(os.getenv("MAX_DAILY_LOSS", "50000") or 50000.0)
                 _me_raw = data.get("max_entries")
                 _me_val = int(_me_raw) if _me_raw is not None else int(os.getenv("MAX_ENTRIES", "25") or 25)
+                _gn_default = os.getenv("GAMMA_NIFTY_ONLY", "0").strip() in ("1", "true", "True")
+                _nb_default = os.getenv("PURE_GAMMA_NO_BRAKES", "1").strip() in ("1", "true", "True")
                 snap = engine.configure_gamma_50k(
                     reset_trades=bool(data.get("reset_trades", True)),
                     capital=float(data.get("capital", os.getenv("GAMMA_CAPITAL", "50000")) or 50000.0),
@@ -456,7 +460,9 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                     max_daily_loss=_ml_val,
                     max_entries=_me_val,
                     car1_sell_enabled=bool(data.get("car1_sell_enabled", False)),
-                    gamma_nifty_only=bool(data.get("gamma_nifty_only", True)),
+                    gamma_nifty_only=bool(data["gamma_nifty_only"]) if "gamma_nifty_only" in data else _gn_default,
+                    gamma_no_brakes=bool(data["gamma_no_brakes"]) if "gamma_no_brakes" in data else _nb_default,
+                    active_symbol=data.get("active_symbol"),
                     square_off_hhmm=str(data.get("square_off_hhmm", os.getenv("SQUARE_OFF_HHMM", "15:25")) or "15:25"),
                 )
                 self._send_json(200, snap)

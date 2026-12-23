@@ -37,7 +37,7 @@ class TelegramNotifier:
         self._refresh_status()
 
     def _get_creds(self) -> Tuple[str, str]:
-        load_dotenv(BASE_DIR / ".env", override=True)
+        load_dotenv(BASE_DIR / ".env", override=False)
         token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
         return token, chat_id

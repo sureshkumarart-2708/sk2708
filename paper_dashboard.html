@@ -695,8 +695,8 @@
       await refreshState();
     }
     async function applyGamma50k() {
-      if (!confirm("Switch to PURE GAMMA 50K Mode?\n• Base Capital: ₹50,000 (Max Affordable Lots)\n• Car #1 Sell: OFFLINE\n• Goal: UNLIMITED (∞) | Loss Lock: -₹50,000 | Max 25 Shots | NIFTY ONLY | Till 15:25")) return;
-      await api("/api/gamma50k", { reset_trades: true, capital: 50000, budget: 50000, daily_goal: 0, max_daily_loss: 50000, max_entries: 25, car1_sell_enabled: false, gamma_nifty_only: true, square_off_hhmm: "15:25" });
+      if (!confirm("Switch to CLEAN GAMMA 50K Mode?\n• Markets: SENSEX + NIFTY (Zero Extra Brakes!)\n• Base Capital: ₹50,000 (ATM/±1 Max Lots)\n• Car #1 Sell: OFFLINE\n• Goal: UNLIMITED (∞) | Loss Lock: -₹50,000 | Max 25 Shots | Till 15:25")) return;
+      await api("/api/gamma50k", { reset_trades: true, capital: 50000, budget: 50000, daily_goal: 0, max_daily_loss: 50000, max_entries: 25, car1_sell_enabled: false, gamma_nifty_only: false, gamma_no_brakes: true, active_symbol: "SENSEX", square_off_hhmm: "15:25" });
       await refreshState();
     }
     async function toggleCar1() {
