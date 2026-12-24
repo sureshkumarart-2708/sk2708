@@ -342,6 +342,12 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                 self._send_json(200, {"ok": bool(brief), "briefing": brief})
                 return
 
+            if self.path == "/api/quantum/v3":
+                snap = engine.get_snapshot()
+                q3 = (snap.get("quantum_gamma") or {}).get("quantum_v3", {})
+                self._send_json(200, {"ok": True, "mode": snap.get("config", {}).get("quant_v3_mode", "SHADOW"), "quantum_v3": q3})
+                return
+
             if self.path == "/api/scorecard":
                 snap = engine.get_snapshot()
                 self._send_json(200, {"ok": True, "scorecard": snap.get("scorecard", {})})

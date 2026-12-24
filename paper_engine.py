@@ -243,6 +243,12 @@ class PaperTradeEngine:
         self.last_exit_reason: str = ""
         self.last_exit_reason_2: str = ""
         self._kotak_backoff_until: float = 0.0
+        try:
+            from quantum_v3 import IvRegimeTracker
+
+            self.iv_tracker_v3: Optional[Any] = IvRegimeTracker()
+        except Exception:
+            self.iv_tracker_v3 = None
         self._last_idx_switch_ts: float = 0.0
         self.f1_telemetry: Dict[str, Any] = {
             "enabled": False,
@@ -350,6 +356,7 @@ class PaperTradeEngine:
                 "disable_daily_loss_lock": False,
                 "gamma_no_brakes": False,
                 "quant_buy_enabled": False,
+                "quant_v3_mode": "SHADOW",
                 "early_vwap_flip_ticks": 12,
                 "gamma_blast_enabled": False,
             },
@@ -5475,8 +5482,36 @@ class PaperTradeEngine:
             curve.append({"t": str(tr.get("exit_time", ""))[:5], "v": run_cap})
         curve.append({"t": "NOW", "v": round(equity, 2)})
 
+        q3_map: Dict[str, Any] = {}
+        try:
+            from quantum_v3 import compute_quantum_v3_snapshot
+
+            q3_mode = str(cfg.get("quant_v3_mode", "SHADOW")).upper()
+            q3_now = datetime.now()
+            for s in ("SENSEX", "NIFTY"):
+                ch_s = self.latest_chains.get(s) or {}
+                idx_d = indices.get(s) or {}
+                q3_map[s] = compute_quantum_v3_snapshot(
+                    symbol=s,
+                    chain=ch_s,
+                    spot_history=list(self.spot_histories.get(s, [])),
+                    vwap_now=float(idx_d.get("vwap") or 0.0),
+                    vix_pct=vix_val,
+                    v2_score=int(idx_d.get("conviction_score") or 0),
+                    v2_direction=str(idx_d.get("direction") or "BULL"),
+                    z_score=float(idx_d.get("z_score") or 0.0),
+                    iv_tracker=getattr(self, "iv_tracker_v3", None),
+                    chain_history_path=CHAIN_HISTORY_FILE,
+                    now_dt=q3_now,
+                    mode=q3_mode,
+                )
+        except Exception:
+            q3_map = {}
+
         return {
             "quant_buy_enabled": bool(cfg.get("quant_buy_enabled", False)),
+            "quant_v3_mode": str(cfg.get("quant_v3_mode", "SHADOW")).upper(),
+            "quantum_v3": q3_map,
             "no_brakes": bool(cfg.get("gamma_no_brakes", False)),
             "sensex_only": bool(cfg.get("gamma_sensex_only", False)),
             "nifty_only": bool(cfg.get("gamma_nifty_only", False)),

@@ -252,6 +252,24 @@
       </div>
     </div>
 
+    <!-- Row 1.5: Quantum Level-3 Live Shadow Telemetry Strip (Greeks + IV Crush + Chop Regime) -->
+    <div id="q3Strip" class="agent-bar" style="padding:8px 12px; border-color:#581c87; background:linear-gradient(135deg,#18102d,#0b1326);">
+      <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
+        <strong style="color:#d8b4fe; font-size:11.5px;">⚛️ QUANTUM L3</strong>
+        <span id="q3ModeBadge" class="pill cyan">SHADOW</span>
+        <span id="q3RegimeBadge" class="pill warn">Regime: --</span>
+        <span id="q3IvBadge" class="pill">IV: --</span>
+        <span id="q3Scores" style="font-size:11px; color:#e2e8f0;">L2: -- → <strong>L3: --</strong></span>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; align-items:center; gap:9px; font-size:11px; color:var(--muted);">
+        <span id="q3Er">ER: --</span>
+        <span id="q3Rv">RV/IV: --</span>
+        <span id="q3Greeks">Δ -- | Γ -- | Θ --/hr | G/T --</span>
+        <span id="q3OiQ">OI: --</span>
+        <span id="q3Store">Rec: --</span>
+      </div>
+    </div>
+
     <!-- Row 2: 4 Clean Wallet + Auto vs Manual Split Cards -->
     <div class="stats">
       <div class="stat-card">
@@ -702,6 +720,32 @@
 
       renderIdxCard("SENSEX", idxs.SENSEX, "sx", "tkSensexVal", "tkSensexChg", "cardSensex", s.active_symbol);
       renderIdxCard("NIFTY", idxs.NIFTY, "nf", "tkNiftyVal", "tkNiftyChg", "cardNifty", s.active_symbol);
+
+      // Quantum Level-3 SHADOW Telemetry Strip
+      const q3Map = qg.quantum_v3 || {};
+      const q3Sym = s.active_symbol || "SENSEX";
+      const q3 = q3Map[q3Sym] || q3Map.SENSEX || q3Map.NIFTY || {};
+      if (q3 && q3.version) {
+        const reg = q3.regime || {};
+        const ivR = q3.iv_regime || {};
+        const oi3 = q3.oi || {};
+        const gSide = (q3.greeks || {}).active_side || "CE";
+        const g = (q3.greeks || {})[gSide] || {};
+        const rec = q3.tick_store || {};
+        document.getElementById("q3ModeBadge").textContent = q3.mode || "SHADOW";
+        const rb = document.getElementById("q3RegimeBadge");
+        rb.textContent = `${q3Sym}: ${reg.regime || "--"}`;
+        rb.className = "pill " + (reg.regime === "TREND_CLEAN" ? "pass" : (reg.regime === "CHOP_RANGE" ? "fail" : "warn"));
+        const ib = document.getElementById("q3IvBadge");
+        ib.textContent = `IV ${q3.atm_iv_pct || "--"}% (${ivR.iv_state || "--"})`;
+        ib.className = "pill " + (ivR.iv_state === "IV_EXPANDING" ? "pass" : (ivR.iv_state === "IV_CRUSH" ? "fail" : ""));
+        document.getElementById("q3Scores").innerHTML = `L2: ${q3.v2_score ?? "--"} → <strong style="color:${(q3.q3_score || 0) >= 68 ? '#4ade80' : ((q3.q3_score || 0) < 50 ? '#f87171' : '#fbbf24')};">L3: ${q3.q3_score ?? "--"} (${q3.q3_verdict || "--"})</strong>`;
+        document.getElementById("q3Er").textContent = `ER: ${reg.efficiency_ratio ?? "--"} | VWx: ${reg.vwap_crosses ?? 0}`;
+        document.getElementById("q3Rv").textContent = `RV/IV: ${reg.rv_iv_ratio ?? "--"}`;
+        document.getElementById("q3Greeks").textContent = `${gSide} Δ${g.delta ?? "--"} | Γ${g.gamma ?? "--"} | Θ₹${g.theta_hr ?? "--"}/hr | G/T ${g.gt_ratio ?? "--"}`;
+        document.getElementById("q3OiQ").textContent = `OI: ${oi3.oi_data_quality || "--"}${oi3.pin_risk ? " (PIN!)" : ""}`;
+        document.getElementById("q3Store").textContent = `Rec: ${rec.snapshots || 0}f/${(rec.days || []).length}d`;
+      }
 
       const vix = mt.VIX || {};
       document.getElementById("tkVixVal").textContent = vix.ltp ? Number(vix.ltp).toFixed(2) : "--";

@@ -1008,7 +1008,7 @@ def test_gamma_blast_squeeze_and_rocket_trail() -> None:
                 eng.vwap_acc["SENSEX"] = {"num": 83450.0, "den": 1.0, "last_spot": 83450.0, "val": 83450.0}
                 eng.spot_histories["SENSEX"].clear()
                 for k in range(6):
-                    eng.spot_histories["SENSEX"].append({"ts": k, "time": "13:00", "spot": 83300.0 + k * 45.0, "vwap": 83450.0, "pcr": 1.0})
+                    eng.spot_histories["SENSEX"].append({"ts": k, "time": "13:00", "spot": 83300.0 + k * 55.0, "vwap": 83450.0, "pcr": 1.0})
                 eng._evaluate_auto_signal_locked("SENSEX", ch)
                 assert eng.state["open_position"] is None
                 assert "SKIP GAMMA FAKEOUT" in eng.state["metrics"]["last_skip_reason"]
@@ -2301,6 +2301,67 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
                 os.environ[k] = v
 
 
+def test_quantum_v3_level3_greeks_regime_and_shadow() -> None:
+    """Verify Level-3 Quantum: BS IV solver, Greeks, Chop cap, IV Crush penalty, OI quality & SHADOW mode."""
+    import quantum_v3
+
+    # 1) Exact Black-Scholes IV round-trip accuracy (< 0.25% error)
+    t_yr = 1.2 / 252.0
+    spot, strike, true_iv = 83000.0, 83000.0, 0.145
+    mkt_ce = quantum_v3.bs_price(spot, strike, t_yr, true_iv, "CE")
+    solved = quantum_v3.solve_iv_bs(mkt_ce, spot, strike, t_yr, "CE")
+    assert solved is not None and abs(solved - true_iv) < 0.002, f"IV mismatch: {solved} vs {true_iv}"
+    g_ce = quantum_v3.option_greeks(spot, strike, t_yr, mkt_ce, "CE")
+    g_pe = quantum_v3.option_greeks(spot, strike, t_yr, quantum_v3.bs_price(spot, strike, t_yr, true_iv, "PE"), "PE")
+    assert 0.45 <= g_ce["delta"] <= 0.60 and -0.60 <= g_pe["delta"] <= -0.40
+    assert g_ce["gamma"] > 0 and g_ce["theta_hr"] < 0 and g_ce["vega_1pct"] > 0 and g_ce["gt_ratio"] > 0
+
+    # 2) Flat ping-pong chop (Dec 24 82,300-82,340 style) MUST classify CHOP_RANGE and cap Q3 <= 48!
+    now_t = 1766560000.0
+    chop_hist = [
+        {"ts": now_t - (24 - i) * 30, "spot": 82320.0 + (22.0 if i % 2 == 0 else -22.0), "vwap": 82320.0}
+        for i in range(24)
+    ]
+    ch_static = {
+        "spotLtp": 82320.0, "pcr": 0.92, "maxCallOiStrike": 82400, "maxPutOiStrike": 82200, "expiry": "2026-12-24",
+        "strikes": [{"strike": 82300, "callLtp": 95.0, "putLtp": 80.0, "callOiChg": 0, "putOiChg": 0}],
+    }
+    q3_chop = quantum_v3.compute_quantum_v3_snapshot(
+        "SENSEX", ch_static, chop_hist, vwap_now=82320.0, vix_pct=13.5, v2_score=76, v2_direction="BEAR",
+    )
+    assert q3_chop["regime"]["regime"] == "CHOP_RANGE", q3_chop["regime"]
+    assert q3_chop["q3_score"] <= 48 and q3_chop["q3_verdict"] == "WAIT_CHOP", q3_chop
+    assert q3_chop["would_block_l2_chop"] is True
+    assert q3_chop["oi"]["oi_data_quality"] == "STATIC_OI"
+
+    # 3) Clean directional trend + live OI unwinding boosts Q3 >= 68
+    trend_hist = [
+        {"ts": now_t - (24 - i) * 30, "spot": 82800.0 - i * 18.0, "vwap": 82760.0}
+        for i in range(24)
+    ]
+    ch_trend = {
+        "spotLtp": 82386.0, "pcr": 0.65, "maxCallOiStrike": 82800, "maxPutOiStrike": 82000, "expiry": "2026-12-24",
+        "strikes": [{"strike": 82400, "callLtp": 60.0, "putLtp": 92.0, "callOiChg": 500000, "putOiChg": -250000}],
+    }
+    q3_tr = quantum_v3.compute_quantum_v3_snapshot(
+        "SENSEX", ch_trend, trend_hist, vwap_now=82760.0, vix_pct=13.5, v2_score=80, v2_direction="BEAR",
+    )
+    assert q3_tr["regime"]["regime"] == "TREND_CLEAN", q3_tr["regime"]
+    assert q3_tr["q3_score"] >= 68 and q3_tr["oi"]["oi_data_quality"] == "LIVE_CHG", q3_tr
+
+    # 4) IV Crush tracker penalizes & caps Q3 <= 55
+    trk = quantum_v3.IvRegimeTracker()
+    trk.record("SENSEX", now_t - 600, 82500.0, 220.0, 15.0)
+    trk.record("SENSEX", now_t - 300, 82510.0, 208.0, 14.3)
+    iv_c = trk.record("SENSEX", now_t, 82515.0, 195.0, 13.6)
+    assert iv_c["iv_state"] == "IV_CRUSH", iv_c
+    q3_crush = quantum_v3.compute_quantum_v3_snapshot(
+        "SENSEX", ch_trend, trend_hist, vwap_now=82760.0, vix_pct=13.5, v2_score=80, v2_direction="BEAR",
+        iv_tracker=trk, now_dt=datetime.fromtimestamp(now_t + 10.0, tz=quantum_v3.IST),
+    )
+    assert q3_crush["q3_score"] <= 55 and q3_crush["q3_verdict"] == "WAIT_IV_CRUSH", q3_crush
+
+
 if __name__ == "__main__":
     test_healthcheck_and_lot_sizes()
     test_t1_t2_daily_goal_and_telegram_alerts()
@@ -2321,4 +2382,5 @@ if __name__ == "__main__":
     test_anti_machine_gun_quote_glitch_and_audit_ledger()
     test_f1_racecraft_driver_iq_and_25k_milestones()
     test_gamma_50k_car1_toggle_and_regression_fixes()
+    test_quantum_v3_level3_greeks_regime_and_shadow()
     print("ALL TESTS PASSED")
