@@ -523,7 +523,7 @@
     async function toggleDemo() { if (currentState) { await api("/api/control", { demo_mode: !currentState.demo_mode }); await refreshState(); } }
     async function toggleExecMode() {
       if (!currentState) return;
-      const cur = String(currentState.execution_mode || "PAPER").toUpperCase();
+      const cur = String(currentState.execution_mode || (currentState.quantum_gamma || {}).execution_mode || (currentState.config || {}).execution_mode || "PAPER").toUpperCase();
       const next = cur === "LIVE" ? "PAPER" : "LIVE";
       if (next === "LIVE" && !confirm("⚠️ Switch to REAL-MONEY LIVE ORDERS on Sahi? Real orders will be placed from your Sahi account!")) return;
       await api("/api/control", { execution_mode: next });
@@ -751,7 +751,7 @@
       btnAuto.className = s.auto_trade_enabled ? "btn-green" : "";
       const btnExec = document.getElementById("btnExecMode");
       const execB = document.getElementById("execModeBadge");
-      const em = String(s.execution_mode || "PAPER").toUpperCase();
+      const em = String(s.execution_mode || qg.execution_mode || cfg.execution_mode || "PAPER").toUpperCase();
       if (btnExec) {
         btnExec.textContent = em === "LIVE" ? "🔴 Mode: LIVE" : "Mode: PAPER";
         btnExec.className = em === "LIVE" ? "btn-red" : "btn-amber";
