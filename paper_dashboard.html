@@ -136,12 +136,11 @@
 <body>
   <div class="topbar">
     <div class="brand">
-      <span>⚛️⚡ AGENT · QUANTUM · GAMMA</span>
+      <span>⚡ SAHI · PAPER TRADE</span>
       <span class="pill safe">BUYING ONLY</span>
-      <span class="pill cyan">100% PAPER</span>
-      <span id="focusBadge" class="pill cyan">SENSEX ONLY</span>
-      <span id="strikeModeBadge" class="pill cyan">HYBRID ATM+OTM</span>
-      <span id="startTimeBadge" class="pill pass">START 09:16:30</span>
+      <span class="pill cyan">PAPER 10K</span>
+      <span id="focusBadge" class="pill cyan">SENSEX</span>
+      <span id="sahiConnBadge" class="pill warn">Sahi: --</span>
       <span id="healthBadge" class="pill warn">Health: --</span>
       <span id="tgBadge" class="pill warn">TG: --</span>
       <span id="feedBadge" class="pill">--</span>
@@ -150,11 +149,34 @@
     <div class="controls">
       <button id="btnSensex" onclick="setSymbol('SENSEX')">SENSEX (20)</button>
       <button id="btnNifty" onclick="setSymbol('NIFTY')">NIFTY (65)</button>
-      <button id="btnQuantGamma" class="btn-purple" onclick="applyQuantGamma1L()" title="₹1,00,000 Buying-Only: Agent + Quantum Engine + GAMMA BLAST | Target +₹5L | SL -₹50k | Max 25 Shots | SENSEX+NIFTY">⚡ QUANT+GAMMA 1L</button>
+      <button id="btnPaper10k" class="btn-purple" onclick="activatePaper10K()">💰 Paper Trade 10K</button>
+      <button id="btnDemo" onclick="toggleDemo()">Sahi Live: ON</button>
       <button id="btnAuto" onclick="toggleAuto()">🤖 Agent: OFF</button>
-      <button id="btnDemo" onclick="toggleDemo()">Feed: LIVE</button>
-      <button id="btnResetWallet" class="btn-amber" onclick="resetWallet()">↺ Reset ₹1L</button>
-      <button id="btnToggleDetailsTop" onclick="toggleDetailsDrawer()">👁️ Details</button>
+    </div>
+  </div>
+
+  <!-- Strike & Lot Size Control Strip -->
+  <div class="topbar" style="border-top:none; background:#09101e; padding:8px 16px;">
+    <div class="controls" style="width:100%; justify-content:space-between; flex-wrap:wrap; gap:10px;">
+      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+        <span style="font-size:11px; color:var(--muted); font-weight:700; margin-right:2px;">STRIKE:</span>
+        <button id="btnStITM" onclick="setStrikeType('ITM')">ITM</button>
+        <button id="btnStATM" onclick="setStrikeType('ATM')">ATM</button>
+        <button id="btnStOTM" onclick="setStrikeType('OTM')">OTM</button>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+        <span style="font-size:11px; color:var(--muted); font-weight:700; margin-right:2px;">LOT SIZE:</span>
+        <button id="btnLot1" onclick="setLotMode('1')">1 Lot</button>
+        <button id="btnLot2" onclick="setLotMode('2')">2 Lots</button>
+        <button id="btnLot4" onclick="setLotMode('4')">4 Lots</button>
+        <button id="btnLot6" onclick="setLotMode('6')">6 Lots</button>
+        <button id="btnLotCap" onclick="setLotMode('AS_PER_CAPITAL')">As per Capital</button>
+      </div>
+      <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+        <button id="btnQuantOnly" class="btn-purple sm" onclick="toggleQuantumOnly()">⚛️ Quantum: OFF</button>
+        <button id="btnGammaOnly" class="btn-amber sm" onclick="toggleGammaOnly()">⚡ Gamma Blast: OFF</button>
+        <button class="btn-green sm" onclick="manualBuy('CE')">+ Buy CE</button>
+      </div>
     </div>
   </div>
 
@@ -256,7 +278,7 @@
     <div id="q3Strip" class="agent-bar" style="padding:8px 12px; border-color:#581c87; background:linear-gradient(135deg,#18102d,#0b1326);">
       <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
         <strong style="color:#d8b4fe; font-size:11.5px;">⚛️ QUANTUM L3</strong>
-        <span id="q3ModeBadge" class="pill cyan">SHADOW</span>
+        <span id="q3ModeBadge" class="pill pass">ACTIVE</span>
         <span id="q3RegimeBadge" class="pill warn">Regime: --</span>
         <span id="q3IvBadge" class="pill">IV: --</span>
         <span id="q3Scores" style="font-size:11px; color:#e2e8f0;">L2: -- → <strong>L3: --</strong></span>
@@ -268,6 +290,15 @@
         <span id="q3OiQ">OI: --</span>
         <span id="q3Store">Rec: --</span>
       </div>
+    </div>
+
+    <!-- Row 1.6: 10-Skill Autonomous Pro Agent Desk -->
+    <div id="proDeskStrip" class="agent-bar" style="padding:7px 12px; border-color:#155e75; background:#091322; flex-wrap:wrap; gap:6px;">
+      <div style="display:flex; align-items:center; gap:6px;">
+        <strong style="color:#67e8f9; font-size:11.5px;">🧠 10-SKILL DESK</strong>
+        <span id="deskScoreBadge" class="pill pass">--/10</span>
+      </div>
+      <div id="deskSkillsWrap" style="display:flex; flex-wrap:wrap; gap:5px;"></div>
     </div>
 
     <!-- Row 2: 4 Clean Wallet + Auto vs Manual Split Cards -->
@@ -375,7 +406,7 @@
     </div>
 
     <div class="details-bar">
-      <button id="btnToggleDetails" class="btn-purple" onclick="toggleDetailsDrawer()">👁️ Details (Logs, Telegram, Morning Prep, Kotak WS &amp; CSV)</button>
+      <button id="btnToggleDetails" class="btn-purple" onclick="toggleDetailsDrawer()">👁️ Details (Logs, Telegram, Morning Prep &amp; CSV)</button>
     </div>
 
     <!-- Hidden By Default: Secondary Tools Drawer -->
@@ -383,7 +414,7 @@
       <div class="panel" style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; justify-content:space-between;">
         <div style="display:flex; flex-wrap:wrap; gap:6px;">
           <span id="icTrail" class="mini-badge on">🔒 Trail: ON</span>
-          <span id="icCompound" class="mini-badge on">📈 Budget: ₹1L</span>
+          <span id="icCompound" class="mini-badge on">📈 Budget: ₹10k</span>
           <span id="icGap" class="mini-badge on">⚡ No-Brakes: ON</span>
           <span id="icEod" class="mini-badge on">🕒 EOD: 15:25</span>
           <span id="icSlip" class="mini-badge on">🎯 Slippage: ON</span>
@@ -391,9 +422,7 @@
           <span id="icStore" class="mini-badge">💾 Store: Local</span>
         </div>
         <div style="display:flex; flex-wrap:wrap; gap:6px;">
-          <button class="btn-green sm" onclick="manualBuy('CE')">+ ATM CE (Manual)</button>
-          <button class="btn-red sm" onclick="manualBuy('PE')">+ ATM PE (Manual)</button>
-          <a href="/api/scorecard/export" download="kotak_gamma_scorecard.csv" style="text-decoration:none;"><button class="btn-amber sm" type="button">📥 Export CSV</button></a>
+          <a href="/api/scorecard/export" download="sahi_paper_scorecard.csv" style="text-decoration:none;"><button class="btn-amber sm" type="button">📥 Export CSV</button></a>
           <button class="sm" onclick="testTelegram()">📲 Test TG</button>
           <button class="sm" onclick="recheckHealth()">🩺 Health</button>
           <button class="sm" onclick="sendSummaryTelegram()">📊 Send EOD</button>
@@ -427,8 +456,7 @@
         </div>
         <div style="margin-top:8px; display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
           <span class="url-chip">URL: <span id="mobUrl">--</span></span>
-          <span class="url-chip">WS: <span id="wsStateVal">--</span></span>
-          <span class="url-chip">TOTP: <span id="wsTotpMode">--</span></span>
+          <span class="url-chip">Broker: <span id="sahiFeedChip">Sahi Live</span></span>
         </div>
       </div>
     </div>
@@ -436,7 +464,7 @@
 
   <script>
     let currentState = null;
-    let showDetails = localStorage.getItem("kotak_show_details") === "1";
+    let showDetails = localStorage.getItem("sahi_show_details") === "1";
     let tradeFilter = "ALL";
     let prevChainLtp = {};
     let chainSeq = 0;
@@ -444,14 +472,12 @@
     function syncDrawerUi() {
       const dr = document.getElementById("detailsDrawer");
       const btn = document.getElementById("btnToggleDetails");
-      const btnTop = document.getElementById("btnToggleDetailsTop");
       if (dr) dr.style.display = showDetails ? "block" : "none";
-      if (btn) btn.textContent = showDetails ? "🙈 Hide Details" : "👁️ Details (Logs, Telegram, Morning Prep, Kotak WS & CSV)";
-      if (btnTop) btnTop.textContent = showDetails ? "🙈 Hide" : "👁️ Details";
+      if (btn) btn.textContent = showDetails ? "🙈 Hide Details" : "👁️ Details (Logs, Telegram, Morning Prep & CSV)";
     }
     function toggleDetailsDrawer() {
       showDetails = !showDetails;
-      localStorage.setItem("kotak_show_details", showDetails ? "1" : "0");
+      localStorage.setItem("sahi_show_details", showDetails ? "1" : "0");
       syncDrawerUi();
     }
     function setTradeFilter(f) {
@@ -494,15 +520,30 @@
     async function setSymbol(sym) { await api("/api/control", { active_symbol: sym }); await refreshState(); await refreshMorningBrief(); }
     async function toggleDemo() { if (currentState) { await api("/api/control", { demo_mode: !currentState.demo_mode }); await refreshState(); } }
     async function toggleAuto() { if (currentState) { await api("/api/control", { auto_trade_enabled: !currentState.auto_trade_enabled }); await refreshState(); } }
-    async function applyQuantGamma1L() {
-      if (!confirm("Activate ₹1,00,000 BUYING-ONLY Mode?\n• Focus: SENSEX ONLY (Expiry Priority)\n• Strike: HYBRID (ATM/±1 + OTM+2 @ Q≥70 / 13:00+)\n• Start: 09:16:30 IST – 15:25 IST | No Brakes\n• Target: +₹5,00,000 | Daily Loss Lock: OFF | Max 25 Shots")) return;
-      await api("/api/quant_gamma", { reset_trades: true, capital: 100000, budget: 100000, daily_goal: 500000, max_daily_loss: 0, disable_daily_loss_lock: true, max_entries: 25, gamma_nifty_only: false, gamma_sensex_only: true, gamma_strike_mode: "HYBRID", gamma_start_hhmmss: "09:16:30", active_symbol: "SENSEX", square_off_hhmm: "15:25" });
+    async function setStrikeType(st) { await api("/api/control", { strike_type: st }); await refreshState(); }
+    async function setLotMode(lm) { await api("/api/control", { lot_mode: lm }); await refreshState(); }
+    async function toggleQuantumOnly() {
+      if (!currentState) return;
+      const qOn = currentState.strategy_mode === "AGY_QUANT";
+      const gOn = !!(currentState.gamma_blast_enabled || currentState.strategy_mode === "GAMMA_BLAST");
+      const nextMode = qOn ? (gOn ? "GAMMA_BLAST" : "BUYING") : "AGY_QUANT";
+      await api("/api/control", { strategy_mode: nextMode, gamma_blast_enabled: gOn });
       await refreshState();
     }
-    async function resetWallet() {
-      const capDef = Number(currentState?.wallet?.starting_capital || 100000);
-      if (!confirm(`Reset wallet to ₹${capDef.toLocaleString("en-IN")} (Buying-Only QUANT+GAMMA)?`)) return;
-      await api("/api/reset", { capital: capDef });
+    async function toggleGammaOnly() {
+      if (!currentState) return;
+      const gOn = !!(currentState.gamma_blast_enabled || currentState.strategy_mode === "GAMMA_BLAST");
+      const qOn = currentState.strategy_mode === "AGY_QUANT";
+      if (qOn) {
+        await api("/api/control", { strategy_mode: "AGY_QUANT", gamma_blast_enabled: !gOn });
+      } else {
+        await api("/api/control", { strategy_mode: !gOn ? "GAMMA_BLAST" : "BUYING", gamma_blast_enabled: !gOn });
+      }
+      await refreshState();
+    }
+    async function activatePaper10K() {
+      if (!confirm("Reset / Activate ₹10,000 Paper Trade Mode (Sahi Live)?")) return;
+      await api("/api/reset", { capital: 10000 });
       await refreshState();
     }
     async function manualBuy(optType, strike = null) {
@@ -699,16 +740,46 @@
       btnAuto.textContent = s.auto_trade_enabled ? "🤖 Agent: ON" : "🤖 Agent: OFF";
       btnAuto.className = s.auto_trade_enabled ? "btn-green" : "";
       const btnDemo = document.getElementById("btnDemo");
-      btnDemo.textContent = s.demo_mode ? "Feed: DEMO" : "Feed: LIVE";
-      btnDemo.className = s.demo_mode ? "btn-amber" : "";
-      document.getElementById("btnQuantGamma").className = (s.strategy_mode === "GAMMA_BLAST" && qg.quant_buy_enabled) ? "btn-purple active" : "btn-purple";
-      const capStart = Number(w.starting_capital || 100000);
-      document.getElementById("btnResetWallet").textContent = `↺ Reset ₹${Math.round(capStart / 1000)}k`;
+      btnDemo.textContent = s.demo_mode ? "Sahi Live: OFF (Demo)" : "Sahi Live: ON";
+      btnDemo.className = s.demo_mode ? "btn-amber" : "btn-green";
+      const capStart = Number(w.starting_capital || 10000);
+      document.getElementById("btnPaper10k").textContent = `💰 Paper Trade ${Math.round(capStart / 1000)}K`;
+      document.getElementById("btnPaper10k").className = capStart <= 10000 ? "btn-purple active" : "btn-purple";
+
+      const stNow = String(cfg.strike_type || "ATM").toUpperCase();
+      document.getElementById("btnStITM").className = stNow === "ITM" ? "active" : "";
+      document.getElementById("btnStATM").className = stNow === "ATM" ? "active" : "";
+      document.getElementById("btnStOTM").className = stNow === "OTM" ? "active" : "";
+
+      const lmNow = String(cfg.lot_mode || "AS_PER_CAPITAL").toUpperCase();
+      document.getElementById("btnLot1").className = lmNow === "1" ? "active" : "";
+      document.getElementById("btnLot2").className = lmNow === "2" ? "active" : "";
+      document.getElementById("btnLot4").className = lmNow === "4" ? "active" : "";
+      document.getElementById("btnLot6").className = lmNow === "6" ? "active" : "";
+      document.getElementById("btnLotCap").className = lmNow === "AS_PER_CAPITAL" ? "active" : "";
+
+      const qOn = s.strategy_mode === "AGY_QUANT";
+      const gOn = !!(s.gamma_blast_enabled || s.strategy_mode === "GAMMA_BLAST");
+      const btnQ = document.getElementById("btnQuantOnly");
+      if (btnQ) {
+        btnQ.textContent = qOn ? "⚛️ Quantum: ON" : "⚛️ Quantum: OFF";
+        btnQ.className = qOn ? "btn-purple sm active" : "btn-purple sm";
+      }
+      const btnG = document.getElementById("btnGammaOnly");
+      if (btnG) {
+        btnG.textContent = gOn ? "⚡ Gamma Blast: ON" : "⚡ Gamma Blast: OFF";
+        btnG.className = gOn ? "btn-green sm active" : "btn-amber sm";
+      }
+
+      const sahiSt = s.sahi_status || {};
+      const sahiB = document.getElementById("sahiConnBadge");
+      if (sahiB) {
+        sahiB.textContent = sahiSt.label || (s.demo_mode ? "Sahi: DEMO" : "Sahi: --");
+        sahiB.className = "pill " + (sahiSt.state === "CONNECTED" || sahiSt.state === "READY" ? "pass" : (sahiSt.state === "DEMO" ? "warn" : "fail"));
+      }
 
       document.getElementById("feedBadge").textContent = s.feed_status || "--";
-      document.getElementById("focusBadge").textContent = qg.sensex_only ? "🎯 SENSEX ONLY" : (qg.nifty_only ? "🎯 NIFTY ONLY" : "SENSEX+NIFTY");
-      document.getElementById("strikeModeBadge").textContent = qg.strike_mode === "HYBRID" ? "HYBRID ATM+OTM" : "ATM/±1 ONLY";
-      document.getElementById("startTimeBadge").textContent = `START ${qg.start_hhmmss || "09:16:30"}`;
+      document.getElementById("focusBadge").textContent = s.active_symbol || "SENSEX";
       const tg = s.telegram || {};
       const tgB = document.getElementById("tgBadge");
       tgB.textContent = tg.configured ? "TG: ON" : "TG: OFF";
@@ -732,7 +803,9 @@
         const gSide = (q3.greeks || {}).active_side || "CE";
         const g = (q3.greeks || {})[gSide] || {};
         const rec = q3.tick_store || {};
-        document.getElementById("q3ModeBadge").textContent = q3.mode || "SHADOW";
+        const q3m = document.getElementById("q3ModeBadge");
+        q3m.textContent = q3.mode || "ACTIVE";
+        q3m.className = "pill " + ((q3.mode || "ACTIVE") === "ACTIVE" ? "pass" : "cyan");
         const rb = document.getElementById("q3RegimeBadge");
         rb.textContent = `${q3Sym}: ${reg.regime || "--"}`;
         rb.className = "pill " + (reg.regime === "TREND_CLEAN" ? "pass" : (reg.regime === "CHOP_RANGE" ? "fail" : "warn"));
@@ -745,6 +818,15 @@
         document.getElementById("q3Greeks").textContent = `${gSide} Δ${g.delta ?? "--"} | Γ${g.gamma ?? "--"} | Θ₹${g.theta_hr ?? "--"}/hr | G/T ${g.gt_ratio ?? "--"}`;
         document.getElementById("q3OiQ").textContent = `OI: ${oi3.oi_data_quality || "--"}${oi3.pin_risk ? " (PIN!)" : ""}`;
         document.getElementById("q3Store").textContent = `Rec: ${rec.snapshots || 0}f/${(rec.days || []).length}d`;
+      }
+
+      const pd = s.pro_desk || {};
+      const dsB = document.getElementById("deskScoreBadge");
+      const dWrap = document.getElementById("deskSkillsWrap");
+      if (dsB && dWrap && Array.isArray(pd.skills)) {
+        dsB.textContent = pd.kill_switch ? "KILL-SWITCH" : `${pd.passed || 0}/${pd.total || 10} READY`;
+        dsB.className = "pill " + (pd.kill_switch ? "fail" : ((pd.passed || 0) >= 8 ? "pass" : "warn"));
+        dWrap.innerHTML = pd.skills.map(sk => `<span class="mini-badge ${sk.pass ? "on" : "warn"}" title="${sk.detail}">${sk.skill}: ${sk.detail}</span>`).join("");
       }
 
       const vix = mt.VIX || {};
@@ -818,9 +900,7 @@
       document.getElementById("icCompound").textContent = `📈 Budget: ${fmtInr0(cfg.gamma_budget_inr || capStart)}`;
       document.getElementById("icEod").textContent = `🕒 EOD: ${cfg.square_off_hhmm || "15:25"}`;
       document.getElementById("mobUrl").textContent = (s.urls || {}).mobile || "--";
-      const ws = s.kotak_ws || {};
-      document.getElementById("wsStateVal").textContent = `${ws.ws_state || "--"} (${ws.ticks_received || 0})`;
-      document.getElementById("wsTotpMode").textContent = ws.totp_mode || "--";
+      document.getElementById("sahiFeedChip").textContent = s.demo_mode ? "Demo Sim (Sahi Live OFF)" : (s.feed_status || "Sahi Live ON");
       document.getElementById("logBox").innerHTML = (s.signal_logs || []).map(x => `<div>${x}</div>`).join("") || "No logs yet.";
       document.getElementById("tgBox").innerHTML = (tg.recent_alerts || []).map(a => `<div class="tg-item"><strong>[${a.time}] ${a.status}</strong>\n${a.text}</div>`).join("") || "No alerts yet.";
     }

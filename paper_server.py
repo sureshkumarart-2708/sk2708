@@ -276,6 +276,24 @@ def handle_telegram_command(engine: PaperTradeEngine, mobile_url: str, raw_text:
             lines.append(f"• {t.get('contract')} | Rs.{t.get('entry_ltp')} -> {t.get('exit_ltp')} | P&L Rs.{t.get('pnl'):+.2f} ({t.get('exit_reason')})")
         return "\n".join(lines)
 
+    if cmd in ("/why", "why"):
+        sahi_st = snap.get("sahi_status") or {}
+        pd = snap.get("pro_desk") or {}
+        q3_all = (snap.get("quantum_gamma") or {}).get("quantum_v3") or {}
+        q3 = q3_all.get(snap.get("active_symbol", "SENSEX")) or {}
+        reg = (q3.get("regime") or {}).get("regime", "--")
+        iv_st = (q3.get("iv_regime") or {}).get("iv_state", "--")
+        blocked_skills = [f"• {sk['skill']}: {sk['detail']}" for sk in (pd.get("skills") or []) if not sk.get("pass")]
+        block_txt = "\n".join(blocked_skills) if blocked_skills else "• All 10 Skills PASS (Waiting for trigger/breakout)"
+        return (
+            f"🧠 WHY / AGENT CO-PILOT ({snap.get('active_symbol')})\n"
+            f"🔌 {sahi_st.get('label', 'Sahi: --')} | Agent: {'ON' if ag.get('running') else 'OFF'}\n"
+            f"📍 Phase: {ag.get('phase', '--')}\n"
+            f"🚫 Last Skip: {ag.get('last_skip_reason', '--')}\n"
+            f"⚛️ Quantum L3: {reg} | {iv_st} | Score: {q3.get('q3_score', '--')}/100 ({q3.get('q3_verdict', '--')})\n"
+            f"🔟 10-Skill Desk ({pd.get('passed', 0)}/{pd.get('total', 10)}):\n{block_txt}"
+        )
+
     # Default: /status, /pnl, hi
     pos_line = (
         f"Open: {pos['contract']} @ Rs.{pos['entry_ltp']} -> {pos['current_ltp']} (MTM Rs.{pos['unrealized_pnl']:+.2f})"
@@ -345,7 +363,7 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
             if self.path == "/api/quantum/v3":
                 snap = engine.get_snapshot()
                 q3 = (snap.get("quantum_gamma") or {}).get("quantum_v3", {})
-                self._send_json(200, {"ok": True, "mode": snap.get("config", {}).get("quant_v3_mode", "SHADOW"), "quantum_v3": q3})
+                self._send_json(200, {"ok": True, "mode": snap.get("config", {}).get("quant_v3_mode", "ACTIVE"), "quantum_v3": q3})
                 return
 
             if self.path == "/api/scorecard":
@@ -626,6 +644,11 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                     auto_trade=data.get("auto_trade_enabled"),
                     demo_mode=data.get("demo_mode"),
                     strategy_mode=data.get("strategy_mode"),
+                    strike_type=data.get("strike_type"),
+                    lot_mode=data.get("lot_mode"),
+                    gamma_blast_enabled=data.get("gamma_blast_enabled"),
+                    daily_profit_goal=data.get("daily_profit_goal"),
+                    max_auto_trades_per_day=data.get("max_auto_trades_per_day"),
                 )
                 engine.poll_once()
                 self._send_json(200, engine.get_snapshot() if snap else {})

@@ -16,14 +16,26 @@ import random
 import threading
 import time
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
+
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
+def _ist_now() -> datetime:
+    return datetime.now(IST_TZ).replace(tzinfo=None)
 
 from dotenv import load_dotenv
 
 from telegram_notifier import TelegramNotifier
 from kotak_ws_bridge import KotakLiveSessionBridge, save_totp_secret
+from sahi_connector import (
+    fetch_sahi_next_expiry_option_chain,
+    fetch_sahi_option_chain_oi,
+    get_sahi_status,
+    is_sahi_configured,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -309,7 +321,7 @@ class PaperTradeEngine:
                 "smart_min_credit": 20.0,
                 "daily_profit_goal": 3750.0,
                 "max_daily_loss": 2250.0,
-                "max_auto_trades_per_day": 6,
+                "max_auto_trades_per_day": 25,
                 "live_cooldown_sec": 180,
                 "demo_cooldown_sec": 10,
                 "max_premium_per_trade": 18000.0,
@@ -356,9 +368,11 @@ class PaperTradeEngine:
                 "disable_daily_loss_lock": False,
                 "gamma_no_brakes": False,
                 "quant_buy_enabled": False,
-                "quant_v3_mode": "SHADOW",
+                "quant_v3_mode": "ACTIVE",
                 "early_vwap_flip_ticks": 12,
                 "gamma_blast_enabled": False,
+                "strike_type": "ATM",
+                "lot_mode": "AS_PER_CAPITAL",
             },
             "open_position": None,
             "open_position_2": None,
@@ -375,6 +389,8 @@ class PaperTradeEngine:
                 data[k] = v
         for ck, cv in base["config"].items():
             data["config"].setdefault(ck, cv)
+        if str(data["config"].get("quant_v3_mode", "")).upper() in ("", "SHADOW"):
+            data["config"]["quant_v3_mode"] = "ACTIVE"
         metrics = data.setdefault("metrics", {})
         for mk, mv in base["metrics"].items():
             metrics.setdefault(mk, mv)
@@ -1054,6 +1070,83 @@ class PaperTradeEngine:
                 return val if val > 0 else None
         return None
 
+    @staticmethod
+    def _is_spread_too_wide(chain: dict, strike: int, opt_type: str, ltp: float, max_spread_pct: float = 0.018) -> bool:
+        """Reject illiquid strikes when live Bid-Ask spread exceeds 1.8% of LTP."""
+        if ltp <= 0:
+            return False
+        bid_key = "callBid" if opt_type == "CE" else "putBid"
+        ask_key = "callAsk" if opt_type == "CE" else "putAsk"
+        for row in (chain or {}).get("strikes") or []:
+            if int(row.get("strike") or 0) == int(strike):
+                bid = float(row.get(bid_key) or 0.0)
+                ask = float(row.get(ask_key) or 0.0)
+                if bid > 0 and ask > bid:
+                    return ((ask - bid) / ltp) > max_spread_pct
+        return False
+
+    def _evaluate_q3_gatekeeper_locked(
+        self, symbol: str, chain: dict, direction: str, v2_score: int = 60, z_score: float = 0.0
+    ) -> Dict[str, Any]:
+        """Active L3 Gatekeeper + Skew Filter. Returns {blocked, reason, q3}."""
+        cfg = self.state.get("config", {})
+        q3_mode = str(cfg.get("quant_v3_mode", "ACTIVE")).upper()
+        try:
+            from quantum_v3 import compute_quantum_v3_snapshot
+
+            spot_now = float((chain or {}).get("spotLtp") or 0.0)
+            vwap_val = float(self.vwap_acc[symbol]["val"] or spot_now)
+            vix_val = float((self.market_ticker.get("VIX") or {}).get("ltp") or 13.5)
+            q3 = compute_quantum_v3_snapshot(
+                symbol=symbol,
+                chain=chain,
+                spot_history=list(self.spot_histories.get(symbol, [])),
+                vwap_now=vwap_val,
+                vix_pct=vix_val,
+                v2_score=v2_score,
+                v2_direction=direction,
+                z_score=z_score,
+                iv_tracker=getattr(self, "iv_tracker_v3", None),
+                chain_history_path=CHAIN_HISTORY_FILE,
+                now_dt=datetime.now(),
+                mode=q3_mode,
+            )
+        except Exception:
+            return {"blocked": False, "reason": "", "q3": {}}
+
+        if not hasattr(self, "latest_q3"):
+            self.latest_q3 = {}
+        self.latest_q3[symbol] = q3
+
+        if q3_mode != "ACTIVE":
+            return {"blocked": False, "reason": "", "q3": q3}
+
+        reg = q3.get("regime") or {}
+        reg_name = str(reg.get("regime") or "")
+        iv_state = str((q3.get("iv_regime") or {}).get("iv_state") or "")
+        q3_score = int(q3.get("q3_score") or 0)
+        verdict = str(q3.get("q3_verdict") or "")
+
+        if verdict == "WAIT_IV_CRUSH" and q3_score < 75:
+            return {"blocked": True, "reason": f"Q3 GATEKEEPER: IV_CRUSH ({iv_state}, L3={q3_score})", "q3": q3}
+
+        # Skew Filter: avoid overpaying when Call/Put IV skew is extreme against low-conviction setups
+        greeks = q3.get("greeks") or {}
+        ce_g = greeks.get("CE") or {}
+        pe_g = greeks.get("PE") or {}
+        if ce_g.get("iv_solved") and pe_g.get("iv_solved"):
+            ce_iv = float(ce_g.get("iv_pct") or 0.0)
+            pe_iv = float(pe_g.get("iv_pct") or 0.0)
+            if direction == "BULL" and (ce_iv - pe_iv) > 8.0 and q3_score < 75:
+                return {"blocked": True, "reason": f"Q3 SKEW FILTER: Call IV overpriced (+{ce_iv - pe_iv:.1f}% vs PE)", "q3": q3}
+            if direction == "BEAR" and (pe_iv - ce_iv) > 10.0 and q3_score < 75:
+                return {"blocked": True, "reason": f"Q3 SKEW FILTER: Put IV overpriced (+{pe_iv - ce_iv:.1f}% vs CE)", "q3": q3}
+
+        if reg_name not in ("", "WARMUP") and q3_score < 45:
+            return {"blocked": True, "reason": f"Q3 GATEKEEPER: Low L3 Conviction ({q3_score}/100)", "q3": q3}
+
+        return {"blocked": False, "reason": "", "q3": q3}
+
     def _pick_buy_strike_and_lots(
         self, symbol: str, chain: dict, opt_type: str, avail_cash: float, max_cost: float
     ) -> Optional[Tuple[int, float, int, int]]:
@@ -1063,18 +1156,44 @@ class PaperTradeEngine:
         step = SYMBOL_SPECS[symbol]["strike_step"]
         lot_size = self.lot_sizes[symbol]
         atm = int(round(spot / step) * step)
-        offsets = (0, step, 2 * step) if opt_type == "CE" else (0, -step, -2 * step)
-        cap_limit = min(avail_cash, max_cost)
+        cfg = self.state.get("config", {})
+        strike_type = str(cfg.get("strike_type", "ATM")).upper()
+        lot_mode = str(cfg.get("lot_mode", "AS_PER_CAPITAL")).upper()
+
+        if strike_type == "ITM":
+            offsets = (-step, -2 * step, 0) if opt_type == "CE" else (step, 2 * step, 0)
+        elif strike_type == "OTM":
+            offsets = (step, 2 * step, 0) if opt_type == "CE" else (-step, -2 * step, 0)
+        else:
+            offsets = (0, step, -step) if opt_type == "CE" else (0, -step, step)
+
+        cap_limit = min(avail_cash, max_cost) if lot_mode == "AS_PER_CAPITAL" else avail_cash
+        q3 = (getattr(self, "latest_q3", {}) or {}).get(symbol) or {}
+        q3_sc = int(q3.get("q3_score") or 65)
+        q3_reg = str((q3.get("regime") or {}).get("regime") or "")
 
         for off in offsets:
             cand_strike = atm + off
             ltp = self._find_strike_ltp(chain, cand_strike, opt_type)
             if not ltp or ltp < 5.0:
                 continue
+            if self._is_spread_too_wide(chain, cand_strike, opt_type, ltp):
+                continue
             one_lot_cost = ltp * lot_size
             if one_lot_cost <= cap_limit:
-                # Use 2 lots when affordable so Target 1 can book 1 lot & Target 2 trails 2nd lot
-                lots = 2 if (one_lot_cost * 2) <= cap_limit else 1
+                if lot_mode in ("1", "2", "4", "6"):
+                    req_lots = int(lot_mode)
+                    max_aff = int(avail_cash // one_lot_cost)
+                    lots = min(req_lots, max_aff) if max_aff >= 1 else 1
+                else:
+                    # Fractional Kelly / Conviction Sizing (As per Capital)
+                    if q3_sc >= 78 and q3_reg in ("TREND_CLEAN", "GAMMA_COIL"):
+                        kelly_frac = 1.0
+                    elif q3_sc >= 65:
+                        kelly_frac = 0.65
+                    else:
+                        kelly_frac = 0.35
+                    lots = max(1, int((cap_limit * kelly_frac) // one_lot_cost))
                 return cand_strike, ltp, lot_size * lots, lots
         return None
 
@@ -1441,8 +1560,10 @@ class PaperTradeEngine:
             return False
         if cfg.get("gamma_nifty_only") and symbol != "NIFTY":
             return False
-        now_hhmm = datetime.now().strftime("%H:%M")
-        now_hhmmss = datetime.now().strftime("%H:%M:%S")
+        from datetime import timezone as _tz
+        _now_ist = datetime.now(_tz(timedelta(hours=5, minutes=30))).replace(tzinfo=None)
+        now_hhmm = _now_ist.strftime("%H:%M")
+        now_hhmmss = _now_ist.strftime("%H:%M:%S")
         demo = bool(self.state.get("demo_mode"))
         no_brakes = bool(cfg.get("gamma_no_brakes", False))
         min_start_hhmmss = str(cfg.get("gamma_start_hhmmss", "09:16:30" if no_brakes else "09:20:00"))
@@ -1521,11 +1642,18 @@ class PaperTradeEngine:
             if bull_brk or bear_brk:
                 ot = "CE" if bull_brk else "PE"
                 m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
-                pick = self._pick_gamma_blast_strike(symbol, chain, ot, float(self.state["cash"]), budget=gamma_budget, quant_score=quant_score)
+                st_pref = str(cfg.get("strike_type", "ATM")).upper()
+                lm_pref = str(cfg.get("lot_mode", "AS_PER_CAPITAL")).upper()
+                if st_pref != "ATM" or lm_pref != "AS_PER_CAPITAL":
+                    pick = self._pick_buy_strike_and_lots(symbol, chain, ot, float(self.state["cash"]), gamma_budget)
+                else:
+                    pick = self._pick_gamma_blast_strike(symbol, chain, ot, float(self.state["cash"]), budget=gamma_budget, quant_score=quant_score)
+                    if pick and self._is_spread_too_wide(chain, pick[0], ot, pick[1]):
+                        pick = None
                 if pick:
                     strike, ltp, qty, lots = pick
                     st_step = SYMBOL_SPECS[symbol]["strike_step"]
-                    st_tag = "OTM" if (abs(strike - spot_now) / max(1.0, st_step) > 1.25) else "ATM/±1"
+                    st_tag = st_pref if st_pref != "ATM" else ("OTM" if (abs(strike - spot_now) / max(1.0, st_step) > 1.25) else "ATM/±1")
                     oi_k = "callOiChg" if ot == "CE" else "putOiChg"
                     st_row = next((r for r in (chain.get("strikes") or []) if int(r.get("strike") or 0) == int(strike)), {})
                     fuel_tag = " [OI-FUEL]" if int(st_row.get(oi_k) or 0) < 0 else ""
@@ -1548,7 +1676,7 @@ class PaperTradeEngine:
         comp_rng = (max(spots_win) - min(spots_win)) if len(spots_win) >= 3 else 0.0
         day_spots = [float(x["spot"]) for x in hist] if len(hist) >= 30 else []
         day_rng_est = (max(day_spots) - min(day_spots)) if len(day_spots) >= 30 else 0.0
-        wd_now = datetime.now().weekday()
+        wd_now = _now_ist.weekday()
         is_exp_day = (symbol == "NIFTY" and wd_now == 1) or (symbol == "SENSEX" and wd_now in (3, 4))
         base_comp_lim = (65.0 if (is_exp_day or day_rng_est >= 160.0) else 52.0) if symbol == "NIFTY" else (190.0 if (is_exp_day or day_rng_est >= 600.0) else 155.0)
         comp_lim = base_comp_lim * vix_scale
@@ -1663,8 +1791,21 @@ class PaperTradeEngine:
                 if standalone:
                     self._record_skip_locked(msg)
                 return False
+            gk = self._evaluate_q3_gatekeeper_locked(symbol, chain, "BULL", v2_score=quant_score or 65, z_score=z_sc)
+            if gk["blocked"]:
+                self.last_gamma_status = gk["reason"]
+                if standalone:
+                    self._record_skip_locked(gk["reason"])
+                return False
             m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
-            pick = self._pick_gamma_blast_strike(symbol, chain, "CE", float(self.state["cash"]), budget=gamma_budget, z_score=z_sc)
+            st_pref = str(cfg.get("strike_type", "ATM")).upper()
+            lm_pref = str(cfg.get("lot_mode", "AS_PER_CAPITAL")).upper()
+            if st_pref != "ATM" or lm_pref != "AS_PER_CAPITAL":
+                pick = self._pick_buy_strike_and_lots(symbol, chain, "CE", float(self.state["cash"]), gamma_budget)
+            else:
+                pick = self._pick_gamma_blast_strike(symbol, chain, "CE", float(self.state["cash"]), budget=gamma_budget, z_score=z_sc, quant_score=quant_score)
+                if pick and self._is_spread_too_wide(chain, pick[0], "CE", pick[1]):
+                    pick = None
             if pick:
                 strike, ltp, qty, lots = pick
                 sc_tag = "🔥 CE SHORT-COVER" if inst["ce_oi_chg"] < 0 else f"Z={z_sc:+.2f}"
@@ -1692,8 +1833,21 @@ class PaperTradeEngine:
                 if standalone:
                     self._record_skip_locked(msg)
                 return False
+            gk = self._evaluate_q3_gatekeeper_locked(symbol, chain, "BEAR", v2_score=quant_score or 65, z_score=z_sc)
+            if gk["blocked"]:
+                self.last_gamma_status = gk["reason"]
+                if standalone:
+                    self._record_skip_locked(gk["reason"])
+                return False
             m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
-            pick = self._pick_gamma_blast_strike(symbol, chain, "PE", float(self.state["cash"]), budget=gamma_budget, z_score=z_sc)
+            st_pref = str(cfg.get("strike_type", "ATM")).upper()
+            lm_pref = str(cfg.get("lot_mode", "AS_PER_CAPITAL")).upper()
+            if st_pref != "ATM" or lm_pref != "AS_PER_CAPITAL":
+                pick = self._pick_buy_strike_and_lots(symbol, chain, "PE", float(self.state["cash"]), gamma_budget)
+            else:
+                pick = self._pick_gamma_blast_strike(symbol, chain, "PE", float(self.state["cash"]), budget=gamma_budget, z_score=z_sc, quant_score=quant_score)
+                if pick and self._is_spread_too_wide(chain, pick[0], "PE", pick[1]):
+                    pick = None
             if pick:
                 strike, ltp, qty, lots = pick
                 sc_tag = "🔥 PE SHORT-COVER" if inst["pe_oi_chg"] < 0 else f"Z={z_sc:+.2f}"
@@ -2735,6 +2889,8 @@ class PaperTradeEngine:
                 new_sl = max(round(entry_ltp * (1.32 if q_aligned_strong else 1.38), 2), round(peak_ltp * (0.70 if q_aligned_strong else 0.78), 2))
             elif peak_mult >= 1.30:
                 new_sl = round(entry_ltp * 1.25, 2)
+            elif peak_mult >= 1.25:
+                new_sl = round(entry_ltp * 1.02, 2)
             else:
                 new_sl = cur_sl
             if new_sl > cur_sl:
@@ -2756,6 +2912,8 @@ class PaperTradeEngine:
                 and q_live_score >= 68
             ):
                 exit_reason = "QUANTUM_FLIP_CUT"
+            elif held_sec >= 720.0 and live_ltp <= (entry_ltp * 0.95) and peak_mult < 1.15:
+                exit_reason = "DEAD_TRADE_EXIT_12M"
             elif held_sec >= 900.0 and live_ltp < (entry_ltp * 0.90) and peak_mult < 1.20:
                 exit_reason = "THETA_TIME_STOP_15M"
             elif held_sec >= 1200.0 and live_ltp <= entry_ltp and peak_mult < 1.15:
@@ -3046,15 +3204,19 @@ class PaperTradeEngine:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _refresh_secondary_chain_async(self, symbol: str) -> None:
-        if self._secondary_chain_fetching or not self.consumer_key:
+        sahi_on = is_sahi_configured()
+        if self._secondary_chain_fetching or (not sahi_on and not self.consumer_key):
             return
         self._secondary_chain_fetching = True
 
         def _worker() -> None:
             try:
-                from kotak_footprint_live import fetch_option_chain_oi
+                if sahi_on:
+                    ch = fetch_sahi_option_chain_oi(symbol)
+                else:
+                    from kotak_footprint_live import fetch_option_chain_oi
 
-                ch = fetch_option_chain_oi(self.consumer_key, symbol)
+                    ch = fetch_option_chain_oi(self.consumer_key, symbol)
                 if ch:
                     ch["source"] = "LIVE"
                     with self.lock:
@@ -3354,7 +3516,8 @@ class PaperTradeEngine:
     @staticmethod
     def is_live_market_open(now: Optional[datetime] = None, end_hhmm: str = "15:10") -> bool:
         """Return True only during NSE/BSE auto-entry window (Mon-Fri 09:16-end_hhmm IST)."""
-        cur = now or datetime.now()
+        from datetime import timezone as _tz
+        cur = now or datetime.now(_tz(timedelta(hours=5, minutes=30))).replace(tzinfo=None)
         if cur.weekday() >= 5:
             return False
         hhmm = cur.strftime("%H:%M")
@@ -3544,7 +3707,7 @@ class PaperTradeEngine:
             if len(auto_entries) >= max_e:
                 self._record_skip_locked(f"AGY_QUANT COMPLETE: Max {max_e} entries reached today")
                 return
-            auto_closed = [t for t in trades_today if t.get("mode") == "AUTO"]
+            auto_closed = [t for t in trades_today if t.get("mode") == "AUTO" and t.get("exit_reason") != "MANUAL_EXIT"]
             consec_lim = 8 if float(cfg.get("max_daily_loss", 2250.0)) >= 10000.0 else (5 if max_e >= 10 else 2)
             if len(auto_closed) >= consec_lim and all(float(t.get("pnl", 0)) < 0 for t in auto_closed[:consec_lim]):
                 self._record_skip_locked(f"AGY_QUANT GUARD: Paused after {consec_lim} consecutive losses to protect capital")
@@ -3561,8 +3724,9 @@ class PaperTradeEngine:
             conv = self._compute_quant_conviction_locked(symbol, chain, spot_now, vwap, z_sc, inst)
             conv_sc = int(conv["score"])
 
-            if not self.state.get("demo_mode") and datetime.now().strftime("%H:%M") < "09:30":
-                if not (datetime.now().strftime("%H:%M") >= "09:22" and conv_sc >= 80):
+            ist_hhmm = _ist_now().strftime("%H:%M")
+            if not self.state.get("demo_mode") and ist_hhmm < "09:30":
+                if not (ist_hhmm >= "09:22" and conv_sc >= 80):
                     self.agent_phase = f"AGY_QUANT Shield: Calibrating 09:15-09:30 (Conv {conv_sc}/100)"
                     return
             if cfg.get("gamma_blast_enabled", False):
@@ -3592,26 +3756,7 @@ class PaperTradeEngine:
                 self._record_skip_locked(f"SKIP CROSS-INDEX DIVERGENCE: BANKNIFTY {inst['bn_pct']:+.2f}% / RELIANCE {inst['rel_pct']:+.2f}%")
                 return
 
-            # Extreme Convex Trend Ignition (|Z| >= 1.90) -> Defined-Risk DEBIT SPREAD (avoid tiny low-ROI spreads)
-            if want_bull and z_sc >= 1.90 and al != "STRONG_BEAR":
-                if inst["high_iv"]:
-                    self._record_skip_locked(f"SKIP DEBIT BUY (HIGH IV {inst['atm_iv_pct']}%): Switching to BULL_PUT Credit Sell")
-                else:
-                    ds = self._pick_debit_spread(symbol, chain, "BULL_CALL", float(self.state["cash"]))
-                    if ds and float(ds["net_debit"]) >= 32.0:
-                        m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
-                        self._open_debit_spread_position_locked(symbol, ds, f"AGY_QUANT BULL_CALL (Z={z_sc:+.2f}, Conv={conv_sc}, OI={inst['oi_verdict']})", "AUTO")
-                        return
-            if want_bear and z_sc <= -1.90 and al != "STRONG_BULL":
-                if inst["high_iv"]:
-                    self._record_skip_locked(f"SKIP DEBIT BUY (HIGH IV {inst['atm_iv_pct']}%): Switching to BEAR_CALL Credit Sell")
-                else:
-                    ds = self._pick_debit_spread(symbol, chain, "BEAR_PUT", float(self.state["cash"]))
-                    if ds and float(ds["net_debit"]) >= 32.0:
-                        m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
-                        self._open_debit_spread_position_locked(symbol, ds, f"AGY_QUANT BEAR_PUT (Z={z_sc:+.2f}, Conv={conv_sc}, OI={inst['oi_verdict']})", "AUTO")
-                        return
-
+            # Direct Option Buying Only (DEBIT_SPREAD/Selling disabled in Buying-Only mode)
             # Controlled Trend Breakout / Momentum -> True Naked Buy Loss Penalty Only (Never blocks after Spreads/Wins!)
             def _is_naked_loss(t: dict) -> bool:
                 c = str(t.get("contract", "")).upper()
@@ -3619,26 +3764,32 @@ class PaperTradeEngine:
                 return naked and float(t.get("pnl", 0.0)) <= 0.0
             last_auto_buy = any(_is_naked_loss(t) for t in auto_closed[:1]) and conv_sc < 75
             if want_bull and al != "STRONG_BEAR":
+                gk = self._evaluate_q3_gatekeeper_locked(symbol, chain, "BULL", v2_score=conv_sc, z_score=z_sc)
+                if gk["blocked"]:
+                    self._record_skip_locked(gk["reason"])
+                    return
                 m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
                 if not inst["high_iv"] and not last_auto_buy:
                     pick = self._pick_buy_strike_and_lots(symbol, chain, "CE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
                     if pick:
-                        strike, ltp, qty, _ = pick
-                        l_mult = self._active_lot_multiplier_locked(ltp * self.lot_sizes[symbol])
-                        self._open_buy_position_locked(symbol, strike, "CE", ltp, self.lot_sizes[symbol] * l_mult, l_mult, f"AGY_QUANT Momentum BUY CE (Z={z_sc:+.2f}, Conv={conv_sc}/100)", "AUTO")
+                        strike, ltp, qty, lots = pick
+                        self._open_buy_position_locked(symbol, strike, "CE", ltp, qty, lots, f"AGY_QUANT Momentum BUY CE (Z={z_sc:+.2f}, Conv={conv_sc}/100)", "AUTO")
                         return
                 sp = self._pick_credit_spread(symbol, chain, "BULL_PUT", float(self.state["cash"]), min_credit=18.0)
                 if sp:
                     self._open_spread_position_locked(symbol, sp, f"AGY_QUANT BULL_PUT (Z={z_sc:+.2f}, {inst['cross_verdict']})", "AUTO", smart=True)
                     return
             if want_bear and al != "STRONG_BULL":
+                gk = self._evaluate_q3_gatekeeper_locked(symbol, chain, "BEAR", v2_score=conv_sc, z_score=z_sc)
+                if gk["blocked"]:
+                    self._record_skip_locked(gk["reason"])
+                    return
                 m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
                 if not inst["high_iv"] and not last_auto_buy:
                     pick = self._pick_buy_strike_and_lots(symbol, chain, "PE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
                     if pick:
-                        strike, ltp, qty, _ = pick
-                        l_mult = self._active_lot_multiplier_locked(ltp * self.lot_sizes[symbol])
-                        self._open_buy_position_locked(symbol, strike, "PE", ltp, self.lot_sizes[symbol] * l_mult, l_mult, f"AGY_QUANT Momentum BUY PE (Z={z_sc:+.2f}, Conv={conv_sc}/100)", "AUTO")
+                        strike, ltp, qty, lots = pick
+                        self._open_buy_position_locked(symbol, strike, "PE", ltp, qty, lots, f"AGY_QUANT Momentum BUY PE (Z={z_sc:+.2f}, Conv={conv_sc}/100)", "AUTO")
                         return
                 sp = self._pick_credit_spread(symbol, chain, "BEAR_CALL", float(self.state["cash"]), min_credit=18.0)
                 if sp:
@@ -3650,31 +3801,74 @@ class PaperTradeEngine:
             fast_tag = "FAST-TRACK" if conv_sc >= 75 else "VWAP"
             if not want_bull and not want_bear:
                 if (z_sc >= z_trig or spot_chg >= min_move or conv_sc >= 75 and conv["direction"] == "BULL") and above_vwap and al != "STRONG_BEAR" and not inst["bull_trap"]:
+                    gk = self._evaluate_q3_gatekeeper_locked(symbol, chain, "BULL", v2_score=conv_sc, z_score=z_sc)
+                    if gk["blocked"]:
+                        self._record_skip_locked(gk["reason"])
+                        return
                     m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
                     if not inst["high_iv"] and not last_auto_buy:
                         pick = self._pick_buy_strike_and_lots(symbol, chain, "CE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
                         if pick:
-                            strike, ltp, qty, _ = pick
-                            l_mult = self._active_lot_multiplier_locked(ltp * self.lot_sizes[symbol])
-                            self._open_buy_position_locked(symbol, strike, "CE", ltp, self.lot_sizes[symbol] * l_mult, l_mult, f"AGY_QUANT {fast_tag} BUY CE (Z={z_sc:+.2f}, Conv={conv_sc}/100, d={spot_chg:+.1f})", "AUTO")
+                            strike, ltp, qty, lots = pick
+                            self._open_buy_position_locked(symbol, strike, "CE", ltp, qty, lots, f"AGY_QUANT {fast_tag} BUY CE (Z={z_sc:+.2f}, Conv={conv_sc}/100, d={spot_chg:+.1f})", "AUTO")
                             return
                     sp = self._pick_credit_spread(symbol, chain, "BULL_PUT", float(self.state["cash"]), min_credit=18.0)
                     if sp:
                         self._open_spread_position_locked(symbol, sp, f"AGY_QUANT {fast_tag} BULL_PUT (Z={z_sc:+.2f}, Conv={conv_sc}/100)", "AUTO", smart=True)
                         return
                 if (z_sc <= -z_trig or spot_chg <= -min_move or conv_sc >= 75 and conv["direction"] == "BEAR") and below_vwap and al != "STRONG_BULL" and not inst["bear_trap"]:
+                    gk = self._evaluate_q3_gatekeeper_locked(symbol, chain, "BEAR", v2_score=conv_sc, z_score=z_sc)
+                    if gk["blocked"]:
+                        self._record_skip_locked(gk["reason"])
+                        return
                     m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
                     if not inst["high_iv"] and not last_auto_buy:
                         pick = self._pick_buy_strike_and_lots(symbol, chain, "PE", float(self.state["cash"]), float(cfg["max_premium_per_trade"]))
                         if pick:
-                            strike, ltp, qty, _ = pick
-                            l_mult = self._active_lot_multiplier_locked(ltp * self.lot_sizes[symbol])
-                            self._open_buy_position_locked(symbol, strike, "PE", ltp, self.lot_sizes[symbol] * l_mult, l_mult, f"AGY_QUANT {fast_tag} BUY PE (Z={z_sc:+.2f}, Conv={conv_sc}/100, d={spot_chg:+.1f})", "AUTO")
+                            strike, ltp, qty, lots = pick
+                            self._open_buy_position_locked(symbol, strike, "PE", ltp, qty, lots, f"AGY_QUANT {fast_tag} BUY PE (Z={z_sc:+.2f}, Conv={conv_sc}/100, d={spot_chg:+.1f})", "AUTO")
                             return
                     sp = self._pick_credit_spread(symbol, chain, "BEAR_CALL", float(self.state["cash"]), min_credit=18.0)
                     if sp:
                         self._open_spread_position_locked(symbol, sp, f"AGY_QUANT {fast_tag} BEAR_CALL (Z={z_sc:+.2f}, Conv={conv_sc}/100)", "AUTO", smart=True)
                         return
+
+            # Early GAMMA_COIL First-Line Entry (enter before full breakout when spring is coiled + VWAP + OI Bias + L3 >= 62)
+            if not want_bull and not want_bear and not inst["high_iv"] and not last_auto_buy:
+                coil_dir = "BULL" if above_vwap else ("BEAR" if below_vwap else "")
+                if coil_dir:
+                    gk_coil = self._evaluate_q3_gatekeeper_locked(symbol, chain, coil_dir, v2_score=conv_sc, z_score=z_sc)
+                    q3_coil = gk_coil.get("q3") or {}
+                    reg_coil = q3_coil.get("regime") or {}
+                    oi_coil = q3_coil.get("oi") or {}
+                    if (
+                        not gk_coil["blocked"]
+                        and str(reg_coil.get("regime") or "") == "GAMMA_COIL"
+                        and int(reg_coil.get("coil_score") or 0) >= 65
+                        and int(q3_coil.get("q3_score") or 0) >= 62
+                        and str(oi_coil.get("oi_bias") or "") == coil_dir
+                    ):
+                        opt_c = "CE" if coil_dir == "BULL" else "PE"
+                        if (coil_dir == "BULL" and al != "STRONG_BEAR" and not inst["bull_trap"]) or (
+                            coil_dir == "BEAR" and al != "STRONG_BULL" and not inst["bear_trap"]
+                        ):
+                            pick = self._pick_buy_strike_and_lots(
+                                symbol, chain, opt_c, float(self.state["cash"]), float(cfg["max_premium_per_trade"])
+                            )
+                            if pick:
+                                strike, ltp, qty, lots = pick
+                                m["signals_detected"] = int(m.get("signals_detected", 0)) + 1
+                                self._open_buy_position_locked(
+                                    symbol,
+                                    strike,
+                                    opt_c,
+                                    ltp,
+                                    qty,
+                                    lots,
+                                    f"AGY_QUANT COIL FIRST-LINE BUY {opt_c} (Coil={reg_coil.get('coil_score')}, L3={q3_coil.get('q3_score')}, OI={coil_dir})",
+                                    "AUTO",
+                                )
+                                return
 
             # True Sideways Equilibrium ONLY (max 2 Condors/day; skip early morning / Gap Days >= 0.70%)
             condors_today = sum(1 for t in trades_today if "CONDOR" in str(t.get("contract", "")))
@@ -4337,7 +4531,19 @@ class PaperTradeEngine:
 
         chain: Optional[dict] = None
         status_msg = "DEMO SIM"
-        if not demo and self.consumer_key:
+        if not demo and is_sahi_configured():
+            try:
+                chain = fetch_sahi_option_chain_oi(symbol)
+                if chain and float(chain.get("spotLtp") or 0.0) > 0:
+                    chain["source"] = "LIVE"
+                    status_msg = f"LIVE SAHI ({symbol})"
+                else:
+                    status_msg = "SAHI API EMPTY (Enable Demo Mode to test)"
+            except Exception as exc:
+                with self.lock:
+                    chain = self.latest_chains.get(symbol)
+                status_msg = f"SAHI RETRY ({type(exc).__name__})"
+        elif not demo and self.consumer_key:
             if time.time() < getattr(self, "_kotak_backoff_until", 0.0):
                 with self.lock:
                     chain = self.latest_chains.get(symbol)
@@ -4550,6 +4756,11 @@ class PaperTradeEngine:
         auto_trade: Optional[bool] = None,
         demo_mode: Optional[bool] = None,
         strategy_mode: Optional[str] = None,
+        strike_type: Optional[str] = None,
+        lot_mode: Optional[str] = None,
+        gamma_blast_enabled: Optional[bool] = None,
+        daily_profit_goal: Optional[float] = None,
+        max_auto_trades_per_day: Optional[int] = None,
     ) -> dict:
         with self.lock:
             if active_symbol in SYMBOL_SPECS:
@@ -4557,6 +4768,30 @@ class PaperTradeEngine:
             if strategy_mode in self.VALID_STRATEGIES:
                 self.state["strategy_mode"] = strategy_mode
                 self._log_signal_locked(f"STRATEGY MODE -> {strategy_mode}")
+            if gamma_blast_enabled is not None:
+                self.state["config"]["gamma_blast_enabled"] = bool(gamma_blast_enabled)
+                if gamma_blast_enabled and self.state.get("strategy_mode") not in ("AGY_QUANT", "GAMMA_BLAST"):
+                    self.state["strategy_mode"] = "AGY_QUANT"
+                self._log_signal_locked(f"QUANTUM + GAMMA BLAST -> {'ON' if gamma_blast_enabled else 'OFF'}")
+            if daily_profit_goal is not None:
+                g_val = max(0.0, round(float(daily_profit_goal), 2))
+                self.state["config"]["daily_profit_goal"] = g_val
+                self._log_signal_locked(f"DAILY GOAL -> {'UNLIMITED (∞)' if g_val <= 0 else f'Rs.{g_val:,.0f}'}")
+            if max_auto_trades_per_day is not None:
+                mt_val = max(1, int(max_auto_trades_per_day))
+                self.state["config"]["max_auto_trades_per_day"] = mt_val
+                self.state["config"]["gamma_max_shots_day"] = max(mt_val, int(self.state["config"].get("gamma_max_shots_day", mt_val)))
+                self._log_signal_locked(f"MAX AUTO TRADES/DAY -> {mt_val}")
+            if strike_type is not None:
+                st_norm = str(strike_type).strip().upper()
+                if st_norm in ("ITM", "ATM", "OTM"):
+                    self.state["config"]["strike_type"] = st_norm
+                    self._log_signal_locked(f"STRIKE TYPE -> {st_norm}")
+            if lot_mode is not None:
+                lm_norm = str(lot_mode).strip().upper()
+                if lm_norm in ("1", "2", "4", "6", "AS_PER_CAPITAL"):
+                    self.state["config"]["lot_mode"] = lm_norm
+                    self._log_signal_locked(f"LOT MODE -> {lm_norm}")
             if auto_trade is not None:
                 self.state["auto_trade_enabled"] = bool(auto_trade)
                 self._log_signal_locked(f"AUTO ENGINE {'ENABLED' if auto_trade else 'PAUSED'}")
@@ -4565,9 +4800,7 @@ class PaperTradeEngine:
                 self._reset_session_vwap_locked()
                 if hasattr(self, "kotak_bridge"):
                     self.kotak_bridge.clear_live_ticks()
-                self._log_signal_locked(f"FEED MODE -> {'DEMO SIM' if demo_mode else 'LIVE KOTAK'}")
-                if not demo_mode and hasattr(self, "kotak_bridge"):
-                    self.kotak_bridge.connect_async()
+                self._log_signal_locked(f"FEED MODE -> {'DEMO SIM' if demo_mode else 'LIVE SAHI'}")
             self._save_state_locked()
             return self.get_snapshot_locked()
 
@@ -5102,15 +5335,19 @@ class PaperTradeEngine:
             return self.get_snapshot_locked()
 
     def _refresh_next_expiry_async(self, symbol: str) -> None:
-        if self._next_exp_fetching or not self.consumer_key:
+        sahi_on = is_sahi_configured()
+        if self._next_exp_fetching or (not sahi_on and not self.consumer_key):
             return
         self._next_exp_fetching = True
 
         def _worker() -> None:
             try:
-                from kotak_footprint_live import fetch_next_expiry_option_chain
+                if sahi_on:
+                    res = fetch_sahi_next_expiry_option_chain(symbol)
+                else:
+                    from kotak_footprint_live import fetch_next_expiry_option_chain
 
-                res = fetch_next_expiry_option_chain(self.consumer_key, symbol)
+                    res = fetch_next_expiry_option_chain(self.consumer_key, symbol)
                 with self.lock:
                     if res:
                         self.next_expiry_chains[symbol] = res
@@ -5249,6 +5486,34 @@ class PaperTradeEngine:
                 ])
         return buf.getvalue()
 
+    def _build_pro_desk_locked(
+        self, sym: str, chain: Optional[dict], inst: dict, spot_now: float, vwap_val: float, daily_pnl: float
+    ) -> Dict[str, Any]:
+        try:
+            from pro_agent_desk import evaluate_ten_skill_desk
+
+            cfg = self.state.get("config", {})
+            z_sc = self._compute_spot_zscore_locked(sym, spot_now, vwap_val) if spot_now > 0 else 0.0
+            vix_val = float((self.market_ticker.get("VIX") or {}).get("ltp") or 13.5)
+            q3 = (getattr(self, "latest_q3", {}) or {}).get(sym) or {}
+            return evaluate_ten_skill_desk(
+                sym,
+                chain,
+                q3,
+                inst,
+                spot_now=spot_now,
+                vwap=vwap_val,
+                z_score=z_sc,
+                vix_val=vix_val,
+                starting_capital=float(self.state.get("starting_capital", 10000.0)),
+                daily_pnl=daily_pnl,
+                lot_mode=str(cfg.get("lot_mode", "AS_PER_CAPITAL")),
+                strike_type=str(cfg.get("strike_type", "ATM")),
+                closed_trades_today=self._trades_today_locked(),
+            )
+        except Exception:
+            return {"desk_version": "10-SKILL-PRO", "passed": 0, "total": 10, "kill_switch": False, "skills": []}
+
     def get_snapshot(self) -> dict:
         with self.lock:
             return self.get_snapshot_locked()
@@ -5365,6 +5630,8 @@ class PaperTradeEngine:
             "realistic_execution_match": bool(self.state.get("config", {}).get("realistic_execution_match", True)),
             "latest_backtest": self.latest_backtest.get(sym),
             "kotak_ws": self.kotak_bridge.get_status(demo_mode=bool(self.state.get("demo_mode", False))) if hasattr(self, "kotak_bridge") else {},
+            "sahi_status": get_sahi_status(demo_mode=bool(self.state.get("demo_mode", False))),
+            "pro_desk": self._build_pro_desk_locked(sym, chain, inst, spot_now, vwap_val, daily_pnl),
             "config": self.state["config"],
             "open_position": pos,
             "open_position_2": pos2,
@@ -5486,7 +5753,7 @@ class PaperTradeEngine:
         try:
             from quantum_v3 import compute_quantum_v3_snapshot
 
-            q3_mode = str(cfg.get("quant_v3_mode", "SHADOW")).upper()
+            q3_mode = str(cfg.get("quant_v3_mode", "ACTIVE")).upper()
             q3_now = datetime.now()
             for s in ("SENSEX", "NIFTY"):
                 ch_s = self.latest_chains.get(s) or {}
@@ -5510,7 +5777,7 @@ class PaperTradeEngine:
 
         return {
             "quant_buy_enabled": bool(cfg.get("quant_buy_enabled", False)),
-            "quant_v3_mode": str(cfg.get("quant_v3_mode", "SHADOW")).upper(),
+            "quant_v3_mode": str(cfg.get("quant_v3_mode", "ACTIVE")).upper(),
             "quantum_v3": q3_map,
             "no_brakes": bool(cfg.get("gamma_no_brakes", False)),
             "sensex_only": bool(cfg.get("gamma_sensex_only", False)),

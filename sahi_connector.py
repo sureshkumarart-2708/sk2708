@@ -1,0 +1,326 @@
+"""Sahi Trade API Market Data & Option Chain Connector (Read-Only / Paper Mode).
+
+Connects to Sahi Direct API (`sahiapi`) using `SAHI_KEY_ID`, `SAHI_API_SECRET`,
+and optional `SAHI_TOTP_SECRET` to fetch live spot prices and Option Chains for
+NIFTY and SENSEX in the exact schema expected by `PaperTradeEngine`.
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+_CLIENT_LOCK = threading.Lock()
+_CACHED_CLIENT: Any = None
+_TOKEN_EXPIRES_AT_TS: float = 0.0
+_INDEX_ID_CACHE: Dict[str, int] = {}
+_PREV_OI_CACHE: Dict[str, Dict[str, int]] = {}
+
+
+def _ist_now() -> datetime:
+    return datetime.now(IST_TZ).replace(tzinfo=None)
+
+
+def is_sahi_configured() -> bool:
+    """Return True when Sahi API credentials are present in environment."""
+    broker = os.getenv("DATA_BROKER", "AUTO").strip().upper()
+    if broker == "KOTAK":
+        return False
+    key_id = os.getenv("SAHI_KEY_ID", "").strip()
+    secret = os.getenv("SAHI_API_SECRET", "").strip()
+    return bool(key_id and secret and not key_id.startswith("your_") and not secret.startswith("your_"))
+
+
+def _get_sahi_client() -> Any:
+    """Return an authenticated SahiAPI client, reusing the daily token until 06:00 IST."""
+    global _CACHED_CLIENT, _TOKEN_EXPIRES_AT_TS
+    with _CLIENT_LOCK:
+        now_ts = time.time()
+        if _CACHED_CLIENT is not None and (_TOKEN_EXPIRES_AT_TS == 0.0 or now_ts < (_TOKEN_EXPIRES_AT_TS - 120)):
+            return _CACHED_CLIENT
+
+        from sahiapi import SahiAPI
+
+        key_id = os.getenv("SAHI_KEY_ID", "").strip()
+        secret = os.getenv("SAHI_API_SECRET", "").strip()
+        totp_secret = os.getenv("SAHI_TOTP_SECRET", "").strip()
+        if not key_id or not secret:
+            raise RuntimeError("SAHI_KEY_ID and SAHI_API_SECRET are required for Sahi data feed.")
+
+        kwargs: Dict[str, Any] = {"key_id": key_id, "secret": secret}
+        if totp_secret and not totp_secret.startswith("your_"):
+            import pyotp
+
+            kwargs["totp"] = pyotp.TOTP(totp_secret.replace(" ", "")).now()
+
+        client = SahiAPI.from_credentials(**kwargs)
+        _CACHED_CLIENT = client
+
+        exp_raw = getattr(client, "token_expires_at", None)
+        if isinstance(exp_raw, (int, float)) and exp_raw > 0:
+            _TOKEN_EXPIRES_AT_TS = float(exp_raw)
+        else:
+            # Sahi tokens expire at 06:00 IST; cache for up to 12 hours as fallback.
+            _TOKEN_EXPIRES_AT_TS = now_ts + 12 * 3600
+        return client
+
+
+def reset_sahi_client() -> None:
+    """Force re-authentication on next Sahi API call."""
+    global _CACHED_CLIENT, _TOKEN_EXPIRES_AT_TS
+    with _CLIENT_LOCK:
+        _CACHED_CLIENT = None
+        _TOKEN_EXPIRES_AT_TS = 0.0
+
+
+def _resolve_underlying_id(client: Any, symbol: str) -> Optional[int]:
+    """Resolve Sahi `instrument_id` for NIFTY or SENSEX index from Scrip Master."""
+    sym_key = "SENSEX" if "SENSEX" in symbol.upper() else "NIFTY"
+    env_override = os.getenv(f"SAHI_{sym_key}_ID", "").strip()
+    if env_override.isdigit():
+        return int(env_override)
+
+    if sym_key in _INDEX_ID_CACHE:
+        return _INDEX_ID_CACHE[sym_key]
+
+    instruments = client.get_instruments()
+    target_names = (
+        {"NIFTY 50", "NIFTY50", "NIFTY"}
+        if sym_key == "NIFTY"
+        else {"SENSEX", "BSE SENSEX", "S&P BSE SENSEX"}
+    )
+    target_seg = "NSE" if sym_key == "NIFTY" else "BSE"
+
+    # 1. Exact index match by company_name / symbol on index segment
+    for row in instruments:
+        itype = str(row.get("instrument_type") or "").upper()
+        seg = str(row.get("segment") or "").upper()
+        cname = str(row.get("company_name") or "").strip().upper()
+        rsym = str(row.get("symbol") or "").strip().upper()
+        if itype in ("INDEX", "IDX") and seg == target_seg and (cname in target_names or rsym in target_names):
+            rid = int(row["id"])
+            _INDEX_ID_CACHE[sym_key] = rid
+            return rid
+
+    # 2. Fallback: match any INDEX/IDX row containing the symbol name
+    for row in instruments:
+        itype = str(row.get("instrument_type") or "").upper()
+        cname = str(row.get("company_name") or "").strip().upper()
+        if itype in ("INDEX", "IDX") and sym_key in cname and "BANK" not in cname and "NEXT" not in cname:
+            rid = int(row["id"])
+            _INDEX_ID_CACHE[sym_key] = rid
+            return rid
+
+    return None
+
+
+def _paise_to_inr(val: Any) -> float:
+    try:
+        num = float(val or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return round(num / 100.0, 2)
+
+
+def _normalize_strike_inr(val: Any, sym_key: str) -> int:
+    """Convert Sahi strike_price (paise integer or rupee float) to integer INR strike."""
+    try:
+        raw = float(val or 0.0)
+    except (TypeError, ValueError):
+        return 0
+    if raw <= 0:
+        return 0
+    # Sahi API returns money values in integer paise (e.g. 2515000 for 25150.00).
+    threshold = 500000 if sym_key == "NIFTY" else 1500000
+    if raw >= threshold:
+        return int(round(raw / 100.0))
+    return int(round(raw))
+
+
+def _extract_leg_price(leg: dict) -> float:
+    for k in ("last_price", "last_trade_price", "ltp", "price"):
+        if k in leg and leg[k] is not None:
+            return _paise_to_inr(leg[k])
+    return 0.0
+
+
+def _extract_leg_oi(leg: dict) -> int:
+    for k in ("open_interest", "oi", "cur_oi", "current_oi"):
+        if k in leg and leg[k] is not None:
+            try:
+                return int(float(leg[k]))
+            except (TypeError, ValueError):
+                return 0
+    return 0
+
+
+def _extract_leg_oi_chg(leg: dict, cur_oi: int, cache_key: str, prev_cache: Dict[str, int]) -> int:
+    for k in ("oi_change", "change_in_oi", "oi_chg"):
+        if k in leg and leg[k] is not None:
+            try:
+                return int(float(leg[k]))
+            except (TypeError, ValueError):
+                pass
+    for k in ("prev_oi", "previous_oi", "prev_open_interest"):
+        if k in leg and leg[k] is not None:
+            try:
+                return cur_oi - int(float(leg[k]))
+            except (TypeError, ValueError):
+                pass
+    prev = prev_cache.get(cache_key)
+    prev_cache[cache_key] = cur_oi
+    return (cur_oi - prev) if prev is not None else 0
+
+
+def fetch_sahi_option_chain_oi(
+    underlying: str = "NIFTY", expiry: Optional[str] = None
+) -> Optional[dict]:
+    """Fetch live Option Chain from Sahi API and format for PaperTradeEngine."""
+    sym_key = "SENSEX" if "SENSEX" in underlying.upper() else "NIFTY"
+    client = _get_sahi_client()
+    uid = _resolve_underlying_id(client, sym_key)
+    if not uid:
+        raise RuntimeError(f"Could not resolve Sahi instrument_id for {sym_key}")
+
+    resp = client.get_option_chain(uid, expiry=expiry)
+    if not isinstance(resp, dict):
+        return None
+
+    raw_strikes = resp.get("strikes") or []
+    if not raw_strikes:
+        return None
+
+    resolved_expiry = str(resp.get("expiry") or expiry or "--")
+    spot_ltp = _paise_to_inr(resp.get("last_price") or resp.get("spot_price") or resp.get("ltp"))
+    if spot_ltp <= 0:
+        try:
+            ltp_resp = client.get_ltp(uid)
+            row = (ltp_resp.get("data") or {}).get(str(uid)) or {}
+            spot_ltp = _paise_to_inr(row.get("last_trade_price") or row.get("ltp"))
+        except Exception:
+            pass
+
+    prev_cache = _PREV_OI_CACHE.setdefault(f"{sym_key}:{resolved_expiry}", {})
+    strike_map: Dict[int, dict] = {}
+    for row in raw_strikes:
+        if not isinstance(row, dict):
+            continue
+        strike = _normalize_strike_inr(row.get("strike_price") or row.get("strike"), sym_key)
+        if strike <= 0:
+            continue
+        ce = row.get("ce") or {}
+        pe = row.get("pe") or {}
+        ce_oi = _extract_leg_oi(ce) if isinstance(ce, dict) else 0
+        pe_oi = _extract_leg_oi(pe) if isinstance(pe, dict) else 0
+        ce_ltp = _extract_leg_price(ce) if isinstance(ce, dict) else 0.0
+        pe_ltp = _extract_leg_price(pe) if isinstance(pe, dict) else 0.0
+        ce_chg = _extract_leg_oi_chg(ce, ce_oi, f"{strike}:CE", prev_cache) if isinstance(ce, dict) else 0
+        pe_chg = _extract_leg_oi_chg(pe, pe_oi, f"{strike}:PE", prev_cache) if isinstance(pe, dict) else 0
+
+        strike_map[strike] = {
+            "strike": strike,
+            "callOi": ce_oi,
+            "callOiChg": ce_chg,
+            "callLtp": ce_ltp,
+            "putOi": pe_oi,
+            "putOiChg": pe_chg,
+            "putLtp": pe_ltp,
+        }
+
+    strikes = [strike_map[k] for k in sorted(strike_map.keys())]
+    if not strikes:
+        return None
+
+    total_ce_oi = sum(s["callOi"] for s in strikes)
+    total_pe_oi = sum(s["putOi"] for s in strikes)
+    pcr = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 0.0
+    max_ce_strike = max(strikes, key=lambda s: s["callOi"])["strike"]
+    max_pe_strike = max(strikes, key=lambda s: s["putOi"])["strike"]
+
+    best_pain_strike = strikes[0]["strike"]
+    min_payout = None
+    for cand in strikes:
+        s_px = cand["strike"]
+        payout = sum(
+            max(0, s_px - x["strike"]) * x["callOi"] + max(0, x["strike"] - s_px) * x["putOi"]
+            for x in strikes
+        )
+        if min_payout is None or payout < min_payout:
+            min_payout = payout
+            best_pain_strike = s_px
+
+    if spot_ltp > 0 and len(strikes) > 15:
+        nearest_idx = min(range(len(strikes)), key=lambda i: abs(strikes[i]["strike"] - spot_ltp))
+        lo = max(0, nearest_idx - 7)
+        hi = min(len(strikes), lo + 15)
+        lo = max(0, hi - 15)
+        visible_strikes = strikes[lo:hi]
+    else:
+        visible_strikes = strikes[:15]
+
+    return {
+        "expiry": resolved_expiry,
+        "totalCallOi": total_ce_oi,
+        "totalPutOi": total_pe_oi,
+        "pcr": pcr,
+        "maxCallOiStrike": max_ce_strike,
+        "maxPutOiStrike": max_pe_strike,
+        "maxPain": best_pain_strike,
+        "spotLtp": spot_ltp,
+        "futureToken": "",
+        "futureSymbol": "",
+        "futureLtp": 0.0,
+        "updatedAt": _ist_now().strftime("%H:%M:%S"),
+        "strikes": visible_strikes,
+        "broker": "SAHI",
+    }
+
+
+def fetch_sahi_next_expiry_option_chain(underlying: str = "NIFTY") -> Optional[dict]:
+    """Fetch next-expiry Option Chain from Sahi API for Calendar Spreads."""
+    try:
+        sym_key = "SENSEX" if "SENSEX" in underlying.upper() else "NIFTY"
+        client = _get_sahi_client()
+        uid = _resolve_underlying_id(client, sym_key)
+        if not uid:
+            return None
+        exp_resp = client.get_option_expiries(uid)
+        expiries = sorted(str(x)[:10] for x in (exp_resp.get("expiries") or []) if x)
+        if len(expiries) < 2:
+            return None
+        return fetch_sahi_option_chain_oi(underlying=sym_key, expiry=expiries[1])
+    except Exception:
+        return None
+
+
+def get_sahi_status(demo_mode: bool = False) -> Dict[str, Any]:
+    """Return current Sahi API connection status for Dashboard & Telegram."""
+    configured = is_sahi_configured()
+    now_ts = time.time()
+    client_alive = _CACHED_CLIENT is not None and (_TOKEN_EXPIRES_AT_TS == 0.0 or now_ts < (_TOKEN_EXPIRES_AT_TS - 60))
+    if demo_mode:
+        state = "DEMO"
+        label = "Sahi: DEMO"
+    elif client_alive:
+        state = "CONNECTED"
+        label = "Sahi: CONNECTED"
+    elif configured:
+        state = "READY"
+        label = "Sahi: CONNECTED (Key Ready)"
+    else:
+        state = "NOT_CONNECTED"
+        label = "Sahi: NOT CONNECTED"
+    return {
+        "configured": configured,
+        "connected": bool(client_alive or (configured and not demo_mode)),
+        "demo": bool(demo_mode),
+        "state": state,
+        "label": label,
+        "has_totp": bool(os.getenv("SAHI_TOTP_SECRET", "").strip()),
+    }
+

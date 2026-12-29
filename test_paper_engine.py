@@ -157,7 +157,7 @@ def test_credit_spread_and_http_endpoints() -> None:
                 assert ctrl_res["strategy_mode"] == "SPREAD"
                 assert ctrl_res["config"]["max_daily_loss"] == 2250.0
                 assert ctrl_res["config"]["daily_profit_goal"] == 3750.0
-                assert ctrl_res["config"]["max_auto_trades_per_day"] == 6
+                assert ctrl_res["config"]["max_auto_trades_per_day"] == 25
                 assert ctrl_res["config"]["live_cooldown_sec"] == 180
                 assert ctrl_res["vwap"] > 0
 
@@ -2286,9 +2286,9 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
             paper_engine.datetime = orig_dt_cls
 
             html = (Path(paper_engine.__file__).resolve().parent / "paper_dashboard.html").read_text(encoding="utf-8")
-            for forbidden in ("budget: 5500", "gamma_shot_budget: 6500", "daily_goal: 7500", "IRON FLY", "BULL PUT", "BEAR CALL", "SAFE 75K", "SMART SPREAD", "CALENDAR", "STRADDLE", "btnCar1Toggle"):
+            for forbidden in ("budget: 5500", "gamma_shot_budget: 6500", "daily_goal: 7500", "IRON FLY", "BULL PUT", "BEAR CALL", "SAFE 75K", "SMART SPREAD", "CALENDAR", "STRADDLE", "btnCar1Toggle", "Kotak", "kotak"):
                 assert forbidden not in html, f"Forbidden selling/legacy element left in buying-only dashboard: {forbidden}"
-            for required in ("/api/quant_gamma", "applyQuantGamma1L", "btnQuantGamma", "eqCurveSvg", "stAutoPnl", "stManualPnl", "posContainer2", "sxCeTrig", "nfCeTrig"):
+            for required in ("activatePaper10K", "btnPaper10k", "setStrikeType", "setLotMode", "btnStITM", "btnStATM", "btnStOTM", "btnLotCap", "eqCurveSvg", "stAutoPnl", "stManualPnl", "posContainer2", "sxCeTrig", "nfCeTrig"):
                 assert required in html, f"Missing required UI hook in dashboard: {required}"
     finally:
         paper_engine.STATE_FILE = orig_state

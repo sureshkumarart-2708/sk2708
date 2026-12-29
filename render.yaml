@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: sahi-paper-trader
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python paper_server.py --auto-trade --no-browser
+    healthCheckPath: /api/health
+    envVars:
+      - key: TZ
+        value: Asia/Kolkata
+      - key: PAPER_TRADING_ONLY
+        value: "true"
+      - key: ENABLE_LIVE_ORDERS
+        value: "false"
+      - key: DATA_BROKER
+        value: SAHI
+      - key: SAHI_KEY_ID
+        sync: false
+      - key: SAHI_API_SECRET
+        sync: false
+      - key: SAHI_TOTP_SECRET
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false

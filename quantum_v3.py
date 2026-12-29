@@ -300,13 +300,15 @@ def detect_market_regime(
 
     # Classify clean Regime
     min_trend_rng = 85.0 if is_sx else 28.0
-    if vwap_crosses >= 4 or (er < 0.28 and rng_recent < (160.0 if is_sx else 50.0)):
+    vwap_dist = abs(spots[-1] - vwap_now) if vwap_now > 0 else 0.0
+    away_from_vwap = vwap_dist >= (50.0 if is_sx else 15.0)
+    if vwap_crosses >= 4 or (len(spots) >= 12 and path_len > 1e-6 and er < 0.25 and rng_recent < (160.0 if is_sx else 50.0) and not away_from_vwap):
         regime = "CHOP_RANGE"
         is_chop = True
     elif coil_score >= 65 and rng_recent <= (150.0 if is_sx else 45.0):
         regime = "GAMMA_COIL"
         is_chop = False
-    elif er >= 0.48 and rng_recent >= min_trend_rng and vwap_crosses <= 2:
+    elif (er >= 0.45 and rng_recent >= min_trend_rng and vwap_crosses <= 2) or (away_from_vwap and vwap_crosses <= 1):
         regime = "TREND_CLEAN"
         is_chop = False
     elif vwap_now > 0 and abs(spots[-1] - vwap_now) >= (spots[-1] * 0.0085):
@@ -433,7 +435,7 @@ def compute_quantum_v3_snapshot(
     iv_tracker: Optional[IvRegimeTracker] = None,
     chain_history_path: Optional[Path] = None,
     now_dt: Optional[datetime] = None,
-    mode: str = "SHADOW",
+    mode: str = "ACTIVE",
 ) -> Dict[str, Any]:
     """Compute complete Level-3 Quantum snapshot (Greeks, IV Crush, Chop Regime, OI Quality, Q3 Score)."""
     sym = "SENSEX" if "SENSEX" in str(symbol).upper() else "NIFTY"
@@ -516,7 +518,7 @@ def compute_quantum_v3_snapshot(
 
     return {
         "version": "L3.0",
-        "mode": str(mode or "SHADOW").upper(),
+        "mode": str(mode or "ACTIVE").upper(),
         "symbol": sym,
         "spot": round(spot, 2),
         "atm_strike": atm_strike,

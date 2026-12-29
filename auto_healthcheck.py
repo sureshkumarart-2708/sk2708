@@ -28,19 +28,19 @@ STATE_FILE = STORAGE_DIR / "paper_state.json"
 HEALTH_FILE = STORAGE_DIR / "health_status.json"
 
 REQUIRED_CSV_FILES = ("nse_fo.csv", "bse_fo.csv", "nse_cm-v1.csv", "bse_cm-v1.csv")
-DEFAULT_CAPITAL = 75000.0
+DEFAULT_CAPITAL = 10000.0
 
 
 def _check_packages() -> Dict[str, Any]:
     missing: List[str] = []
-    for mod in ("neo_api_client", "dotenv", "pyotp"):
+    for mod in ("sahiapi", "dotenv", "pyotp"):
         try:
             importlib.import_module(mod)
         except Exception:
             missing.append(mod)
     if missing:
         return {"name": "packages", "status": "FAIL", "detail": f"Missing packages: {', '.join(missing)}"}
-    return {"name": "packages", "status": "PASS", "detail": "neo_api_client, python-dotenv, pyotp OK"}
+    return {"name": "packages", "status": "PASS", "detail": "sahiapi, python-dotenv, pyotp OK"}
 
 
 def _check_safety_and_env() -> Dict[str, Any]:
@@ -56,22 +56,21 @@ def _check_safety_and_env() -> Dict[str, Any]:
             "detail": "Safety lock violated: PAPER_TRADING_ONLY must be true and ENABLE_LIVE_ORDERS must be false",
         }
 
-    consumer_key = os.getenv("KOTAK_CONSUMER_KEY", "").strip()
-    if not consumer_key or "your_" in consumer_key:
-        return {"name": "env_config", "status": "FAIL", "detail": "KOTAK_CONSUMER_KEY is missing or placeholder"}
-
-    totp = os.getenv("KOTAK_TOTP_SECRET", "").strip().replace(" ", "")
-    note = "Paper-safe Consumer Key ready"
     try:
-        from kotak_ws_bridge import is_valid_base32_totp
+        from sahi_connector import is_sahi_configured
 
-        if is_valid_base32_totp(totp):
-            note += " (Base32 TOTP + WebSocket Auth READY)"
-        elif totp.isdigit() and len(totp) == 6:
-            note += " (TOTP looks like 6-digit OTP; paste Base32 Secret Key for Live WS & Margin API)"
+        if is_sahi_configured():
+            has_totp = bool(os.getenv("SAHI_TOTP_SECRET", "").strip())
+            note = "Paper-safe Sahi API Key ready" + (" (TOTP Auto-Auth)" if has_totp else " (Daily Approve)")
+            return {"name": "env_config", "status": "PASS", "detail": note}
     except Exception:
         pass
-    return {"name": "env_config", "status": "PASS", "detail": note}
+
+    return {
+        "name": "env_config",
+        "status": "FAIL",
+        "detail": "SAHI_KEY_ID and SAHI_API_SECRET are missing or placeholder",
+    }
 
 
 def _check_scrip_master(auto_fix: bool, max_age_hours: float = 24.0) -> Dict[str, Any]:
