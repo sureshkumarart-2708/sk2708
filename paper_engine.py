@@ -2048,6 +2048,11 @@ class PaperTradeEngine:
         em = str(cfg.get("execution_mode", "PAPER")).upper()
         if (not force_live and em != "LIVE") or self.state.get("demo_mode"):
             return {"live": False, "ok": True, "order_ids": []}
+        now_ep = time.time()
+        last_rej = float(getattr(self, "_last_live_reject_ts", 0.0) or 0.0)
+        if (not force_live) and txn_type == "B" and last_rej > 0.0 and (now_ep - last_rej) < 30.0:
+            rem = int(30.0 - (now_ep - last_rej))
+            return {"live": True, "ok": False, "error": f"Sahi order retry cooldown ({rem}s)"}
         ch = self.latest_chains.get(symbol) or {}
         strikes = ch.get("strikes") or []
         row = next((r for r in strikes if int(r.get("strike") or 0) == int(strike)), None)
@@ -2056,6 +2061,10 @@ class PaperTradeEngine:
         if not inst_id:
             return {"live": True, "ok": False, "error": f"Missing Sahi instrument_id for {symbol} {strike} {opt_type}"}
         res = place_sahi_option_order(symbol, int(inst_id), txn_type, int(qty))
+        if not res.get("ok"):
+            self._last_live_reject_ts = now_ep
+        else:
+            self._last_live_reject_ts = 0.0
         return {"live": True, "ok": bool(res.get("ok")), "order_ids": res.get("order_ids") or [], "error": res.get("error", "")}
 
     def _open_buy_position_locked(
