@@ -2362,6 +2362,45 @@ def test_quantum_v3_level3_greeks_regime_and_shadow() -> None:
     assert q3_crush["q3_score"] <= 55 and q3_crush["q3_verdict"] == "WAIT_IV_CRUSH", q3_crush
 
 
+def test_safety_filters_exhaustion_cooldown_and_lot_cap() -> None:
+    orig_state = paper_engine.STATE_FILE
+    orig_csv = paper_engine.TRADES_CSV
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            paper_engine.STATE_FILE = Path(tmp) / "state.json"
+            paper_engine.TRADES_CSV = Path(tmp) / "trades.csv"
+            eng = paper_engine.PaperTradeEngine(demo_mode=False)
+            cfg = eng.state["config"]
+            assert float(cfg.get("max_z_exhaustion", 0)) == 2.5
+            assert float(cfg.get("post_win_cooldown_sec", 0)) == 60.0
+            assert int(cfg.get("max_lots_per_trade", 0)) == 4
+
+            chain = {
+                "spotLtp": 82500.0,
+                "expiry": "2026-12-31",
+                "strikes": [
+                    {"strike": 82400, "callLtp": 12.0, "putLtp": 12.0, "callBid": 11.95, "callAsk": 12.0, "putBid": 11.95, "putAsk": 12.0, "callOiChg": -5000, "putOiChg": -5000},
+                    {"strike": 82500, "callLtp": 12.0, "putLtp": 12.0, "callBid": 11.95, "callAsk": 12.0, "putBid": 11.95, "putAsk": 12.0, "callOiChg": -5000, "putOiChg": -5000},
+                    {"strike": 82600, "callLtp": 12.0, "putLtp": 12.0, "callBid": 11.95, "callAsk": 12.0, "putBid": 11.95, "putAsk": 12.0, "callOiChg": -5000, "putOiChg": -5000},
+                ],
+            }
+            # 1. |Z| > 2.5 Exhaustion Block (after >= 10 ticks)
+            for k in range(10):
+                eng.spot_histories["SENSEX"].append({"ts": k, "time": "11:00", "spot": 82500.0 + k * 5.0, "vwap": 82500.0, "pcr": 1.0})
+            gk_exh = eng._evaluate_q3_gatekeeper_locked("SENSEX", chain, "BEAR", v2_score=85, z_score=-3.15)
+            assert gk_exh["blocked"] is True and "EXHAUSTION" in gk_exh["reason"], gk_exh
+
+            # 2. Max Lot Cap (<= 4 lots on Rs.10,000 account even when Rs.12 premium could buy 40+ lots)
+            pick_buy = eng._pick_buy_strike_and_lots("SENSEX", chain, "PE", avail_cash=10000.0, max_cost=10000.0)
+            assert pick_buy is not None and pick_buy[3] <= 4, f"Expected lots <= 4, got {pick_buy}"
+
+            pick_gamma = eng._pick_gamma_blast_strike("SENSEX", chain, "PE", avail_cash=10000.0, budget=10000.0, z_score=-1.2, quant_score=80)
+            assert pick_gamma is not None and pick_gamma[3] <= 4, f"Expected gamma lots <= 4, got {pick_gamma}"
+    finally:
+        paper_engine.STATE_FILE = orig_state
+        paper_engine.TRADES_CSV = orig_csv
+
+
 if __name__ == "__main__":
     test_healthcheck_and_lot_sizes()
     test_t1_t2_daily_goal_and_telegram_alerts()
@@ -2383,4 +2422,5 @@ if __name__ == "__main__":
     test_f1_racecraft_driver_iq_and_25k_milestones()
     test_gamma_50k_car1_toggle_and_regression_fixes()
     test_quantum_v3_level3_greeks_regime_and_shadow()
+    test_safety_filters_exhaustion_cooldown_and_lot_cap()
     print("ALL TESTS PASSED")

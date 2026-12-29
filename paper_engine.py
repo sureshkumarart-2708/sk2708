@@ -369,6 +369,9 @@ class PaperTradeEngine:
                 "gamma_no_brakes": False,
                 "quant_buy_enabled": False,
                 "quant_v3_mode": "ACTIVE",
+                "max_z_exhaustion": 2.5,
+                "post_win_cooldown_sec": 60.0,
+                "max_lots_per_trade": 4,
                 "early_vwap_flip_ticks": 12,
                 "gamma_blast_enabled": False,
                 "strike_type": "ATM",
@@ -1086,7 +1089,7 @@ class PaperTradeEngine:
         return False
 
     def _evaluate_q3_gatekeeper_locked(
-        self, symbol: str, chain: dict, direction: str, v2_score: int = 60, z_score: float = 0.0
+        self, symbol: str, chain: dict, direction: str, v2_score: int = 60, z_score: float = 0.0, is_coil_breakout: bool = False
     ) -> Dict[str, Any]:
         """Active L3 Gatekeeper + Skew Filter. Returns {blocked, reason, q3}."""
         cfg = self.state.get("config", {})
@@ -1120,6 +1123,14 @@ class PaperTradeEngine:
 
         if q3_mode != "ACTIVE":
             return {"blocked": False, "reason": "", "q3": q3}
+
+        max_z_exh = float(cfg.get("max_z_exhaustion", 2.5) or 2.5)
+        if (not is_coil_breakout) and max_z_exh > 0.0 and len(self.spot_histories.get(symbol, [])) >= 10 and abs(float(z_score or 0.0)) > max_z_exh:
+            return {
+                "blocked": True,
+                "reason": f"Q3 EXHAUSTION BLOCK: |Z|={abs(float(z_score)):.2f} > {max_z_exh:.2f} (No chasing extended move)",
+                "q3": q3,
+            }
 
         reg = q3.get("regime") or {}
         reg_name = str(reg.get("regime") or "")
@@ -1194,6 +1205,9 @@ class PaperTradeEngine:
                     else:
                         kelly_frac = 0.35
                     lots = max(1, int((cap_limit * kelly_frac) // one_lot_cost))
+                max_lots_cap = int(cfg.get("max_lots_per_trade", 4) or 0)
+                if max_lots_cap > 0 and min(avail_cash, cap_limit) <= 25000.0:
+                    lots = min(lots, max_lots_cap)
                 return cand_strike, ltp, lot_size * lots, lots
         return None
 
@@ -1388,6 +1402,9 @@ class PaperTradeEngine:
                 if ltp < min_ltp_req or ltp > max_ltp:
                     continue
                 lots = int(eff_budget // (ltp * lot_size))
+                max_lots_cap = int(cfg_cur.get("max_lots_per_trade", 4) or 0)
+                if max_lots_cap > 0 and eff_budget <= 25000.0:
+                    lots = min(lots, max_lots_cap)
                 if lots < 1:
                     continue
                 oi_cover_bonus = 22.0 if int(row.get(oi_chg_key) or 0) < 0 else 0.0
@@ -1415,6 +1432,9 @@ class PaperTradeEngine:
             if ltp < 10.0 or ltp > max_ltp:
                 continue
             lots = int(eff_budget // (ltp * lot_size))
+            max_lots_cap = int(cfg_cur.get("max_lots_per_trade", 4) or 0)
+            if max_lots_cap > 0 and eff_budget <= 25000.0:
+                lots = min(lots, max_lots_cap)
             if lots < 1:
                 continue
             qty = lots * lot_size
@@ -1791,7 +1811,7 @@ class PaperTradeEngine:
                 if standalone:
                     self._record_skip_locked(msg)
                 return False
-            gk = self._evaluate_q3_gatekeeper_locked(symbol, chain, "BULL", v2_score=quant_score or 65, z_score=z_sc)
+            gk = self._evaluate_q3_gatekeeper_locked(symbol, chain, "BULL", v2_score=quant_score or 65, z_score=z_sc, is_coil_breakout=True)
             if gk["blocked"]:
                 self.last_gamma_status = gk["reason"]
                 if standalone:
@@ -1833,7 +1853,7 @@ class PaperTradeEngine:
                 if standalone:
                     self._record_skip_locked(msg)
                 return False
-            gk = self._evaluate_q3_gatekeeper_locked(symbol, chain, "BEAR", v2_score=quant_score or 65, z_score=z_sc)
+            gk = self._evaluate_q3_gatekeeper_locked(symbol, chain, "BEAR", v2_score=quant_score or 65, z_score=z_sc, is_coil_breakout=True)
             if gk["blocked"]:
                 self.last_gamma_status = gk["reason"]
                 if standalone:
@@ -3649,9 +3669,14 @@ class PaperTradeEngine:
             return
 
         cooldown = float(cfg.get("demo_cooldown_sec", 10) if self.state.get("demo_mode") else cfg.get("live_cooldown_sec", 180))
-        fast_reasons = ("STALL_PROFIT_HARVEST", "EARLY_VWAP_FLIP", "TRAILING_PROFIT_LOCK", "TARGET_2_HIT", "VWAP_FLIP_EXIT")
+        win_reasons = ("STALL_PROFIT_HARVEST", "TRAILING_PROFIT_LOCK", "TARGET_2_HIT")
+        fast_reasons = ("EARLY_VWAP_FLIP", "VWAP_FLIP_EXIT")
         if self.state.get("strategy_mode") == "AGY_QUANT":
-            if getattr(self, "last_exit_reason", "") in fast_reasons:
+            last_r = getattr(self, "last_exit_reason", "")
+            if last_r in win_reasons:
+                post_win_cd = 10.0 if self.state.get("demo_mode") else float(cfg.get("post_win_cooldown_sec", 60.0))
+                cooldown = min(cooldown, post_win_cd)
+            elif last_r in fast_reasons:
                 cooldown = min(cooldown, float(cfg.get("fast_rotate_cooldown_sec", 5.0)))
             elif self.last_exit_ts and (time.time() - self.last_exit_ts) >= 10.0:
                 sp_now = float(chain.get("spotLtp") or 0.0)
@@ -4348,7 +4373,7 @@ class PaperTradeEngine:
         elif "SL" in last_r2 or "FLIP" in last_r2:
             buy_cool = 120.0
         else:
-            buy_cool = 45.0
+            buy_cool = max(45.0, float(cfg.get("post_win_cooldown_sec", 60.0)))
         if self.state.get("open_position_2") is None and (not self.last_exit_ts_2 or (now_ts - self.last_exit_ts_2) >= buy_cool):
             buy_avail = min(avail_cash, gamma_cap)
             entered_car2 = False
