@@ -34,6 +34,7 @@ from sahi_connector import (
     fetch_sahi_next_expiry_option_chain,
     fetch_sahi_option_chain_oi,
     get_sahi_funds,
+    get_sahi_orders,
     get_sahi_status,
     place_sahi_option_order,
     is_sahi_configured,
@@ -2065,14 +2066,15 @@ class PaperTradeEngine:
             return False, f"An open paper position already exists in {slot_key}"
         cost = round(ltp * qty, 2)
         cash = float(self.state["cash"])
-        if cost > cash:
+        is_live_mode = (str(self.state.get("config", {}).get("execution_mode", "PAPER")).upper() == "LIVE") and (not self.state.get("demo_mode"))
+        if (not is_live_mode) and cost > cash:
             return False, f"Insufficient virtual cash (need Rs.{cost:,.2f}, have Rs.{cash:,.2f})"
 
         live_res = self._maybe_execute_live_order_locked(symbol, strike, opt_type, "B", qty)
         if live_res.get("live") and not live_res.get("ok"):
             err = str(live_res.get("error") or "Live order rejected")
-            self._log_signal_locked(f"❌ LIVE BUY FAILED ({symbol} {strike} {opt_type}): {err}")
-            return False, f"LIVE ORDER FAILED: {err}"
+            self._log_signal_locked(f"📡 SAHI ORDER ({symbol} {strike} {opt_type} x{qty}): {err}")
+            return False, f"SAHI ORDER REJECTED: {err}"
 
         cfg = self.state["config"]
         sl_ltp = round(max(0.5, ltp * (1.0 - float(cfg["stop_loss_pct"]) / 100.0)), 2)
@@ -2142,14 +2144,15 @@ class PaperTradeEngine:
             return False, f"An open paper position already exists in {slot_key}"
         cost = round(ltp * qty, 2)
         cash = float(self.state["cash"])
-        if cost > cash:
+        is_live_mode = (str(self.state.get("config", {}).get("execution_mode", "PAPER")).upper() == "LIVE") and (not self.state.get("demo_mode"))
+        if (not is_live_mode) and cost > cash:
             return False, f"Insufficient virtual cash (need Rs.{cost:,.2f}, have Rs.{cash:,.2f})"
 
         live_res = self._maybe_execute_live_order_locked(symbol, strike, opt_type, "B", qty)
         if live_res.get("live") and not live_res.get("ok"):
             err = str(live_res.get("error") or "Live order rejected")
-            self._log_signal_locked(f"❌ LIVE GAMMA BUY FAILED ({symbol} {strike} {opt_type}): {err}")
-            return False, f"LIVE ORDER FAILED: {err}"
+            self._log_signal_locked(f"📡 SAHI GAMMA ORDER ({symbol} {strike} {opt_type} x{qty}): {err}")
+            return False, f"SAHI ORDER REJECTED: {err}"
 
         sl_pct = float(self.state["config"].get("gamma_sl_pct", 18.0))
         sl_ltp = round(max(1.0, ltp * (1.0 - sl_pct / 100.0)), 2)
@@ -5704,6 +5707,7 @@ class PaperTradeEngine:
             "kotak_ws": self.kotak_bridge.get_status(demo_mode=bool(self.state.get("demo_mode", False))) if hasattr(self, "kotak_bridge") else {},
             "sahi_status": get_sahi_status(demo_mode=bool(self.state.get("demo_mode", False))),
             "sahi_funds": get_sahi_funds() if not self.state.get("demo_mode", False) else {"ok": False, "demo": True},
+            "sahi_orders": get_sahi_orders() if not self.state.get("demo_mode", False) else [],
             "pro_desk": self._build_pro_desk_locked(sym, chain, inst, spot_now, vwap_val, daily_pnl),
             "config": self.state["config"],
             "open_position": pos,

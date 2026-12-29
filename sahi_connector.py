@@ -426,8 +426,32 @@ def place_sahi_option_order(symbol_root: str, instrument_id: int, txn_type: str,
             product="M",
             validity="DAY",
             price=0,
+            market_protection=-1,
         ) or {}
         return {"ok": True, "order_ids": list(resp.get("order_ids") or []), "symbol": tsym, "segment": seg}
     except Exception as e:
         return {"ok": False, "error": str(e)}
+
+
+_ORDERS_CACHE: List[Dict[str, Any]] = []
+_ORDERS_CACHE_TS: float = 0.0
+
+
+def get_sahi_orders(ttl_sec: float = 10.0) -> List[Dict[str, Any]]:
+    """Fetch recent Sahi orders (Completed / Rejected / Cancelled / Open) with short TTL cache."""
+    global _ORDERS_CACHE, _ORDERS_CACHE_TS
+    if not is_sahi_configured():
+        return []
+    now_ts = time.time()
+    if _ORDERS_CACHE and (now_ts - _ORDERS_CACHE_TS) < ttl_sec:
+        return list(_ORDERS_CACHE)
+    try:
+        client = _get_sahi_client()
+        raw = client.get_order_list() or {}
+        orders = list(raw.get("orders") or [])[:15]
+        _ORDERS_CACHE = orders
+        _ORDERS_CACHE_TS = now_ts
+        return list(orders)
+    except Exception:
+        return []
 
