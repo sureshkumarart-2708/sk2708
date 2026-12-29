@@ -2288,7 +2288,7 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
             html = (Path(paper_engine.__file__).resolve().parent / "paper_dashboard.html").read_text(encoding="utf-8")
             for forbidden in ("budget: 5500", "gamma_shot_budget: 6500", "daily_goal: 7500", "IRON FLY", "BULL PUT", "BEAR CALL", "SAFE 75K", "SMART SPREAD", "CALENDAR", "STRADDLE", "btnCar1Toggle", "Kotak", "kotak"):
                 assert forbidden not in html, f"Forbidden selling/legacy element left in buying-only dashboard: {forbidden}"
-            for required in ("activatePaper10K", "btnPaper10k", "setStrikeType", "setLotMode", "btnStITM", "btnStATM", "btnStOTM", "btnLotCap", "eqCurveSvg", "stAutoPnl", "stManualPnl", "posContainer2", "sxCeTrig", "nfCeTrig"):
+            for required in ("toggleExecMode", "btnExecMode", "sahiBalanceBadge", "setStrikeType", "setLotMode", "btnStITM", "btnStATM", "btnStOTM", "btnLotCap", "eqCurveSvg", "stAutoPnl", "stManualPnl", "posContainer2", "sxCeTrig", "nfCeTrig"):
                 assert required in html, f"Missing required UI hook in dashboard: {required}"
     finally:
         paper_engine.STATE_FILE = orig_state

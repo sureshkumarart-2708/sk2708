@@ -371,7 +371,7 @@ class PaperTradeEngine:
                 "gamma_no_brakes": False,
                 "quant_buy_enabled": False,
                 "quant_v3_mode": "ACTIVE",
-                "execution_mode": "PAPER",
+                "execution_mode": os.getenv("EXECUTION_MODE", "PAPER").strip().upper() if os.getenv("EXECUTION_MODE", "PAPER").strip().upper() in ("PAPER", "LIVE") else "PAPER",
                 "max_z_exhaustion": 2.5,
                 "post_win_cooldown_sec": 60.0,
                 "max_lots_per_trade": 4,

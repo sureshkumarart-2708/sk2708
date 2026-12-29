@@ -136,9 +136,9 @@
 <body>
   <div class="topbar">
     <div class="brand">
-      <span>⚡ SAHI · PAPER TRADE</span>
+      <span>⚡ SAHI · LIVE TRADE</span>
       <span class="pill safe">BUYING ONLY</span>
-      <span id="execModeBadge" class="pill cyan">PAPER MODE</span>
+      <span id="execModeBadge" class="pill fail">🔴 LIVE ORDERS</span>
       <span id="focusBadge" class="pill cyan">SENSEX</span>
       <span id="sahiConnBadge" class="pill warn">Sahi: --</span>
       <span id="sahiBalanceBadge" class="pill warn">Sahi Bal: --</span>
@@ -150,8 +150,7 @@
     <div class="controls">
       <button id="btnSensex" onclick="setSymbol('SENSEX')">SENSEX (20)</button>
       <button id="btnNifty" onclick="setSymbol('NIFTY')">NIFTY (65)</button>
-      <button id="btnPaper10k" class="btn-purple" onclick="activatePaper10K()">💰 Paper Trade 10K</button>
-      <button id="btnExecMode" class="btn-amber" onclick="toggleExecMode()">Mode: PAPER</button>
+      <button id="btnExecMode" class="btn-red" onclick="toggleExecMode()">🔴 Mode: LIVE</button>
       <button id="btnDemo" onclick="toggleDemo()">Sahi Live: ON</button>
       <button id="btnAuto" onclick="toggleAuto()">🤖 Agent: OFF</button>
     </div>
@@ -764,8 +763,6 @@
       btnDemo.textContent = s.demo_mode ? "Sahi Live: OFF (Demo)" : "Sahi Live: ON";
       btnDemo.className = s.demo_mode ? "btn-amber" : "btn-green";
       const capStart = Number(w.starting_capital || 10000);
-      document.getElementById("btnPaper10k").textContent = `💰 Paper Trade ${Math.round(capStart / 1000)}K`;
-      document.getElementById("btnPaper10k").className = capStart <= 10000 ? "btn-purple active" : "btn-purple";
 
       const stNow = String(cfg.strike_type || "ATM").toUpperCase();
       document.getElementById("btnStITM").className = stNow === "ITM" ? "active" : "";
@@ -867,9 +864,15 @@
       const vix = mt.VIX || {};
       document.getElementById("tkVixVal").textContent = vix.ltp ? Number(vix.ltp).toFixed(2) : "--";
       document.getElementById("tkVixMood").textContent = mt.vix_mood || "";
-      document.getElementById("stEquity").textContent = fmtInr(w.equity);
-      document.getElementById("stCash").textContent = fmtInr(w.cash);
-      document.getElementById("stBudget").textContent = fmtInr0(cfg.gamma_budget_inr || capStart);
+      if (em === "LIVE" && sf && sf.ok) {
+        document.getElementById("stEquity").textContent = fmtInr(sf.available_equity_fno);
+        document.getElementById("stCash").textContent = fmtInr(sf.available_equity_fno);
+        document.getElementById("stBudget").textContent = "SAHI LIVE";
+      } else {
+        document.getElementById("stEquity").textContent = fmtInr(w.equity);
+        document.getElementById("stCash").textContent = fmtInr(w.cash);
+        document.getElementById("stBudget").textContent = fmtInr0(cfg.gamma_budget_inr || capStart);
+      }
 
       const dPnl = Number(w.daily_realized_pnl || 0);
       const goalRaw = (w.daily_profit_goal === undefined || w.daily_profit_goal === null) ? 500000 : Number(w.daily_profit_goal);
