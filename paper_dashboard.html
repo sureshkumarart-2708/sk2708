@@ -141,6 +141,7 @@
       <span class="pill cyan">PAPER 10K</span>
       <span id="focusBadge" class="pill cyan">SENSEX</span>
       <span id="sahiConnBadge" class="pill warn">Sahi: --</span>
+      <span id="sahiBalanceBadge" class="pill warn">Sahi Bal: --</span>
       <span id="healthBadge" class="pill warn">Health: --</span>
       <span id="tgBadge" class="pill warn">TG: --</span>
       <span id="feedBadge" class="pill">--</span>
@@ -776,6 +777,20 @@
       if (sahiB) {
         sahiB.textContent = sahiSt.label || (s.demo_mode ? "Sahi: DEMO" : "Sahi: --");
         sahiB.className = "pill " + (sahiSt.state === "CONNECTED" || sahiSt.state === "READY" ? "pass" : (sahiSt.state === "DEMO" ? "warn" : "fail"));
+      }
+      const sf = s.sahi_funds || {};
+      const sahiBal = document.getElementById("sahiBalanceBadge");
+      if (sahiBal) {
+        if (sf.ok) {
+          const av = Number(sf.available_equity_fno || 0);
+          sahiBal.textContent = `Sahi Bal: ₹${av.toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
+          sahiBal.className = "pill " + (av >= 0 ? "pass" : "fail");
+          sahiBal.title = `Opening: ₹${sf.opening_balance} | Payin: ₹${sf.payin} | Charges: ₹${sf.charges} | Opt Prem Paid: ₹${sf.option_premium_paid} (${sf.updated_at || ""})`;
+        } else {
+          sahiBal.textContent = s.demo_mode ? "Sahi Bal: DEMO" : "Sahi Bal: --";
+          sahiBal.className = "pill warn";
+          sahiBal.title = sf.error || "";
+        }
       }
 
       document.getElementById("feedBadge").textContent = s.feed_status || "--";

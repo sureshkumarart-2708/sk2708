@@ -46,9 +46,26 @@ def _get_sahi_client() -> Any:
 
         from sahiapi import SahiAPI
 
+        token_cache_path = os.path.join(os.path.dirname(__file__), "storage", "sahi_token.json")
+        try:
+            if os.path.exists(token_cache_path):
+                import json
+                with open(token_cache_path, "r", encoding="utf-8") as tf:
+                    tdata = json.load(tf)
+                exp_ts = float(tdata.get("expires_at_ts") or 0.0)
+                acc_tok = str(tdata.get("access_token") or "").strip()
+                if acc_tok and exp_ts > (now_ts + 120):
+                    client = SahiAPI({"access_token": acc_tok, "expires_at": tdata.get("expires_at")})
+                    _CACHED_CLIENT = client
+                    _TOKEN_EXPIRES_AT_TS = exp_ts
+                    return client
+        except Exception:
+            pass
+
         key_id = os.getenv("SAHI_KEY_ID", "").strip()
         secret = os.getenv("SAHI_API_SECRET", "").strip()
         totp_secret = os.getenv("SAHI_TOTP_SECRET", "").strip()
+        totp_code = os.getenv("SAHI_TOTP_CODE", "").strip()
         if not key_id or not secret:
             raise RuntimeError("SAHI_KEY_ID and SAHI_API_SECRET are required for Sahi data feed.")
 
@@ -57,6 +74,8 @@ def _get_sahi_client() -> Any:
             import pyotp
 
             kwargs["totp"] = pyotp.TOTP(totp_secret.replace(" ", "")).now()
+        elif totp_code and totp_code.isdigit() and len(totp_code) == 6:
+            kwargs["totp"] = totp_code
 
         client = SahiAPI.from_credentials(**kwargs)
         _CACHED_CLIENT = client
@@ -64,9 +83,22 @@ def _get_sahi_client() -> Any:
         exp_raw = getattr(client, "token_expires_at", None)
         if isinstance(exp_raw, (int, float)) and exp_raw > 0:
             _TOKEN_EXPIRES_AT_TS = float(exp_raw)
+        elif hasattr(exp_raw, "timestamp"):
+            _TOKEN_EXPIRES_AT_TS = float(exp_raw.timestamp())
         else:
             # Sahi tokens expire at 06:00 IST; cache for up to 12 hours as fallback.
             _TOKEN_EXPIRES_AT_TS = now_ts + 12 * 3600
+
+        try:
+            acc_tok = getattr(client, "access_token", None) or getattr(getattr(client, "_token", None), "access_token", None)
+            if acc_tok:
+                import json
+                os.makedirs(os.path.dirname(token_cache_path), exist_ok=True)
+                exp_val = exp_raw.isoformat() if hasattr(exp_raw, "isoformat") else exp_raw
+                with open(token_cache_path, "w", encoding="utf-8") as tf:
+                    json.dump({"access_token": str(acc_tok), "expires_at": exp_val, "expires_at_ts": _TOKEN_EXPIRES_AT_TS}, tf)
+        except Exception:
+            pass
         return client
 
 
@@ -323,4 +355,41 @@ def get_sahi_status(demo_mode: bool = False) -> Dict[str, Any]:
         "label": label,
         "has_totp": bool(os.getenv("SAHI_TOTP_SECRET", "").strip()),
     }
+
+
+_FUNDS_CACHE: Dict[str, Any] = {}
+_FUNDS_CACHE_TS: float = 0.0
+
+
+def get_sahi_funds(ttl_sec: float = 15.0) -> Dict[str, Any]:
+    """Fetch live Sahi account funds/balance with a short TTL cache."""
+    global _FUNDS_CACHE, _FUNDS_CACHE_TS
+    if not is_sahi_configured():
+        return {"ok": False, "error": "Sahi not configured"}
+    now_ts = time.time()
+    if _FUNDS_CACHE and (now_ts - _FUNDS_CACHE_TS) < ttl_sec:
+        return dict(_FUNDS_CACHE)
+    try:
+        client = _get_sahi_client()
+        raw = client.get_funds() or {}
+        avail = raw.get("available") or {}
+        opt_buy = avail.get("options_buying") or {}
+        bal = raw.get("balance") or {}
+        util = raw.get("utilised") or {}
+        opt_prem = raw.get("option_premium") or {}
+        res = {
+            "ok": True,
+            "available_equity_fno": float(opt_buy.get("equity_fno", 0.0) or 0.0),
+            "available_intraday": float(avail.get("intraday_and_fno_selling", 0.0) or 0.0),
+            "opening_balance": float(bal.get("opening_balance", 0.0) or 0.0),
+            "payin": float(bal.get("payin", 0.0) or 0.0),
+            "charges": float(util.get("charges", 0.0) or 0.0),
+            "option_premium_paid": float(opt_prem.get("paid", 0.0) or 0.0),
+            "updated_at": _ist_now().strftime("%H:%M:%S"),
+        }
+        _FUNDS_CACHE = res
+        _FUNDS_CACHE_TS = now_ts
+        return dict(res)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
 

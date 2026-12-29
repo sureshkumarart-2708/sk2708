@@ -33,6 +33,7 @@ from kotak_ws_bridge import KotakLiveSessionBridge, save_totp_secret
 from sahi_connector import (
     fetch_sahi_next_expiry_option_chain,
     fetch_sahi_option_chain_oi,
+    get_sahi_funds,
     get_sahi_status,
     is_sahi_configured,
 )
@@ -5656,6 +5657,7 @@ class PaperTradeEngine:
             "latest_backtest": self.latest_backtest.get(sym),
             "kotak_ws": self.kotak_bridge.get_status(demo_mode=bool(self.state.get("demo_mode", False))) if hasattr(self, "kotak_bridge") else {},
             "sahi_status": get_sahi_status(demo_mode=bool(self.state.get("demo_mode", False))),
+            "sahi_funds": get_sahi_funds() if not self.state.get("demo_mode", False) else {"ok": False, "demo": True},
             "pro_desk": self._build_pro_desk_locked(sym, chain, inst, spot_now, vwap_val, daily_pnl),
             "config": self.state["config"],
             "open_position": pos,
