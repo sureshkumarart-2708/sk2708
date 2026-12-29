@@ -35,6 +35,7 @@ from sahi_connector import (
     fetch_sahi_option_chain_oi,
     get_sahi_funds,
     get_sahi_status,
+    place_sahi_option_order,
     is_sahi_configured,
 )
 
@@ -370,6 +371,7 @@ class PaperTradeEngine:
                 "gamma_no_brakes": False,
                 "quant_buy_enabled": False,
                 "quant_v3_mode": "ACTIVE",
+                "execution_mode": "PAPER",
                 "max_z_exhaustion": 2.5,
                 "post_win_cooldown_sec": 60.0,
                 "max_lots_per_trade": 4,
@@ -2037,6 +2039,24 @@ class PaperTradeEngine:
                 f"போதும் மச்சி! இன்றைய டார்கெட் முடிந்துவிட்டதால் செஷன் பாதுகாப்பாக க்ளோஸ் செய்யப்பட்டது."
             )
 
+    def _maybe_execute_live_order_locked(
+        self, symbol: str, strike: int, opt_type: str, txn_type: str, qty: int, force_live: bool = False
+    ) -> Dict[str, Any]:
+        """Execute a real Sahi order when execution_mode=='LIVE' (and not demo_mode); otherwise no-op for PAPER."""
+        cfg = self.state.get("config", {})
+        em = str(cfg.get("execution_mode", "PAPER")).upper()
+        if (not force_live and em != "LIVE") or self.state.get("demo_mode"):
+            return {"live": False, "ok": True, "order_ids": []}
+        ch = self.latest_chains.get(symbol) or {}
+        strikes = ch.get("strikes") or []
+        row = next((r for r in strikes if int(r.get("strike") or 0) == int(strike)), None)
+        id_key = "callInstrumentId" if str(opt_type).upper() == "CE" else "putInstrumentId"
+        inst_id = row.get(id_key) if row else None
+        if not inst_id:
+            return {"live": True, "ok": False, "error": f"Missing Sahi instrument_id for {symbol} {strike} {opt_type}"}
+        res = place_sahi_option_order(symbol, int(inst_id), txn_type, int(qty))
+        return {"live": True, "ok": bool(res.get("ok")), "order_ids": res.get("order_ids") or [], "error": res.get("error", "")}
+
     def _open_buy_position_locked(
         self, symbol: str, strike: int, opt_type: str, ltp: float, qty: int, lots: int, reason: str, mode: str,
         slot_key: str = "open_position", driver: Optional[str] = None,
@@ -2047,6 +2067,12 @@ class PaperTradeEngine:
         cash = float(self.state["cash"])
         if cost > cash:
             return False, f"Insufficient virtual cash (need Rs.{cost:,.2f}, have Rs.{cash:,.2f})"
+
+        live_res = self._maybe_execute_live_order_locked(symbol, strike, opt_type, "B", qty)
+        if live_res.get("live") and not live_res.get("ok"):
+            err = str(live_res.get("error") or "Live order rejected")
+            self._log_signal_locked(f"❌ LIVE BUY FAILED ({symbol} {strike} {opt_type}): {err}")
+            return False, f"LIVE ORDER FAILED: {err}"
 
         cfg = self.state["config"]
         sl_ltp = round(max(0.5, ltp * (1.0 - float(cfg["stop_loss_pct"]) / 100.0)), 2)
@@ -2092,6 +2118,8 @@ class PaperTradeEngine:
             "pnl_pct": 0.0,
             "reason": reason,
             "mode": mode,
+            "execution_mode": "LIVE" if live_res.get("live") else "PAPER",
+            "live_order_ids": list(live_res.get("order_ids") or []),
         }
         self._log_signal_locked(f"[{drv}] BUY {contract} x{qty} @ Rs.{ltp:.2f} | T1 {t1_ltp} | T2 {t2_ltp} | SL {sl_ltp}")
         self._save_state_locked()
@@ -2116,6 +2144,12 @@ class PaperTradeEngine:
         cash = float(self.state["cash"])
         if cost > cash:
             return False, f"Insufficient virtual cash (need Rs.{cost:,.2f}, have Rs.{cash:,.2f})"
+
+        live_res = self._maybe_execute_live_order_locked(symbol, strike, opt_type, "B", qty)
+        if live_res.get("live") and not live_res.get("ok"):
+            err = str(live_res.get("error") or "Live order rejected")
+            self._log_signal_locked(f"❌ LIVE GAMMA BUY FAILED ({symbol} {strike} {opt_type}): {err}")
+            return False, f"LIVE ORDER FAILED: {err}"
 
         sl_pct = float(self.state["config"].get("gamma_sl_pct", 18.0))
         sl_ltp = round(max(1.0, ltp * (1.0 - sl_pct / 100.0)), 2)
@@ -2163,6 +2197,8 @@ class PaperTradeEngine:
             "pnl_pct": 0.0,
             "reason": reason,
             "mode": mode,
+            "execution_mode": "LIVE" if live_res.get("live") else "PAPER",
+            "live_order_ids": list(live_res.get("order_ids") or []),
         }
         self._log_signal_locked(f"⚡ GAMMA BLAST {contract} x{qty} ({lots}L) @ Rs.{ltp:.2f} | Budget Rs.{cost:,.0f} | T1={t1_ltp} (+30%) | T2={t2_ltp} (2x) | SL={sl_ltp}")
         self._save_state_locked()
@@ -3058,6 +3094,10 @@ class PaperTradeEngine:
 
         px = float(exit_ltp if exit_ltp and exit_ltp > 0 else pos["current_ltp"])
         qty = int(pos["qty"])
+        if str(pos.get("execution_mode", "PAPER")).upper() == "LIVE":
+            ex_res = self._maybe_execute_live_order_locked(pos["symbol"], int(pos["strike"]), str(pos["opt_type"]), "S", qty, force_live=True)
+            if not ex_res.get("ok"):
+                self._log_signal_locked(f"⚠️ LIVE EXIT ORDER ERROR ({pos['symbol']} {pos['strike']} {pos['opt_type']}): {ex_res.get('error')}")
         if pos.get("kind") in ("IRON_CONDOR", "IRON_FLY"):
             gross_pnl = round((float(pos["entry_ltp"]) - px) * qty, 2)
             sell_to = (float(pos.get("entry_sell_sum", 180.0)) + float(pos.get("exit_sell_sum", 120.0))) * qty
@@ -4785,6 +4825,7 @@ class PaperTradeEngine:
         strike_type: Optional[str] = None,
         lot_mode: Optional[str] = None,
         gamma_blast_enabled: Optional[bool] = None,
+        execution_mode: Optional[str] = None,
         daily_profit_goal: Optional[float] = None,
         max_auto_trades_per_day: Optional[int] = None,
     ) -> dict:
@@ -4821,6 +4862,11 @@ class PaperTradeEngine:
             if auto_trade is not None:
                 self.state["auto_trade_enabled"] = bool(auto_trade)
                 self._log_signal_locked(f"AUTO ENGINE {'ENABLED' if auto_trade else 'PAUSED'}")
+            if execution_mode is not None:
+                em_norm = str(execution_mode).strip().upper()
+                if em_norm in ("PAPER", "LIVE"):
+                    self.state["config"]["execution_mode"] = em_norm
+                    self._log_signal_locked(f"EXECUTION MODE -> {em_norm}")
             if demo_mode is not None and bool(demo_mode) != bool(self.state.get("demo_mode", False)):
                 self.state["demo_mode"] = bool(demo_mode)
                 self._reset_session_vwap_locked()
@@ -5805,6 +5851,7 @@ class PaperTradeEngine:
         return {
             "quant_buy_enabled": bool(cfg.get("quant_buy_enabled", False)),
             "quant_v3_mode": str(cfg.get("quant_v3_mode", "ACTIVE")).upper(),
+            "execution_mode": str(cfg.get("execution_mode", "PAPER")).upper(),
             "quantum_v3": q3_map,
             "no_brakes": bool(cfg.get("gamma_no_brakes", False)),
             "sensex_only": bool(cfg.get("gamma_sensex_only", False)),

@@ -138,7 +138,7 @@
     <div class="brand">
       <span>⚡ SAHI · PAPER TRADE</span>
       <span class="pill safe">BUYING ONLY</span>
-      <span class="pill cyan">PAPER 10K</span>
+      <span id="execModeBadge" class="pill cyan">PAPER MODE</span>
       <span id="focusBadge" class="pill cyan">SENSEX</span>
       <span id="sahiConnBadge" class="pill warn">Sahi: --</span>
       <span id="sahiBalanceBadge" class="pill warn">Sahi Bal: --</span>
@@ -151,6 +151,7 @@
       <button id="btnSensex" onclick="setSymbol('SENSEX')">SENSEX (20)</button>
       <button id="btnNifty" onclick="setSymbol('NIFTY')">NIFTY (65)</button>
       <button id="btnPaper10k" class="btn-purple" onclick="activatePaper10K()">💰 Paper Trade 10K</button>
+      <button id="btnExecMode" class="btn-amber" onclick="toggleExecMode()">Mode: PAPER</button>
       <button id="btnDemo" onclick="toggleDemo()">Sahi Live: ON</button>
       <button id="btnAuto" onclick="toggleAuto()">🤖 Agent: OFF</button>
     </div>
@@ -520,6 +521,14 @@
     async function recheckHealth() { await api("/api/health", { recheck: true }); await refreshHealth(); }
     async function setSymbol(sym) { await api("/api/control", { active_symbol: sym }); await refreshState(); await refreshMorningBrief(); }
     async function toggleDemo() { if (currentState) { await api("/api/control", { demo_mode: !currentState.demo_mode }); await refreshState(); } }
+    async function toggleExecMode() {
+      if (!currentState) return;
+      const cur = String(currentState.execution_mode || "PAPER").toUpperCase();
+      const next = cur === "LIVE" ? "PAPER" : "LIVE";
+      if (next === "LIVE" && !confirm("⚠️ Switch to REAL-MONEY LIVE ORDERS on Sahi? Real orders will be placed from your Sahi account!")) return;
+      await api("/api/control", { execution_mode: next });
+      await refreshState();
+    }
     async function toggleAuto() { if (currentState) { await api("/api/control", { auto_trade_enabled: !currentState.auto_trade_enabled }); await refreshState(); } }
     async function setStrikeType(st) { await api("/api/control", { strike_type: st }); await refreshState(); }
     async function setLotMode(lm) { await api("/api/control", { lot_mode: lm }); await refreshState(); }
@@ -740,6 +749,17 @@
       const btnAuto = document.getElementById("btnAuto");
       btnAuto.textContent = s.auto_trade_enabled ? "🤖 Agent: ON" : "🤖 Agent: OFF";
       btnAuto.className = s.auto_trade_enabled ? "btn-green" : "";
+      const btnExec = document.getElementById("btnExecMode");
+      const execB = document.getElementById("execModeBadge");
+      const em = String(s.execution_mode || "PAPER").toUpperCase();
+      if (btnExec) {
+        btnExec.textContent = em === "LIVE" ? "🔴 Mode: LIVE" : "Mode: PAPER";
+        btnExec.className = em === "LIVE" ? "btn-red" : "btn-amber";
+      }
+      if (execB) {
+        execB.textContent = em === "LIVE" ? "🔴 LIVE ORDERS" : "PAPER MODE";
+        execB.className = em === "LIVE" ? "pill fail" : "pill cyan";
+      }
       const btnDemo = document.getElementById("btnDemo");
       btnDemo.textContent = s.demo_mode ? "Sahi Live: OFF (Demo)" : "Sahi Live: ON";
       btnDemo.className = s.demo_mode ? "btn-amber" : "btn-green";

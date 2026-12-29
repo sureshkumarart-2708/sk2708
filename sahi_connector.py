@@ -259,9 +259,11 @@ def fetch_sahi_option_chain_oi(
             "callOi": ce_oi,
             "callOiChg": ce_chg,
             "callLtp": ce_ltp,
+            "callInstrumentId": ce.get("instrument_id") if isinstance(ce, dict) else None,
             "putOi": pe_oi,
             "putOiChg": pe_chg,
             "putLtp": pe_ltp,
+            "putInstrumentId": pe.get("instrument_id") if isinstance(pe, dict) else None,
         }
 
     strikes = [strike_map[k] for k in sorted(strike_map.keys())]
@@ -390,6 +392,42 @@ def get_sahi_funds(ttl_sec: float = 15.0) -> Dict[str, Any]:
         _FUNDS_CACHE = res
         _FUNDS_CACHE_TS = now_ts
         return dict(res)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+_INSTRUMENT_CACHE: Dict[int, Dict[str, Any]] = {}
+
+
+def place_sahi_option_order(symbol_root: str, instrument_id: int, txn_type: str, qty: int) -> Dict[str, Any]:
+    """Place a real Sahi market order (BUY='B', SELL='S') for an option instrument_id."""
+    if not is_sahi_configured():
+        return {"ok": False, "error": "Sahi not configured"}
+    if not instrument_id:
+        return {"ok": False, "error": "Missing Sahi instrument_id for strike"}
+    try:
+        client = _get_sahi_client()
+        iid = int(instrument_id)
+        inst = _INSTRUMENT_CACHE.get(iid)
+        if not inst:
+            inst = client.get_instrument_by_id(iid) or {}
+            if inst.get("symbol"):
+                _INSTRUMENT_CACHE[iid] = inst
+        tsym = str(inst.get("symbol") or "").strip()
+        seg = str(inst.get("segment") or ("BFO" if "SENSEX" in symbol_root.upper() else "NFO")).strip()
+        if not tsym:
+            return {"ok": False, "error": f"Trading symbol not found for instrument_id={iid}"}
+        resp = client.place_order(
+            exchange_segment=seg,
+            symbol=tsym,
+            txn_type=str(txn_type).upper(),
+            qty=int(qty),
+            order_type="MKT",
+            product="M",
+            validity="DAY",
+            price=0,
+        ) or {}
+        return {"ok": True, "order_ids": list(resp.get("order_ids") or []), "symbol": tsym, "segment": seg}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
