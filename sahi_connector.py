@@ -238,8 +238,47 @@ def fetch_sahi_option_chain_oi(
     cache_key = f"{sym_key}:{expiry or 'cur'}"
     now_ep = time.time()
     cached = _CHAIN_CACHE.get(cache_key)
-    if cached and (now_ep - float(cached.get("ts", 0.0))) < 20.0:
-        return dict(cached["data"])
+    if cached:
+        age = now_ep - float(cached.get("ts", 0.0))
+        ltp_age = now_ep - float(cached.get("ltp_ts", 0.0))
+        if age < 60.0:
+            if ltp_age >= 4.0:
+                try:
+                    client = _get_sahi_client()
+                    uid = _resolve_underlying_id(client, sym_key)
+                    data_copy = dict(cached["data"])
+                    strikes_copy = [dict(r) for r in (data_copy.get("strikes") or [])]
+                    ids = [uid] if uid else []
+                    for r in strikes_copy:
+                        if r.get("callInstrumentId"):
+                            ids.append(int(r["callInstrumentId"]))
+                        if r.get("putInstrumentId"):
+                            ids.append(int(r["putInstrumentId"]))
+                    if ids:
+                        _rate_limit_wait()
+                        ltp_resp = (client.get_ltp(ids[:100]) or {}).get("data") or {}
+                        if uid and str(uid) in ltp_resp and isinstance(ltp_resp[str(uid)], dict):
+                            sp = _paise_to_inr(ltp_resp[str(uid)].get("last_trade_price"))
+                            if sp > 0:
+                                data_copy["spotLtp"] = sp
+                        for r in strikes_copy:
+                            cid = r.get("callInstrumentId")
+                            pid = r.get("putInstrumentId")
+                            if cid and str(cid) in ltp_resp and isinstance(ltp_resp[str(cid)], dict):
+                                cl = _paise_to_inr(ltp_resp[str(cid)].get("last_trade_price"))
+                                if cl > 0:
+                                    r["callLtp"] = cl
+                            if pid and str(pid) in ltp_resp and isinstance(ltp_resp[str(pid)], dict):
+                                pl = _paise_to_inr(ltp_resp[str(pid)].get("last_trade_price"))
+                                if pl > 0:
+                                    r["putLtp"] = pl
+                        data_copy["strikes"] = strikes_copy
+                        data_copy["updatedAt"] = _ist_now().strftime("%H:%M:%S")
+                        cached["data"] = data_copy
+                        cached["ltp_ts"] = time.time()
+                except Exception:
+                    cached["ltp_ts"] = time.time()
+            return dict(cached["data"])
 
     client = _get_sahi_client()
     uid = _resolve_underlying_id(client, sym_key)
@@ -254,7 +293,7 @@ def fetch_sahi_option_chain_oi(
             ra = getattr(exc, "retry_after", None)
             wait_s = float(ra) if ra else max(15.0, 62.0 - (time.time() % 60.0))
             _RATE_LIMIT_UNTIL_TS = time.time() + wait_s
-        if cached and (now_ep - float(cached.get("ts", 0.0))) < 180.0:
+        if cached and (now_ep - float(cached.get("ts", 0.0))) < 300.0:
             return dict(cached["data"])
         raise
     if not isinstance(resp, dict):
@@ -350,7 +389,8 @@ def fetch_sahi_option_chain_oi(
         "strikes": visible_strikes,
         "broker": "SAHI",
     }
-    _CHAIN_CACHE[cache_key] = {"ts": time.time(), "data": out_chain}
+    now_done = time.time()
+    _CHAIN_CACHE[cache_key] = {"ts": now_done, "ltp_ts": now_done, "data": out_chain}
     return out_chain
 
 
