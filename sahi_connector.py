@@ -379,14 +379,15 @@ def get_sahi_funds(ttl_sec: float = 15.0) -> Dict[str, Any]:
         bal = raw.get("balance") or {}
         util = raw.get("utilised") or {}
         opt_prem = raw.get("option_premium") or {}
+        # Sahi /funds API returns monetary values in paise (1/100 INR) -> convert to INR.
         res = {
             "ok": True,
-            "available_equity_fno": float(opt_buy.get("equity_fno", 0.0) or 0.0),
-            "available_intraday": float(avail.get("intraday_and_fno_selling", 0.0) or 0.0),
-            "opening_balance": float(bal.get("opening_balance", 0.0) or 0.0),
-            "payin": float(bal.get("payin", 0.0) or 0.0),
-            "charges": float(util.get("charges", 0.0) or 0.0),
-            "option_premium_paid": float(opt_prem.get("paid", 0.0) or 0.0),
+            "available_equity_fno": round(float(opt_buy.get("equity_fno", 0.0) or 0.0) / 100.0, 2),
+            "available_intraday": round(float(avail.get("intraday_and_fno_selling", 0.0) or 0.0) / 100.0, 2),
+            "opening_balance": round(float(bal.get("opening_balance", 0.0) or 0.0) / 100.0, 2),
+            "payin": round(float(bal.get("payin", 0.0) or 0.0) / 100.0, 2),
+            "charges": round(float(util.get("charges", 0.0) or 0.0) / 100.0, 2),
+            "option_premium_paid": round(float(opt_prem.get("paid", 0.0) or 0.0) / 100.0, 2),
             "updated_at": _ist_now().strftime("%H:%M:%S"),
         }
         _FUNDS_CACHE = res
