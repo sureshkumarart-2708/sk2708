@@ -238,7 +238,7 @@ def fetch_sahi_option_chain_oi(
     cache_key = f"{sym_key}:{expiry or 'cur'}"
     now_ep = time.time()
     cached = _CHAIN_CACHE.get(cache_key)
-    if cached and (now_ep - float(cached.get("ts", 0.0))) < 12.0:
+    if cached and (now_ep - float(cached.get("ts", 0.0))) < 20.0:
         return dict(cached["data"])
 
     client = _get_sahi_client()
@@ -251,8 +251,10 @@ def fetch_sahi_option_chain_oi(
         resp = client.get_option_chain(uid, expiry=expiry)
     except Exception as exc:
         if "RateLimit" in type(exc).__name__ or "429" in str(exc):
-            _RATE_LIMIT_UNTIL_TS = time.time() + 15.0
-        if cached and (now_ep - float(cached.get("ts", 0.0))) < 120.0:
+            ra = getattr(exc, "retry_after", None)
+            wait_s = float(ra) if ra else max(15.0, 62.0 - (time.time() % 60.0))
+            _RATE_LIMIT_UNTIL_TS = time.time() + wait_s
+        if cached and (now_ep - float(cached.get("ts", 0.0))) < 180.0:
             return dict(cached["data"])
         raise
     if not isinstance(resp, dict):
