@@ -216,29 +216,29 @@ _RATE_LIMIT_UNTIL_TS: float = 0.0
 
 
 def _rate_limit_wait() -> None:
-    """Space Sahi API calls by >= 1.1s and respect 10s backoff after SahiRateLimitException."""
+    """Space Sahi API calls by >= 2.5s and respect 15s backoff after SahiRateLimitException."""
     global _LAST_API_CALL_TS
     with _API_RATE_LOCK:
         now = time.time()
         if _RATE_LIMIT_UNTIL_TS > now:
-            time.sleep(min(10.0, _RATE_LIMIT_UNTIL_TS - now))
+            time.sleep(min(15.0, _RATE_LIMIT_UNTIL_TS - now))
             now = time.time()
         gap = now - _LAST_API_CALL_TS
-        if gap < 1.1:
-            time.sleep(1.1 - gap)
+        if gap < 2.5:
+            time.sleep(2.5 - gap)
         _LAST_API_CALL_TS = time.time()
 
 
 def fetch_sahi_option_chain_oi(
     underlying: str = "NIFTY", expiry: Optional[str] = None
 ) -> Optional[dict]:
-    """Fetch live Option Chain from Sahi API (with 6s TTL cache & rate-limit pacing) and format for PaperTradeEngine."""
+    """Fetch live Option Chain from Sahi API (with 12s TTL cache & rate-limit pacing) and format for PaperTradeEngine."""
     global _RATE_LIMIT_UNTIL_TS
     sym_key = "SENSEX" if "SENSEX" in underlying.upper() else "NIFTY"
     cache_key = f"{sym_key}:{expiry or 'cur'}"
     now_ep = time.time()
     cached = _CHAIN_CACHE.get(cache_key)
-    if cached and (now_ep - float(cached.get("ts", 0.0))) < 6.0:
+    if cached and (now_ep - float(cached.get("ts", 0.0))) < 12.0:
         return dict(cached["data"])
 
     client = _get_sahi_client()
@@ -251,8 +251,8 @@ def fetch_sahi_option_chain_oi(
         resp = client.get_option_chain(uid, expiry=expiry)
     except Exception as exc:
         if "RateLimit" in type(exc).__name__ or "429" in str(exc):
-            _RATE_LIMIT_UNTIL_TS = time.time() + 10.0
-        if cached and (now_ep - float(cached.get("ts", 0.0))) < 60.0:
+            _RATE_LIMIT_UNTIL_TS = time.time() + 15.0
+        if cached and (now_ep - float(cached.get("ts", 0.0))) < 120.0:
             return dict(cached["data"])
         raise
     if not isinstance(resp, dict):
@@ -353,20 +353,8 @@ def fetch_sahi_option_chain_oi(
 
 
 def fetch_sahi_next_expiry_option_chain(underlying: str = "NIFTY") -> Optional[dict]:
-    """Fetch next-expiry Option Chain from Sahi API for Calendar Spreads."""
-    try:
-        sym_key = "SENSEX" if "SENSEX" in underlying.upper() else "NIFTY"
-        client = _get_sahi_client()
-        uid = _resolve_underlying_id(client, sym_key)
-        if not uid:
-            return None
-        exp_resp = client.get_option_expiries(uid)
-        expiries = sorted(str(x)[:10] for x in (exp_resp.get("expiries") or []) if x)
-        if len(expiries) < 2:
-            return None
-        return fetch_sahi_option_chain_oi(underlying=sym_key, expiry=expiries[1])
-    except Exception:
-        return None
+    """Fetch next-expiry Option Chain from Sahi API (disabled in Buying-Only mode to save rate-limit)."""
+    return None
 
 
 def get_sahi_status(demo_mode: bool = False) -> Dict[str, Any]:
@@ -401,7 +389,7 @@ _FUNDS_CACHE_TS: float = 0.0
 
 
 def get_sahi_funds(ttl_sec: float = 30.0) -> Dict[str, Any]:
-    """Fetch live Sahi account funds/balance with a 30s TTL cache."""
+    """Fetch live Sahi account funds/balance with a 30s TTL cache (non-blocking)."""
     global _FUNDS_CACHE, _FUNDS_CACHE_TS
     if not is_sahi_configured():
         return {"ok": False, "error": "Sahi not configured"}
@@ -409,7 +397,6 @@ def get_sahi_funds(ttl_sec: float = 30.0) -> Dict[str, Any]:
     if _FUNDS_CACHE and (now_ts - _FUNDS_CACHE_TS) < ttl_sec:
         return dict(_FUNDS_CACHE)
     try:
-        _rate_limit_wait()
         client = _get_sahi_client()
         raw = client.get_funds() or {}
         avail = raw.get("available") or {}
@@ -432,7 +419,10 @@ def get_sahi_funds(ttl_sec: float = 30.0) -> Dict[str, Any]:
         _FUNDS_CACHE_TS = now_ts
         return dict(res)
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        err_res = {"ok": False, "error": str(e)}
+        _FUNDS_CACHE = err_res
+        _FUNDS_CACHE_TS = now_ts
+        return err_res
 
 
 _INSTRUMENT_CACHE: Dict[int, Dict[str, Any]] = {}
@@ -477,15 +467,14 @@ _ORDERS_CACHE_TS: float = 0.0
 
 
 def get_sahi_orders(ttl_sec: float = 20.0) -> List[Dict[str, Any]]:
-    """Fetch recent Sahi orders (Completed / Rejected / Cancelled / Open) with 20s TTL cache."""
+    """Fetch recent Sahi orders (Completed / Rejected / Cancelled / Open) with 20s TTL cache (non-blocking)."""
     global _ORDERS_CACHE, _ORDERS_CACHE_TS
     if not is_sahi_configured():
         return []
     now_ts = time.time()
-    if _ORDERS_CACHE and (now_ts - _ORDERS_CACHE_TS) < ttl_sec:
+    if (now_ts - _ORDERS_CACHE_TS) < ttl_sec:
         return list(_ORDERS_CACHE)
     try:
-        _rate_limit_wait()
         client = _get_sahi_client()
         raw = client.get_order_list() or {}
         orders = list(raw.get("orders") or [])[:15]
@@ -493,5 +482,6 @@ def get_sahi_orders(ttl_sec: float = 20.0) -> List[Dict[str, Any]]:
         _ORDERS_CACHE_TS = now_ts
         return list(orders)
     except Exception:
-        return []
+        _ORDERS_CACHE_TS = now_ts
+        return list(_ORDERS_CACHE)
 
