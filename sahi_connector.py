@@ -288,14 +288,14 @@ def fetch_sahi_option_chain_oi(
             min_payout = payout
             best_pain_strike = s_px
 
-    if spot_ltp > 0 and len(strikes) > 15:
+    if spot_ltp > 0 and len(strikes) > 25:
         nearest_idx = min(range(len(strikes)), key=lambda i: abs(strikes[i]["strike"] - spot_ltp))
-        lo = max(0, nearest_idx - 7)
-        hi = min(len(strikes), lo + 15)
-        lo = max(0, hi - 15)
+        lo = max(0, nearest_idx - 12)
+        hi = min(len(strikes), lo + 25)
+        lo = max(0, hi - 25)
         visible_strikes = strikes[lo:hi]
     else:
-        visible_strikes = strikes[:15]
+        visible_strikes = strikes[:25]
 
     return {
         "expiry": resolved_expiry,

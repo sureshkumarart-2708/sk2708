@@ -138,7 +138,7 @@
     <div class="brand">
       <span>⚡ SAHI · LIVE TRADE</span>
       <span class="pill safe">BUYING ONLY</span>
-      <span id="execModeBadge" class="pill fail">🔴 LIVE ORDERS</span>
+      <span id="execModeBadge" class="pill pass">LIVE MODE</span>
       <span id="focusBadge" class="pill cyan">SENSEX</span>
       <span id="sahiConnBadge" class="pill warn">Sahi: --</span>
       <span id="sahiBalanceBadge" class="pill warn">Sahi Bal: --</span>
@@ -151,7 +151,6 @@
       <button id="btnSensex" onclick="setSymbol('SENSEX')">SENSEX (20)</button>
       <button id="btnNifty" onclick="setSymbol('NIFTY')">NIFTY (65)</button>
       <button id="btnExecMode" class="btn-red" onclick="toggleExecMode()">🔴 Mode: LIVE</button>
-      <button id="btnDemo" onclick="toggleDemo()">Sahi Live: ON</button>
       <button id="btnAuto" onclick="toggleAuto()">🤖 Agent: OFF</button>
     </div>
   </div>
@@ -169,13 +168,14 @@
         <span style="font-size:11px; color:var(--muted); font-weight:700; margin-right:2px;">LOT SIZE:</span>
         <button id="btnLot1" onclick="setLotMode('1')">1 Lot</button>
         <button id="btnLot2" onclick="setLotMode('2')">2 Lots</button>
+        <button id="btnLot3" onclick="setLotMode('3')">3 Lots</button>
         <button id="btnLot4" onclick="setLotMode('4')">4 Lots</button>
-        <button id="btnLot6" onclick="setLotMode('6')">6 Lots</button>
         <button id="btnLotCap" onclick="setLotMode('AS_PER_CAPITAL')">As per Capital</button>
       </div>
       <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
         <button id="btnQuantOnly" class="btn-purple sm" onclick="toggleQuantumOnly()">⚛️ Quantum: OFF</button>
         <button id="btnGammaOnly" class="btn-amber sm" onclick="toggleGammaOnly()">⚡ Gamma Blast: OFF</button>
+        <button id="btnVix14Shield" class="btn-amber sm" onclick="toggleVix14Shield()" title="Turn ON when VIX > 14 to enable Traffic Wall, CVD Zone, Skew/IV Crush, Anti-Chase, Midday & Open Noise shields">🛡️ VIX&gt;14 Shield: OFF</button>
       </div>
     </div>
   </div>
@@ -309,8 +309,8 @@
         <div class="stat-sub">Free Cash: <strong id="stCash">₹1,00,000.00</strong> | Budget: <strong id="stBudget">₹1,00,000</strong></div>
       </div>
       <div class="stat-card">
-        <div class="stat-label" id="lblGoalTitle">Today P&amp;L vs ₹5,00,000 (SL -₹50,000)</div>
-        <div class="stat-val" id="stDailyGoal">₹0.00 / ₹5,00,000</div>
+        <div class="stat-label" id="lblGoalTitle">Today Live P&amp;L (No Target / Loss Lock)</div>
+        <div class="stat-val" id="stDailyGoal">₹0.00</div>
         <div class="bar" style="margin-top:6px;"><div id="goalFill" class="bar-fill goal"></div></div>
         <div class="stat-sub"><span id="stCharges">Gross: ₹0.00 | Cost: ₹0.00</span> | Open MTM: <span id="stUnrealized">₹0.00</span></div>
       </div>
@@ -549,9 +549,10 @@
       }
       await refreshState();
     }
-    async function activatePaper10K() {
-      if (!confirm("Reset / Activate ₹10,000 Paper Trade Mode (Sahi Live)?")) return;
-      await api("/api/reset", { capital: 10000 });
+    async function toggleVix14Shield() {
+      if (!currentState) return;
+      const cur = !!(currentState.vix14_safeguard_enabled || (currentState.config && currentState.config.vix14_safeguard_enabled));
+      await api("/api/control", { vix14_safeguard_enabled: !cur });
       await refreshState();
     }
     async function manualBuy(optType, strike = null) {
@@ -755,12 +756,14 @@
         btnExec.className = em === "LIVE" ? "btn-red" : "btn-amber";
       }
       if (execB) {
-        execB.textContent = em === "LIVE" ? "🔴 LIVE ORDERS" : "PAPER MODE";
-        execB.className = em === "LIVE" ? "pill fail" : "pill cyan";
+        execB.textContent = em === "LIVE" ? "LIVE MODE" : "PAPER MODE";
+        execB.className = em === "LIVE" ? "pill pass" : "pill cyan";
       }
       const btnDemo = document.getElementById("btnDemo");
-      btnDemo.textContent = s.demo_mode ? "Sahi Live: OFF (Demo)" : "Sahi Live: ON";
-      btnDemo.className = s.demo_mode ? "btn-amber" : "btn-green";
+      if (btnDemo) {
+        btnDemo.textContent = s.demo_mode ? "Sahi Live: OFF (Demo)" : "Sahi Live: ON";
+        btnDemo.className = s.demo_mode ? "btn-amber" : "btn-green";
+      }
       const capStart = Number(w.starting_capital || 10000);
 
       const stNow = String(cfg.strike_type || "ATM").toUpperCase();
@@ -768,11 +771,12 @@
       document.getElementById("btnStATM").className = stNow === "ATM" ? "active" : "";
       document.getElementById("btnStOTM").className = stNow === "OTM" ? "active" : "";
 
-      const lmNow = String(cfg.lot_mode || "AS_PER_CAPITAL").toUpperCase();
+      const lmNow = String(cfg.lot_mode || "1").toUpperCase();
       document.getElementById("btnLot1").className = lmNow === "1" ? "active" : "";
       document.getElementById("btnLot2").className = lmNow === "2" ? "active" : "";
+      const bL3 = document.getElementById("btnLot3");
+      if (bL3) bL3.className = lmNow === "3" ? "active" : "";
       document.getElementById("btnLot4").className = lmNow === "4" ? "active" : "";
-      document.getElementById("btnLot6").className = lmNow === "6" ? "active" : "";
       document.getElementById("btnLotCap").className = lmNow === "AS_PER_CAPITAL" ? "active" : "";
 
       const qOn = s.strategy_mode === "AGY_QUANT";
@@ -786,6 +790,12 @@
       if (btnG) {
         btnG.textContent = gOn ? "⚡ Gamma Blast: ON" : "⚡ Gamma Blast: OFF";
         btnG.className = gOn ? "btn-green sm active" : "btn-amber sm";
+      }
+      const v14On = !!(s.vix14_safeguard_enabled || cfg.vix14_safeguard_enabled);
+      const btnV14 = document.getElementById("btnVix14Shield");
+      if (btnV14) {
+        btnV14.textContent = v14On ? "🛡️ VIX>14 Shield: ON" : "🛡️ VIX>14 Shield: OFF";
+        btnV14.className = v14On ? "btn-green sm active" : "btn-amber sm";
       }
 
       const sahiSt = s.sahi_status || {};
@@ -866,7 +876,7 @@
       if (em === "LIVE" && sf && sf.ok) {
         document.getElementById("stEquity").textContent = fmtInr(sf.available_equity_fno);
         document.getElementById("stCash").textContent = fmtInr(sf.available_equity_fno);
-        document.getElementById("stBudget").textContent = "SAHI LIVE";
+        document.getElementById("stBudget").textContent = fmtInr0(sf.available_equity_fno);
       } else {
         document.getElementById("stEquity").textContent = fmtInr(w.equity);
         document.getElementById("stCash").textContent = fmtInr(w.cash);

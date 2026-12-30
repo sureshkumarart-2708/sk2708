@@ -155,8 +155,7 @@ def test_credit_spread_and_http_endpoints() -> None:
                 ctrl_res = json.loads(opener.open(ctrl_req).read().decode("utf-8"))
                 assert ctrl_res["active_symbol"] == "SENSEX"
                 assert ctrl_res["strategy_mode"] == "SPREAD"
-                assert ctrl_res["config"]["max_daily_loss"] == 2250.0
-                assert ctrl_res["config"]["daily_profit_goal"] == 3750.0
+                assert ctrl_res["config"]["max_daily_loss"] == 0.0 and ctrl_res["config"]["daily_profit_goal"] == 0.0
                 assert ctrl_res["config"]["max_auto_trades_per_day"] == 25
                 assert ctrl_res["config"]["live_cooldown_sec"] == 180
                 assert ctrl_res["vwap"] > 0
@@ -750,6 +749,7 @@ def test_compounding_trailing_gap_summary_and_minimal_ui() -> None:
             eng.state["config"]["square_off_hhmm"] = "23:59"
 
             # 1. Auto-Compounding scales goal (5%), risk lock (3%), and 2 Lots at Rs.1,55,000 equity
+            eng.configure_compounding(enabled=True)
             with eng.lock:
                 eng.state["cash"] = 155000.0
                 comp = eng.recalculate_compounding_locked()
@@ -799,6 +799,7 @@ def test_compounding_trailing_gap_summary_and_minimal_ui() -> None:
 
             # 3. Big Gap & Expiry Shield blocks 09:20 open entry when |gap| >= 0.8%
             with eng.lock:
+                eng.state["config"]["vix14_safeguard_enabled"] = True
                 eng.market_ticker["NIFTY"] = {"pct": 1.15}
                 gs = eng._evaluate_gap_expiry_shield_locked("NIFTY", now_hhmm="09:20", weekday_override=0)
                 assert gs["blocked"] is True
@@ -1005,6 +1006,7 @@ def test_gamma_blast_squeeze_and_rocket_trail() -> None:
 
             # 2. Fakeout guard blocks breakout when prior range was wide (no squeeze)
             with eng.lock:
+                eng.state["config"]["vix14_safeguard_enabled"] = True
                 eng.vwap_acc["SENSEX"] = {"num": 83450.0, "den": 1.0, "last_spot": 83450.0, "val": 83450.0}
                 eng.spot_histories["SENSEX"].clear()
                 for k in range(6):
@@ -1069,6 +1071,8 @@ def test_gamma_blast_squeeze_and_rocket_trail() -> None:
                 assert p_mini is not None and p_mini["kind"] == "GAMMA_BLAST" and "Mini-Flag" in p_mini["reason"], p_mini
 
                 # 4C. DEBIT_SPREAD scales to 2 Lots automatically on Rs.2L capital!
+                eng.state["config"]["auto_compounding"] = True
+                eng.state["config"]["compounding_lot_multiplier"] = 2
                 eng.state["open_position"] = None
                 ok_ds, msg_ds = eng._open_debit_spread_position_locked(
                     "SENSEX",
@@ -1697,6 +1701,9 @@ def test_anti_machine_gun_quote_glitch_and_audit_ledger() -> None:
                     {"strike": 25650, "callLtp": 28.0, "putLtp": 85.0, "callOiChg": -40000, "putOiChg": 10000},
                 ],
             }
+            pick_1 = eng_exp._pick_gamma_blast_strike("NIFTY", ch_exp, "CE", 25000.0, budget=20000.0, z_score=0.8)
+            assert pick_1 is not None and pick_1[3] == 1
+            eng_exp.state["config"]["lot_mode"] = "AS_PER_CAPITAL"
             pick_exp = eng_exp._pick_gamma_blast_strike("NIFTY", ch_exp, "CE", 25000.0, budget=20000.0, z_score=0.8)
             assert pick_exp is not None and pick_exp[3] >= 3 and (pick_exp[1] * pick_exp[2]) <= 20000.0
             # SENSEX strictly blocked when gamma_nifty_only=True
@@ -1773,10 +1780,9 @@ def test_f1_racecraft_driver_iq_and_25k_milestones() -> None:
                     dp, fl = eng._update_day_ratchet_locked()
                     assert dp == pnl_val and fl == exp_floor and eng.state["config"]["day_milestone_tier"] == exp_tier, (pnl_val, fl, eng.state["config"]["day_milestone_tier"])
 
-                # 2. Tuesday NIFTY Expiry Guard (wd==1)
-                assert eng._evaluate_gap_expiry_shield_locked("NIFTY", now_hhmm="09:20", weekday_override=1)["blocked"] is True
-
-                # 3. OI Wall Traffic-Ahead Brake vs Unwinding Breakout
+                # 2. VIX<14 Clean Mode (default OFF) bypasses Gap/Expiry Shield, OI Wall, and Climax
+                assert eng.state["config"].get("vix14_safeguard_enabled") is False
+                assert eng._evaluate_gap_expiry_shield_locked("NIFTY", now_hhmm="09:20", weekday_override=1)["blocked"] is False
                 eng.mtf_trends["NIFTY"] = {"alignment": "STRONG_BULL"}
                 ch_wall = {
                     "spotLtp": 25585.0,
@@ -1786,6 +1792,15 @@ def test_f1_racecraft_driver_iq_and_25k_milestones() -> None:
                         {"strike": 25600, "callLtp": 50.0, "putLtp": 60.0, "callOiChg": 90000, "putOiChg": 10000},
                     ],
                 }
+                iq_clean = eng._evaluate_f1_driver_iq_locked("NIFTY", ch_wall, 25585.0, 25550.0, 0.9, {"ce_oi_chg": 90000, "pe_oi_chg": 10000}, {"direction": "BULL"})
+                assert iq_clean["wall_block_bull"] is False and iq_clean["traffic"] == "OPEN_TRACK"
+
+                # Enable VIX>14 Safeguard -> Gap/Expiry Shield, OI Wall, Climax, CVD all turn ON!
+                eng.state["config"]["vix14_safeguard_enabled"] = True
+                assert eng.get_snapshot_locked()["vix14_safeguard_enabled"] is True
+                assert eng._evaluate_gap_expiry_shield_locked("NIFTY", now_hhmm="09:20", weekday_override=1)["blocked"] is True
+
+                # 3. OI Wall Traffic-Ahead Brake vs Unwinding Breakout
                 iq_wall = eng._evaluate_f1_driver_iq_locked("NIFTY", ch_wall, 25585.0, 25550.0, 0.9, {"ce_oi_chg": 90000, "pe_oi_chg": 10000}, {"direction": "BULL"})
                 assert iq_wall["wall_block_bull"] is True and iq_wall["traffic"] == "TRAFFIC_WALL"
                 ch_brk = {
@@ -1803,7 +1818,7 @@ def test_f1_racecraft_driver_iq_and_25k_milestones() -> None:
                 iq_dom = eng._evaluate_f1_driver_iq_locked("NIFTY", {"spotLtp": 25424.35, "maxCallOiStrike": 25600, "maxPutOiStrike": 25400, "strikes": [{"strike": 25400, "putOiChg": 21000000}]}, 25424.35, 25448.0, -3.2, {"ce_oi_chg": 172481660, "pe_oi_chg": 72192250}, {"direction": "BEAR"})
                 assert iq_dom["wall_block_bear"] is False and iq_dom["climax_bear"] is False
 
-                # 4. Climax / Overextension Brake (Z > 2.30 & stretched >= 65pts from VWAP without short covering)
+                # 4. Climax / Overextension Brake (active when VIX>14 Safeguard is ON)
                 ch_open = {**ch_wall, "maxCallOiStrike": 25900}
                 iq_clx = eng._evaluate_f1_driver_iq_locked("NIFTY", ch_open, 25585.0, 25510.0, 2.6, {"ce_oi_chg": 20000, "pe_oi_chg": 5000}, {"direction": "BULL"})
                 assert iq_clx["climax_bull"] is True and iq_clx["traffic"] == "CLIMAX_OVEREXTENDED"
@@ -1979,6 +1994,7 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
                     {"strike": 25400, "callLtp": 30.0, "putLtp": 32.0, "callOiChg": -80000, "putOiChg": 120000},
                 ],
             }
+            eng.state["config"]["lot_mode"] = "AS_PER_CAPITAL"
             pick = eng._pick_gamma_blast_strike("NIFTY", ch_50k, "CE", 50000.0, budget=50000.0, z_score=0.9)
             assert pick is not None and pick[3] == 24 and pick[2] == 24 * 65 and round(pick[1] * pick[2], 2) == 46800.0
 
@@ -2138,6 +2154,7 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
                     ],
                 }
                 # Low Q=50 at 11:20 -> ATM/±1 (83200 or 83100/83300 <= 1.25 steps)
+                eng.state["config"]["lot_mode"] = "AS_PER_CAPITAL"
                 paper_engine.datetime = type("FakeDtM", (datetime,), {"now": classmethod(lambda cls, tz=None: datetime(2026, 12, 24, 11, 20, 0))})
                 p_low = eng._pick_gamma_blast_strike("SENSEX", ch_hyb, "CE", 100000.0, budget=100000.0, quant_score=50)
                 assert p_low is not None and abs(p_low[0] - 83180.0) <= 125.0 and p_low[3] >= 5, f"Expected ATM/±1 on Q=50, got {p_low}"
@@ -2186,7 +2203,8 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
                 # Upgrade #5: Exact T1/T2 log label check (never print T1 as 2x=)
                 assert any("T1=" in lg and "T2=" in lg and "(2x)" in lg for lg in eng.state.get("signal_logs", [])), "Missing fixed T1/T2 log label"
 
-                # Upgrade #1: Anti-Chase blocks QUANTUM BUY when |Z| > 1.40
+                # Upgrade #1: Anti-Chase blocks QUANTUM BUY when |Z| > 1.40 (VIX>14 Safeguard ON)
+                eng.state["config"]["vix14_safeguard_enabled"] = True
                 eng.state["open_position_2"] = None
                 eng.last_gamma_exit_ts = 0.0
                 eng.last_exit_ts_2 = 0.0
@@ -2288,7 +2306,7 @@ def test_gamma_50k_car1_toggle_and_regression_fixes() -> None:
             html = (Path(paper_engine.__file__).resolve().parent / "paper_dashboard.html").read_text(encoding="utf-8")
             for forbidden in ("budget: 5500", "gamma_shot_budget: 6500", "daily_goal: 7500", "IRON FLY", "BULL PUT", "BEAR CALL", "SAFE 75K", "SMART SPREAD", "CALENDAR", "STRADDLE", "btnCar1Toggle", "Kotak", "kotak"):
                 assert forbidden not in html, f"Forbidden selling/legacy element left in buying-only dashboard: {forbidden}"
-            for required in ("toggleExecMode", "btnExecMode", "sahiBalanceBadge", "setStrikeType", "setLotMode", "btnStITM", "btnStATM", "btnStOTM", "btnLotCap", "eqCurveSvg", "stAutoPnl", "stManualPnl", "posContainer2", "sxCeTrig", "nfCeTrig"):
+            for required in ("toggleVix14Shield", "btnVix14Shield", "LIVE MODE", "sahiBalanceBadge", "setStrikeType", "setLotMode", "btnStITM", "btnStATM", "btnStOTM", "btnLotCap", "eqCurveSvg", "stAutoPnl", "stManualPnl", "posContainer2", "sxCeTrig", "nfCeTrig"):
                 assert required in html, f"Missing required UI hook in dashboard: {required}"
     finally:
         paper_engine.STATE_FILE = orig_state

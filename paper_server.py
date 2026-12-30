@@ -647,6 +647,7 @@ def make_handler(engine: PaperTradeEngine, server_urls: Optional[dict] = None):
                     strike_type=data.get("strike_type"),
                     lot_mode=data.get("lot_mode"),
                     gamma_blast_enabled=data.get("gamma_blast_enabled"),
+                    vix14_safeguard_enabled=data.get("vix14_safeguard_enabled"),
                     execution_mode=data.get("execution_mode"),
                     daily_profit_goal=data.get("daily_profit_goal"),
                     max_auto_trades_per_day=data.get("max_auto_trades_per_day"),

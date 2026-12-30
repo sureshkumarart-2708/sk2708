@@ -322,8 +322,8 @@ class PaperTradeEngine:
                 "smart_spread_t2_decay_pct": 70.0,
                 "smart_spread_sl_pct": 30.0,
                 "smart_min_credit": 20.0,
-                "daily_profit_goal": 3750.0,
-                "max_daily_loss": 2250.0,
+                "daily_profit_goal": 0.0,
+                "max_daily_loss": 0.0,
                 "max_auto_trades_per_day": 25,
                 "live_cooldown_sec": 180,
                 "demo_cooldown_sec": 10,
@@ -332,7 +332,7 @@ class PaperTradeEngine:
                 "safe_75k_tp_inr": 1350.0,
                 "safe_75k_sl_inr": 1100.0,
                 "safe_75k_max_entries": 6,
-                "auto_compounding": True,
+                "auto_compounding": False,
                 "compounding_goal_pct": 5.0,
                 "compounding_risk_pct": 3.0,
                 "compounding_lot_multiplier": 1,
@@ -345,13 +345,14 @@ class PaperTradeEngine:
                 "stall_idle_sec": 240.0,
                 "stall_min_profit_inr": 260.0,
                 "fast_rotate_cooldown_sec": 5.0,
-                "day_ratchet_enabled": True,
+                "day_ratchet_enabled": False,
                 "day_profit_peak_inr": 0.0,
                 "day_ratchet_floor_inr": 0.0,
                 "day_ratchet_date": "",
                 "day_milestone_tier": 0,
                 "auto_index_switch": False,
                 "f1_team_enabled": False,
+                "vix14_safeguard_enabled": False,
                 "car1_sell_enabled": True,
                 "gap_shield_enabled": True,
                 "gap_shield_pct": 0.8,
@@ -368,7 +369,7 @@ class PaperTradeEngine:
                 "gamma_sensex_only": False,
                 "gamma_strike_mode": "ATM",
                 "gamma_start_hhmmss": "09:18:00",
-                "disable_daily_loss_lock": False,
+                "disable_daily_loss_lock": True,
                 "gamma_no_brakes": False,
                 "quant_buy_enabled": False,
                 "quant_v3_mode": "ACTIVE",
@@ -379,7 +380,7 @@ class PaperTradeEngine:
                 "early_vwap_flip_ticks": 12,
                 "gamma_blast_enabled": False,
                 "strike_type": "ATM",
-                "lot_mode": "AS_PER_CAPITAL",
+                "lot_mode": "1",
             },
             "open_position": None,
             "open_position_2": None,
@@ -983,7 +984,7 @@ class PaperTradeEngine:
     ) -> Dict[str, Any]:
         """Protect 09:15-09:30 open against >=0.8% Big Gap spikes & Expiry morning whipsaws."""
         cfg = self.state.get("config", {})
-        enabled = bool(cfg.get("gap_shield_enabled", True))
+        enabled = bool(cfg.get("gap_shield_enabled", True)) and bool(cfg.get("vix14_safeguard_enabled", False))
         thr_pct = float(cfg.get("gap_shield_pct", 0.8))
         tk = (self.market_ticker or {}).get(symbol) or {}
         gap_pct = round(abs(float(tk.get("pct") or 0.0)), 2)
@@ -1142,25 +1143,36 @@ class PaperTradeEngine:
         q3_score = int(q3.get("q3_score") or 0)
         verdict = str(q3.get("q3_verdict") or "")
 
-        if verdict == "WAIT_IV_CRUSH" and q3_score < 75:
+        vix14_on = bool(self.state.get("config", {}).get("vix14_safeguard_enabled", False))
+        if vix14_on and verdict == "WAIT_IV_CRUSH" and q3_score < 75:
             return {"blocked": True, "reason": f"Q3 GATEKEEPER: IV_CRUSH ({iv_state}, L3={q3_score})", "q3": q3}
 
-        # Skew Filter: avoid overpaying when Call/Put IV skew is extreme against low-conviction setups
-        greeks = q3.get("greeks") or {}
-        ce_g = greeks.get("CE") or {}
-        pe_g = greeks.get("PE") or {}
-        if ce_g.get("iv_solved") and pe_g.get("iv_solved"):
-            ce_iv = float(ce_g.get("iv_pct") or 0.0)
-            pe_iv = float(pe_g.get("iv_pct") or 0.0)
-            if direction == "BULL" and (ce_iv - pe_iv) > 8.0 and q3_score < 75:
-                return {"blocked": True, "reason": f"Q3 SKEW FILTER: Call IV overpriced (+{ce_iv - pe_iv:.1f}% vs PE)", "q3": q3}
-            if direction == "BEAR" and (pe_iv - ce_iv) > 10.0 and q3_score < 75:
-                return {"blocked": True, "reason": f"Q3 SKEW FILTER: Put IV overpriced (+{pe_iv - ce_iv:.1f}% vs CE)", "q3": q3}
+        # Skew Filter: avoid overpaying when Call/Put IV skew is extreme against low-conviction setups (VIX>14 safeguard)
+        if vix14_on:
+            greeks = q3.get("greeks") or {}
+            ce_g = greeks.get("CE") or {}
+            pe_g = greeks.get("PE") or {}
+            if ce_g.get("iv_solved") and pe_g.get("iv_solved"):
+                ce_iv = float(ce_g.get("iv_pct") or 0.0)
+                pe_iv = float(pe_g.get("iv_pct") or 0.0)
+                if direction == "BULL" and (ce_iv - pe_iv) > 8.0 and q3_score < 75:
+                    return {"blocked": True, "reason": f"Q3 SKEW FILTER: Call IV overpriced (+{ce_iv - pe_iv:.1f}% vs PE)", "q3": q3}
+                if direction == "BEAR" and (pe_iv - ce_iv) > 10.0 and q3_score < 75:
+                    return {"blocked": True, "reason": f"Q3 SKEW FILTER: Put IV overpriced (+{pe_iv - ce_iv:.1f}% vs CE)", "q3": q3}
 
         if reg_name not in ("", "WARMUP") and q3_score < 45:
             return {"blocked": True, "reason": f"Q3 GATEKEEPER: Low L3 Conviction ({q3_score}/100)", "q3": q3}
 
         return {"blocked": False, "reason": "", "q3": q3}
+
+    def _effective_live_cash_locked(self) -> float:
+        """Prefer real Sahi available_equity_fno in LIVE mode; fallback to state cash in offline/paper tests."""
+        cfg = self.state.get("config", {})
+        if str(cfg.get("execution_mode", "PAPER")).upper() == "LIVE" and not self.state.get("demo_mode", False):
+            sf = get_sahi_funds()
+            if isinstance(sf, dict) and sf.get("ok") and float(sf.get("available_equity_fno") or 0.0) > 0.0:
+                return float(sf["available_equity_fno"])
+        return float(self.state["cash"])
 
     def _pick_buy_strike_and_lots(
         self, symbol: str, chain: dict, opt_type: str, avail_cash: float, max_cost: float
@@ -1168,19 +1180,22 @@ class PaperTradeEngine:
         spot = float(chain.get("spotLtp") or 0.0)
         if spot <= 0:
             return None
+        live_sf = self._effective_live_cash_locked()
+        if live_sf > 0.0 and abs(float(avail_cash) - float(self.state["cash"])) < 1.0:
+            avail_cash = live_sf
         step = SYMBOL_SPECS[symbol]["strike_step"]
         lot_size = self.lot_sizes[symbol]
         atm = int(round(spot / step) * step)
         cfg = self.state.get("config", {})
         strike_type = str(cfg.get("strike_type", "ATM")).upper()
-        lot_mode = str(cfg.get("lot_mode", "AS_PER_CAPITAL")).upper()
+        lot_mode = str(cfg.get("lot_mode", "1")).upper()
 
         if strike_type == "ITM":
-            offsets = (-step, -2 * step, 0) if opt_type == "CE" else (step, 2 * step, 0)
+            offsets = tuple((-k * step if opt_type == "CE" else k * step) for k in range(1, 5)) + (0,)
         elif strike_type == "OTM":
-            offsets = (step, 2 * step, 0) if opt_type == "CE" else (-step, -2 * step, 0)
+            offsets = tuple((k * step if opt_type == "CE" else -k * step) for k in range(1, 13)) + (0,)
         else:
-            offsets = (0, step, -step) if opt_type == "CE" else (0, -step, step)
+            offsets = (0,) + tuple((k * step if opt_type == "CE" else -k * step) for k in range(1, 13))
 
         cap_limit = min(avail_cash, max_cost) if lot_mode == "AS_PER_CAPITAL" else avail_cash
         q3 = (getattr(self, "latest_q3", {}) or {}).get(symbol) or {}
@@ -1190,13 +1205,13 @@ class PaperTradeEngine:
         for off in offsets:
             cand_strike = atm + off
             ltp = self._find_strike_ltp(chain, cand_strike, opt_type)
-            if not ltp or ltp < 5.0:
+            if not ltp or ltp < 2.0:
                 continue
             if self._is_spread_too_wide(chain, cand_strike, opt_type, ltp):
                 continue
             one_lot_cost = ltp * lot_size
             if one_lot_cost <= cap_limit:
-                if lot_mode in ("1", "2", "4", "6"):
+                if lot_mode in ("1", "2", "3", "4", "6"):
                     req_lots = int(lot_mode)
                     max_aff = int(avail_cash // one_lot_cost)
                     lots = min(req_lots, max_aff) if max_aff >= 1 else 1
@@ -1377,12 +1392,15 @@ class PaperTradeEngine:
         cfg_cur = self.state.get("config", {})
         prefer_atm = bool(cfg_cur.get("gamma_no_brakes", False))
         strike_mode = str(cfg_cur.get("gamma_strike_mode", "ATM")).upper()
-        # Allow ITM (-2 steps) through ATM to OTM (+4 steps); in Clean Gamma mode strictly prefer ATM/±1 (or HYBRID OTM+2 on Q>=70 / 13:00+)
-        low_lim = spot - (2 * step if opt_type == "CE" else 4 * step)
-        high_lim = spot + (4 * step if opt_type == "CE" else 2 * step)
+        # Allow ITM (-2 steps) through ATM to far OTM (+12 steps) so small live Sahi balances find affordable strikes
+        low_lim = spot - (2 * step if opt_type == "CE" else 12 * step)
+        high_lim = spot + (12 * step if opt_type == "CE" else 2 * step)
         max_ltp = 280.0 if symbol == "NIFTY" else 750.0
+        eff_cash = self._effective_live_cash_locked()
+        if eff_cash > 0.0 and abs(float(avail_cash) - float(self.state["cash"])) < 1.0:
+            avail_cash = eff_cash
         eff_budget = min(float(budget), float(avail_cash) * 0.96)
-        if eff_budget < 500.0:
+        if eff_budget < 100.0:
             return None
 
         if prefer_atm:
@@ -1402,10 +1420,13 @@ class PaperTradeEngine:
                 elif steps_dist > 1.25:
                     continue
                 ltp = float(row.get(ltp_key) or 0.0)
-                min_ltp_req = 20.0 if (hybrid_otm_on and is_otm and steps_dist > 1.25) else 10.0
+                min_ltp_req = 20.0 if (hybrid_otm_on and is_otm and steps_dist > 1.25) else 2.0
                 if ltp < min_ltp_req or ltp > max_ltp:
                     continue
                 lots = int(eff_budget // (ltp * lot_size))
+                lm_gb = str(cfg_cur.get("lot_mode", "1")).upper()
+                if lm_gb in ("1", "2", "3", "4", "6"):
+                    lots = min(lots, int(lm_gb))
                 max_lots_cap = int(cfg_cur.get("max_lots_per_trade", 4) or 0)
                 if max_lots_cap > 0 and eff_budget <= 25000.0:
                     lots = min(lots, max_lots_cap)
@@ -1433,9 +1454,12 @@ class PaperTradeEngine:
             if st < low_lim or st > high_lim:
                 continue
             ltp = float(row.get(ltp_key) or 0.0)
-            if ltp < 10.0 or ltp > max_ltp:
+            if ltp < 2.0 or ltp > max_ltp:
                 continue
             lots = int(eff_budget // (ltp * lot_size))
+            lm_gb = str(cfg_cur.get("lot_mode", "1")).upper()
+            if lm_gb in ("1", "2", "3", "4", "6"):
+                lots = min(lots, int(lm_gb))
             max_lots_cap = int(cfg_cur.get("max_lots_per_trade", 4) or 0)
             if max_lots_cap > 0 and eff_budget <= 25000.0:
                 lots = min(lots, max_lots_cap)
@@ -1491,23 +1515,24 @@ class PaperTradeEngine:
         pe_unwinding = (sup_pe_chg < 0) or (pe_tot < -5000)
         dominant_bear_oi = ce_tot > max(50000, int(pe_tot * 1.5))
         dominant_bull_oi = pe_tot > max(50000, int(ce_tot * 1.5))
-        wall_block_bull = bool(oi_res > spot_now and room_up < wall_room and not ce_unwinding and not dominant_bull_oi)
-        wall_block_bear = bool(0 < oi_sup < spot_now and room_dn < wall_room and not pe_unwinding and not dominant_bear_oi)
+        vix14_on = bool(self.state.get("config", {}).get("vix14_safeguard_enabled", False))
+        wall_block_bull = bool(vix14_on and oi_res > spot_now and room_up < wall_room and not ce_unwinding and not dominant_bull_oi)
+        wall_block_bear = bool(vix14_on and 0 < oi_sup < spot_now and room_dn < wall_room and not pe_unwinding and not dominant_bear_oi)
 
-        # Skill B: Climax / Overextension Brake (let real short-covering OR dominant 1.5x writing breakdowns run!)
+        # Skill B: Climax / Overextension Brake (VIX>14 Safeguard)
         abs_z = abs(float(z_sc))
         dist_vwap = abs(float(spot_now) - float(vwap_val)) if vwap_val > 0 else 0.0
         climax_pts = 65.0 if symbol == "NIFTY" else 200.0
-        climax_bull = bool(z_sc > 2.30 and dist_vwap >= climax_pts and not (z_sc <= 5.0 and (ce_unwinding or dominant_bull_oi)))
-        climax_bear = bool(z_sc < -2.30 and dist_vwap >= climax_pts and not (z_sc >= -5.0 and (pe_unwinding or dominant_bear_oi)))
+        climax_bull = bool(vix14_on and z_sc > 2.30 and dist_vwap >= climax_pts and not (z_sc <= 5.0 and (ce_unwinding or dominant_bull_oi)))
+        climax_bear = bool(vix14_on and z_sc < -2.30 and dist_vwap >= climax_pts and not (z_sc >= -5.0 and (pe_unwinding or dominant_bear_oi)))
 
-        # Skill C: Same-day Supply/Demand Zone + CVD Alignment (fixed substring match for 'BEARISH SELL FLOW' / 'BULLISH BUY FLOW'!)
+        # Skill C: Same-day Supply/Demand Zone + CVD Alignment (VIX>14 Safeguard)
         cvd_warn_bull = False
         cvd_warn_bear = False
         cvd_note = "CVD_WAIT"
         snap_cvd = getattr(self, "last_cvd_snapshot", None) or {}
         today = datetime.now().strftime("%Y-%m-%d")
-        if symbol == "NIFTY" and snap_cvd and str(snap_cvd.get("generated_at", ""))[:10] == today:
+        if vix14_on and symbol == "NIFTY" and snap_cvd and str(snap_cvd.get("generated_at", ""))[:10] == today:
             bias = str(snap_cvd.get("cvd_bias") or "").upper()
             dec_code = str(snap_cvd.get("decision_code") or "").upper()
             is_bear_flow = ("BEAR" in bias) or ("SELLERS" in dec_code) or (dec_code == "PE_SIDE_BIAS")
@@ -1535,7 +1560,7 @@ class PaperTradeEngine:
         mtf = self.mtf_trends.get(symbol) or {}
         al = str(mtf.get("alignment", "MIXED_SIDEWAYS"))
         is_bull = conv.get("direction") == "BULL"
-        chop_zone = (al == "MIXED_SIDEWAYS" and abs_z < 0.45)
+        chop_zone = bool(vix14_on and al == "MIXED_SIDEWAYS" and abs_z < 0.45)
         if chop_zone:
             traffic = "CHOP_ZONE"
         elif (is_bull and wall_block_bull) or ((not is_bull) and wall_block_bear):
@@ -1728,8 +1753,9 @@ class PaperTradeEngine:
         ce_tot_oi = int(inst.get("ce_oi_chg", 0))
         pe_tot_oi = int(inst.get("pe_oi_chg", 0))
         dominant_oi_trend = (ce_tot_oi > max(50000, int(pe_tot_oi * 1.5))) or (pe_tot_oi > max(50000, int(ce_tot_oi * 1.5)))
+        vix14_on = bool(cfg.get("vix14_safeguard_enabled", False))
         strong_midday_trend = (al in ("STRONG_BULL", "STRONG_BEAR")) or (abs(z_sc) >= 1.1) or dominant_oi_trend
-        in_midday = (not demo) and ("12:00" <= now_hhmm <= "14:00") and vix_val < 16.0 and (not strong_midday_trend)
+        in_midday = vix14_on and (not demo) and ("12:00" <= now_hhmm <= "14:00") and vix_val < 16.0 and (not strong_midday_trend)
         if in_midday:
             brk_edge = 10.0 if symbol == "NIFTY" else 28.0
         elif vix_val < 14.5:
@@ -1787,7 +1813,7 @@ class PaperTradeEngine:
             if standalone:
                 self._record_skip_locked(msg)
             return False
-        if not squeezed and (bull_brk or bear_brk):
+        if vix14_on and (not squeezed) and (bull_brk or bear_brk):
             if open_noisy:
                 msg = f"SKIP GAMMA OPEN NOISE: Range {comp_rng:.0f} > {comp_lim * 0.65:.0f} (<10:00)"
             else:
@@ -3711,7 +3737,8 @@ class PaperTradeEngine:
             self._record_skip_locked(f"GREEN DAY LOCKED: Locked +Rs.{daily_pnl:+,.2f} <= Day Floor +Rs.{day_floor:,.0f}")
             return
 
-        if daily_pnl <= -float(cfg.get("max_daily_loss", 1500.0)):
+        max_loss_lim = float(cfg.get("max_daily_loss", 0.0))
+        if (not cfg.get("disable_daily_loss_lock", False)) and max_loss_lim > 0.0 and daily_pnl <= -max_loss_lim:
             self._record_skip_locked(f"RISK LOCK: Daily loss limit hit (Rs.{daily_pnl:.2f})")
             return
 
@@ -4428,10 +4455,10 @@ class PaperTradeEngine:
         else:
             buy_cool = max(45.0, float(cfg.get("post_win_cooldown_sec", 60.0)))
         if self.state.get("open_position_2") is None and (not self.last_exit_ts_2 or (now_ts - self.last_exit_ts_2) >= buy_cool):
-            buy_avail = min(avail_cash, gamma_cap)
+            buy_avail = min(self._effective_live_cash_locked(), gamma_cap)
             entered_car2 = False
             # Pass 1: Gamma Blast Rocket across SENSEX ONLY / NIFTY ONLY / BOTH
-            if cfg.get("gamma_blast_enabled", True) and buy_avail >= 2000.0:
+            if cfg.get("gamma_blast_enabled", True) and buy_avail >= 100.0:
                 for conv_sc, s, ch_s, sp, vw, _, _, _, iq in cand_list:
                     h_s = list(self.spot_histories[s])
                     sp_prev = float(h_s[-4]["spot"])
@@ -4443,7 +4470,7 @@ class PaperTradeEngine:
                         entered_car2 = True
                         break
             # Pass 2: Quantum Option Buy (when quant_buy_enabled=True in Buying-Only mode!) — zero selling, exact Gamma T1/T2/SL18% exits!
-            if (not entered_car2) and no_brakes and cfg.get("quant_buy_enabled", False) and buy_avail >= 2000.0:
+            if (not entered_car2) and no_brakes and cfg.get("quant_buy_enabled", False) and buy_avail >= 100.0:
                 now_hhmmss_q = datetime.now().strftime("%H:%M:%S")
                 min_start_q = str(cfg.get("gamma_start_hhmmss", "09:16:30"))
                 if len(min_start_q) == 5:
@@ -4464,20 +4491,22 @@ class PaperTradeEngine:
                 last_g_ts_q = float(getattr(self, "last_gamma_exit_ts", 0.0) or 0.0)
                 q_cd_ok = (last_g_ts_q <= 0.0) or ((now_ts - last_g_ts_q) >= buy_cool)
                 if (q_demo or now_hhmmss_q >= min_start_q) and q_shots < q_max_e and q_loss_ok and q_cd_ok:
-                    q_bgt = min(float(self.state["cash"]), float(cfg.get("gamma_budget_inr", gamma_cap)))
+                    live_cash_q = self._effective_live_cash_locked()
+                    q_bgt = min(live_cash_q, float(cfg.get("gamma_budget_inr", gamma_cap)))
                     for conv_sc, s, ch_s, sp, vw, zp, inst, conv, iq in cand_list:
                         if conv_sc < 70:
                             continue
                         z_val_q = float(zp["z"])
-                        # Upgrade #1: Anti-Chase Guard — fire QUANTUM BUY only on fresh moves (0.45 <= |Z| <= 1.40), never top/bottom spikes!
-                        if not (0.45 <= abs(z_val_q) <= 1.40):
+                        # Anti-Chase Guard: cap |Z| <= 1.40 only when VIX>14 Safeguard is ON; below VIX 14 allow trending |Z| >= 0.45
+                        vix14_on_q = bool(cfg.get("vix14_safeguard_enabled", False))
+                        if abs(z_val_q) < 0.45 or (vix14_on_q and abs(z_val_q) > 1.40):
                             continue
                         want_q_ce = sp > vw and conv.get("direction") == "BULL"
                         want_q_pe = sp < vw and conv.get("direction") == "BEAR"
                         if not (want_q_ce or want_q_pe):
                             continue
                         ot_q = "CE" if want_q_ce else "PE"
-                        pick_q = self._pick_gamma_blast_strike(s, ch_s, ot_q, float(self.state["cash"]), budget=q_bgt, z_score=z_val_q, quant_score=int(conv_sc))
+                        pick_q = self._pick_gamma_blast_strike(s, ch_s, ot_q, live_cash_q, budget=q_bgt, z_score=z_val_q, quant_score=int(conv_sc))
                         if pick_q:
                             st_q, ltp_q, qty_q, lots_q = pick_q
                             st_step_q = SYMBOL_SPECS[s]["strike_step"]
@@ -4814,10 +4843,15 @@ class PaperTradeEngine:
                 if not ltp:
                     return False, f"Strike {strike} {opt} price not available"
                 lot_sz = self.lot_sizes[symbol]
-                lots = 2 if (ltp * lot_sz * 2) <= min(float(self.state["cash"]), float(self.state["config"]["max_premium_per_trade"])) else 1
+                lm_cur = str(self.state.get("config", {}).get("lot_mode", "1")).upper()
+                if lm_cur in ("1", "2", "3", "4", "6"):
+                    lots = int(lm_cur)
+                else:
+                    lots = 2 if (ltp * lot_sz * 2) <= min(self._effective_live_cash_locked(), float(self.state["config"]["max_premium_per_trade"])) else 1
                 return self._open_buy_position_locked(symbol, int(strike), opt, ltp, lot_sz * lots, lots, "Manual Test Buy", "MANUAL")
 
-            pick = self._pick_buy_strike_and_lots(symbol, chain, opt, float(self.state["cash"]), float(self.state["cash"]))
+            live_m_cash = self._effective_live_cash_locked()
+            pick = self._pick_buy_strike_and_lots(symbol, chain, opt, live_m_cash, live_m_cash)
             if not pick:
                 return False, "No strike fits available virtual cash"
             chosen_strike, ltp, qty, lots = pick
@@ -4837,6 +4871,7 @@ class PaperTradeEngine:
         strike_type: Optional[str] = None,
         lot_mode: Optional[str] = None,
         gamma_blast_enabled: Optional[bool] = None,
+        vix14_safeguard_enabled: Optional[bool] = None,
         execution_mode: Optional[str] = None,
         daily_profit_goal: Optional[float] = None,
         max_auto_trades_per_day: Optional[int] = None,
@@ -4852,6 +4887,10 @@ class PaperTradeEngine:
                 if gamma_blast_enabled and self.state.get("strategy_mode") not in ("AGY_QUANT", "GAMMA_BLAST"):
                     self.state["strategy_mode"] = "AGY_QUANT"
                 self._log_signal_locked(f"QUANTUM + GAMMA BLAST -> {'ON' if gamma_blast_enabled else 'OFF'}")
+            if vix14_safeguard_enabled is not None:
+                v14 = bool(vix14_safeguard_enabled)
+                self.state["config"]["vix14_safeguard_enabled"] = v14
+                self._log_signal_locked(f"🛡️ VIX>14 SAFEGUARD -> {'ON (All Shields Active)' if v14 else 'OFF (VIX<14 Clean Mode)'}")
             if daily_profit_goal is not None:
                 g_val = max(0.0, round(float(daily_profit_goal), 2))
                 self.state["config"]["daily_profit_goal"] = g_val
@@ -4868,7 +4907,7 @@ class PaperTradeEngine:
                     self._log_signal_locked(f"STRIKE TYPE -> {st_norm}")
             if lot_mode is not None:
                 lm_norm = str(lot_mode).strip().upper()
-                if lm_norm in ("1", "2", "4", "6", "AS_PER_CAPITAL"):
+                if lm_norm in ("1", "2", "3", "4", "6", "AS_PER_CAPITAL"):
                     self.state["config"]["lot_mode"] = lm_norm
                     self._log_signal_locked(f"LOT MODE -> {lm_norm}")
             if auto_trade is not None:
@@ -5629,6 +5668,7 @@ class PaperTradeEngine:
             "active_symbol": sym,
             "strategy_mode": self.state.get("strategy_mode", "HYBRID"),
             "gamma_blast_enabled": bool(self.state.get("config", {}).get("gamma_blast_enabled", False)),
+            "vix14_safeguard_enabled": bool(self.state.get("config", {}).get("vix14_safeguard_enabled", False)),
             "car1_sell_enabled": bool(self.state.get("config", {}).get("car1_sell_enabled", True)),
             "lot_size": self.lot_sizes[sym],
             "lot_sizes": self.lot_sizes,
