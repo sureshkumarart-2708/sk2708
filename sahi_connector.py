@@ -209,17 +209,31 @@ def _extract_leg_oi_chg(leg: dict, cur_oi: int, cache_key: str, prev_cache: Dict
     return (cur_oi - prev) if prev is not None else 0
 
 
+_CHAIN_CACHE: Dict[str, Any] = {}
+
+
 def fetch_sahi_option_chain_oi(
     underlying: str = "NIFTY", expiry: Optional[str] = None
 ) -> Optional[dict]:
-    """Fetch live Option Chain from Sahi API and format for PaperTradeEngine."""
+    """Fetch live Option Chain from Sahi API (with 4s TTL cache to avoid SahiRateLimitException) and format for PaperTradeEngine."""
     sym_key = "SENSEX" if "SENSEX" in underlying.upper() else "NIFTY"
+    cache_key = f"{sym_key}:{expiry or 'cur'}"
+    now_ep = time.time()
+    cached = _CHAIN_CACHE.get(cache_key)
+    if cached and (now_ep - float(cached.get("ts", 0.0))) < 4.0:
+        return dict(cached["data"])
+
     client = _get_sahi_client()
     uid = _resolve_underlying_id(client, sym_key)
     if not uid:
         raise RuntimeError(f"Could not resolve Sahi instrument_id for {sym_key}")
 
-    resp = client.get_option_chain(uid, expiry=expiry)
+    try:
+        resp = client.get_option_chain(uid, expiry=expiry)
+    except Exception:
+        if cached and (now_ep - float(cached.get("ts", 0.0))) < 30.0:
+            return dict(cached["data"])
+        raise
     if not isinstance(resp, dict):
         return None
 
@@ -297,7 +311,7 @@ def fetch_sahi_option_chain_oi(
     else:
         visible_strikes = strikes[:25]
 
-    return {
+    out_chain = {
         "expiry": resolved_expiry,
         "totalCallOi": total_ce_oi,
         "totalPutOi": total_pe_oi,
@@ -313,6 +327,8 @@ def fetch_sahi_option_chain_oi(
         "strikes": visible_strikes,
         "broker": "SAHI",
     }
+    _CHAIN_CACHE[cache_key] = {"ts": time.time(), "data": out_chain}
+    return out_chain
 
 
 def fetch_sahi_next_expiry_option_chain(underlying: str = "NIFTY") -> Optional[dict]:
